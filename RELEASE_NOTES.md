@@ -9,7 +9,7 @@
 - 
 
 ### Fixes
-- Moving tabbed windows such as TradingView to another desktop from the Desktops Bar or by shortcut now grabs the empty title bar instead of a tab.
+- Moving windows with custom title bars — such as TradingView and Warp — to another desktop from the Desktops Bar or by shortcut now grabs the empty title bar reliably.
 
 ---
 

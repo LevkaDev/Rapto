@@ -158,11 +158,13 @@ nonisolated struct DesktopMoveAXNode: Equatable, Sendable {
     let role: String
     let subrole: String?
     let domClasses: [String]
+    let frame: CGRect?
 
-    init(role: String, subrole: String? = nil, domClasses: [String] = []) {
+    init(role: String, subrole: String? = nil, domClasses: [String] = [], frame: CGRect? = nil) {
         self.role = role
         self.subrole = subrole
         self.domClasses = domClasses
+        self.frame = frame
     }
 }
 
@@ -229,17 +231,59 @@ nonisolated enum DesktopMoveGrabPlanner {
         classifyHitNodes(chain.map { DesktopMoveAXNode(role: $0.role, subrole: $0.subrole) })
     }
 
+    /// Whether an Accessibility node is a full-window GPU/custom-rendered canvas exposed as `AXTextArea`
+    /// (e.g. Warp's `NSWindowStyleMaskFullSizeContentView` terminal view) that covers the entire window
+    /// from its top edge, rather than a regular text editor placed below a title bar.
+    static func isFullWindowTextCanvas(
+        role: String,
+        nodeFrame: CGRect?,
+        windowFrame: CGRect?
+    ) -> Bool {
+        guard role == "AXTextArea",
+              let nodeFrame,
+              let windowFrame,
+              windowFrame.width >= 40,
+              windowFrame.height >= 40 else {
+            return false
+        }
+        return nodeFrame.minY <= windowFrame.minY + 4
+            && nodeFrame.width >= windowFrame.width * 0.9
+            && nodeFrame.height >= windowFrame.height * 0.9
+    }
+
+    /// Whether `point` lies inside the vertical title-bar band from the window's top edge down to its
+    /// traffic-light buttons, preventing full-window canvas probes from reaching content below.
+    static func isWithinTitleBarButtonBand(
+        point: CGPoint?,
+        windowFrame: CGRect?,
+        buttonFrame: CGRect?
+    ) -> Bool {
+        guard let point, let windowFrame, let buttonFrame else { return false }
+        return point.y >= windowFrame.minY && point.y <= buttonFrame.maxY
+    }
+
     /// Classifies an Accessibility ancestor chain (including optional Chromium/WebKit `AXDOMClassList`
-    /// tokens) into a grab tier. Native containers outside `AXWebArea` (such as Electron
-    /// `-webkit-app-region: drag` areas) rank strictly ahead of elements inside `AXWebArea`.
-    static func classifyHitNodes(_ chain: [DesktopMoveAXNode]) -> GrabHitTier {
+    /// tokens and full-window custom canvas frames) into a grab tier. Native containers outside
+    /// `AXWebArea` (such as Electron `-webkit-app-region: drag` areas) rank strictly ahead of elements
+    /// inside `AXWebArea`.
+    static func classifyHitNodes(
+        _ chain: [DesktopMoveAXNode],
+        windowFrame: CGRect? = nil,
+        buttonFrame: CGRect? = nil,
+        hitPoint: CGPoint? = nil
+    ) -> GrabHitTier {
         guard let leaf = chain.first else { return .control }
         var hasWebArea = false
         var insideToolbar = false
         var sawWebControlClass = false
+        var sawFullWindowTextCanvas = false
 
         for node in chain {
             if node.role == "AXWindow" { break }
+            if isFullWindowTextCanvas(role: node.role, nodeFrame: node.frame, windowFrame: windowFrame) {
+                sawFullWindowTextCanvas = true
+                continue
+            }
             if controlRoles.contains(node.role) { return .control }
             if let subrole = node.subrole, controlSubroles.contains(subrole) { return .control }
             if node.role == "AXWebArea" {
@@ -250,6 +294,13 @@ nonisolated enum DesktopMoveGrabPlanner {
             if node.role == "AXToolbar" { insideToolbar = true }
         }
 
+        if sawFullWindowTextCanvas {
+            guard !hasWebArea,
+                  isWithinTitleBarButtonBand(point: hitPoint, windowFrame: windowFrame, buttonFrame: buttonFrame) else {
+                return .control
+            }
+            return .fallback
+        }
         if hasWebArea {
             return sawWebControlClass ? .control : .webContent
         }

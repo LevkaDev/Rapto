@@ -12,6 +12,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ### Fixed
 - Desktop moves from the Desktops Bar or by shortcut no longer grab custom web-drawn tabs in Electron/Chromium apps such as TradingView: `GrabHitTier` now ranks native non-web containers (`.container`, matching `-webkit-app-region: drag`) ahead of `AXWebArea` content (`.webContent`), `buildProbeCandidates` no longer promotes a `.webContent` next-to-buttons spot above higher-tier drag zones, `classifyHitNodes` rejects web elements with DOM class `"tab"` inside `AXWebArea` as controls, and `DesktopMoveGrabMemory` remembers carry-failed spots so retries move on to another title-bar region.
+- Desktop moves now work for GPU/custom-rendered apps such as Warp that expose their entire full-size window as a single `AXTextArea`: `DesktopMoveGrabPlanner.classifyHitNodes` allows a full-window `AXTextArea` outside `AXWebArea` as a lowest-priority `.fallback` probe strictly within the vertical band of the window's native traffic-light buttons, and `SpaceBarController.topStripObstacles` no longer treats that full-window canvas as blocking title-bar gaps.
 
 ## [6.4] - 2026-11-27
 

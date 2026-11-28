@@ -305,6 +305,98 @@ struct DesktopMoveGrabTests {
         #expect(DesktopMoveGrabPlanner.classifyHitNodes(electronDragZone) == .container)
     }
 
+    @Test("Full-window AXTextArea canvas (e.g. Warp) falls back to probing only inside the traffic-light title-bar band")
+    func fullWindowTextCanvasFallsBackSafelyWithinTitleBarBand() {
+        let windowFrame = CGRect(x: 10, y: 807, width: 1341, height: 782)
+        let buttonFrame = CGRect(x: 61, y: 822.2, width: 16, height: 16) // midY = 830.2, maxY = 838.2
+        let warpCanvas: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXTextArea", frame: windowFrame),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+
+        // Level with traffic lights and top hairline strip -> eligible as lowest-priority .fallback
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .fallback
+        )
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 812)
+            ) == .fallback
+        )
+
+        // Below the traffic-light band (terminal body) -> stays .control
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 841)
+            ) == .control
+        )
+
+        // Frameless text window without traffic lights -> stays .control
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: nil,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .control
+        )
+
+        // Normal editor AXTextArea starting below a native title bar -> stays .control
+        let normalEditor: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXTextArea", frame: CGRect(x: 10, y: 835, width: 1341, height: 754)),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                normalEditor, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .control
+        )
+
+        // Full-window AXTextArea inside AXWebArea -> stays .control
+        let webTextArea: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXTextArea", frame: windowFrame),
+            DesktopMoveAXNode(role: "AXWebArea"),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                webTextArea, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .control
+        )
+
+        // Real control nested inside full-window canvas -> stays .control
+        let buttonInCanvas: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXButton", subrole: "AXCloseButton"),
+            DesktopMoveAXNode(role: "AXTextArea", frame: windowFrame),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                buttonInCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 29, y: 830.2)
+            ) == .control
+        )
+
+        // Direct helper check: non-AXTextArea or partial-width/height text areas never qualify
+        #expect(DesktopMoveGrabPlanner.isFullWindowTextCanvas(role: "AXTextArea", nodeFrame: windowFrame, windowFrame: windowFrame))
+        #expect(!DesktopMoveGrabPlanner.isFullWindowTextCanvas(role: "AXTextField", nodeFrame: windowFrame, windowFrame: windowFrame))
+        #expect(!DesktopMoveGrabPlanner.isFullWindowTextCanvas(
+            role: "AXTextArea",
+            nodeFrame: CGRect(x: 10, y: 807, width: 600, height: 782),
+            windowFrame: windowFrame
+        ))
+        #expect(!DesktopMoveGrabPlanner.isFullWindowTextCanvas(
+            role: "AXTextArea",
+            nodeFrame: CGRect(x: 10, y: 807, width: 1341, height: 40),
+            windowFrame: windowFrame
+        ))
+    }
+
     @Test("Candidate prioritization orders chrome, non-web containers, web content, then fallback and skips controls")
     func prioritizeCandidatesOrdersByTierAndDropsDuplicates() {
         // Simulates TradingView / Orca: btn+10 (.webContent) appears before empty drag header (.container)
