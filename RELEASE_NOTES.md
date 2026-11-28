@@ -10,6 +10,7 @@
 
 ### Fixes
 - Moving windows with custom title bars — such as TradingView and Warp — to another desktop from the Desktops Bar or by shortcut now grabs the empty title bar reliably.
+- Slow-starting apps (such as Warp) are now placed into a Manual slot automatically once they finish launching, without needing to click or reactivate them first.
 
 ---
 

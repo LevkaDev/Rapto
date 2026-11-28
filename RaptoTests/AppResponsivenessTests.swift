@@ -75,4 +75,64 @@ struct AppResponsivenessTests {
         let before = CGRect(x: 8, y: 34, width: 1342, height: 753)
         #expect(AppState.isOffItsSlot(windowFrame: before, slotFrame: slot))
     }
+
+    @MainActor
+    @Test("Manual mode defers new windows skipped for transient axUnavailable and stops retrying non-AX helpers")
+    func manualNewWindowDeferralAfterTransientAXFailure() {
+        // Slow-starting app temporarily marked unresponsive (e.g. Warp on launch): defer indefinitely with 0 AX IPC
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: false,
+            respondingRetryCount: 10
+        ))
+
+        // Responsive app whose AX window briefly failed on launch: defer up to retry cap, then stop
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: true,
+            respondingRetryCount: AppState.maxRespondingNewWindowRetries - 1
+        ))
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: true,
+            respondingRetryCount: AppState.maxRespondingNewWindowRetries
+        ))
+
+        // Busy layout mid-operation: defer up to retry cap, then stop
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: false,
+            classification: nil,
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: false,
+            classification: nil,
+            isAppResponding: true,
+            respondingRetryCount: AppState.maxRespondingNewWindowRetries
+        ))
+
+        // Deliberately non-tilable or non-matching windows are never deferred
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .notTilable(.fixedSize),
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.noConfidentMatch),
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+    }
 }

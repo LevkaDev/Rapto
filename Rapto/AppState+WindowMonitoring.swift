@@ -642,6 +642,7 @@ extension AppState {
         axObservers.removeAll()
         
         lastKnownWindowIDs.removeAll()
+        deferredNewWindowRetries.removeAll()
     }
     
     private func checkForNewWindows() {
@@ -742,19 +743,68 @@ extension AppState {
         }
         let trulyNewWindowIDs = newWindowIDs.subtracting(windowIDsInSlots)
         
+        deferredNewWindowRetries = deferredNewWindowRetries.filter { currentWindowIDs.contains($0.key) }
+        var deferredWindowIDs = Set<CGWindowID>()
+        var needsShortRetry = false
         if !trulyNewWindowIDs.isEmpty {
             logger.info("Detected \(trulyNewWindowIDs.count) new window(s)")
             
             for newWindowID in trulyNewWindowIDs {
                 if let newWindow = currentWindows.first(where: { $0.windowID == newWindowID }) {
-                    tryAutoGroupWindow(newWindow)
+                    var deferred = false
+                    tryAutoGroupWindow(newWindow) {
+                        deferred = true
+                    }
+                    if deferred {
+                        deferredWindowIDs.insert(newWindowID)
+                        if AppResponsiveness.isResponding(newWindow.ownerPID) {
+                            deferredNewWindowRetries[newWindowID, default: 0] += 1
+                            needsShortRetry = true
+                        }
+                    } else {
+                        deferredNewWindowRetries.removeValue(forKey: newWindowID)
+                    }
                 }
             }
         }
         
         checkForClosedWindowsInGroups(currentWindowIDs: currentWindowIDs)
         
-        lastKnownWindowIDs = currentWindowIDs
+        lastKnownWindowIDs = currentWindowIDs.subtracting(deferredWindowIDs)
+        if needsShortRetry {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.scheduleNewWindowCheck()
+            }
+        }
+    }
+
+    /// Maximum times Manual mode retries a new window that returned `.axUnavailable` (or hit a
+    /// busy layout) while its app was already responding, so non-AX helper windows never loop.
+    nonisolated static let maxRespondingNewWindowRetries = 3
+
+    /// Whether a newly detected Manual-mode window should stay out of `lastKnownWindowIDs` so a
+    /// later check places it once a slow-starting app (such as Warp) begins answering Accessibility.
+    /// While `isAppResponding == false`, retries stay unlimited with zero AX IPC until
+    /// `AppResponsiveness.onRespondingAgain` triggers `scheduleNewWindowCheck()`.
+    static func shouldDeferNewWindow(
+        isLayoutIdle: Bool,
+        classification: WindowClassification?,
+        isAppResponding: Bool,
+        respondingRetryCount: Int,
+        maxRespondingRetries: Int = maxRespondingNewWindowRetries
+    ) -> Bool {
+        if !isLayoutIdle {
+            return respondingRetryCount < maxRespondingRetries
+        }
+        guard let classification,
+              classification.decision == .unknown,
+              classification.reasons.contains(.axUnavailable) else {
+            return false
+        }
+        if !isAppResponding {
+            return true
+        }
+        return respondingRetryCount < maxRespondingRetries
     }
     
     func checkGroupsForClosedWindows() {
@@ -929,7 +979,7 @@ extension AppState {
     /// Try to auto-group a new window with an existing slot, or fill empty slot
     /// - Parameters:
     ///   - screenID: Optional screen ID to use. If nil, determines from window position.
-    func tryAutoGroupWindow(_ newWindow: WindowInfo, forScreenID screenID: String? = nil) {
+    func tryAutoGroupWindow(_ newWindow: WindowInfo, forScreenID screenID: String? = nil, onDefer: (() -> Void)? = nil) {
         let targetScreenID: String
         if let explicitScreenID = screenID {
             targetScreenID = explicitScreenID
@@ -991,9 +1041,18 @@ extension AppState {
         debugLog("AppState"," New window: '\(newWindow.title)', Owner: \(newWindow.ownerName), PID: \(newWindow.ownerPID)")
         debugLog("AppState"," Target screen: \(targetScreenID)")
         
+        let retryCount = deferredNewWindowRetries[newWindow.windowID] ?? 0
         // Check operation mode - don't interfere during other operations
         guard layoutManager.canPerform(operation: .idle) else {
             debugLog("AppState"," Operation blocked by mode: \(layoutManager.operationMode.description)")
+            if Self.shouldDeferNewWindow(
+                isLayoutIdle: false,
+                classification: nil,
+                isAppResponding: AppResponsiveness.isResponding(newWindow.ownerPID),
+                respondingRetryCount: retryCount
+            ) {
+                onDefer?()
+            }
             return
         }
         
@@ -1005,6 +1064,14 @@ extension AppState {
         let classification = WindowClassifier.shared.classify(newWindow)
         if classification.decision != .tilable {
             debugLog("AppState"," Window not tilable (\(classification.reasonDescription)), skipping auto-group")
+            if Self.shouldDeferNewWindow(
+                isLayoutIdle: true,
+                classification: classification,
+                isAppResponding: AppResponsiveness.isResponding(newWindow.ownerPID),
+                respondingRetryCount: retryCount
+            ) {
+                onDefer?()
+            }
             return
         }
         
