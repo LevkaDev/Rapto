@@ -7,6 +7,7 @@
 //  on odd menu bars, and protecting hover fade-out animations from refresh ticks.
 //
 
+import AppKit
 import Testing
 import Foundation
 import CoreGraphics
@@ -164,5 +165,47 @@ struct SpaceBarStabilityTests {
 
         // Hover-only display with no active reveal or fade-out snaps to hidden
         #expect(SpaceBarController.panelAlphaAction(isHoverOnly: true, isRevealed: false, isHiding: false) == .hideImmediately)
+    }
+
+    // MARK: - Stale splash-window ID refresh
+
+    @MainActor
+    @Test("snapshotFingerprint detects replaced splash windows while ignoring z-order focus changes")
+    func snapshotFingerprintTracksWindowIDsWithoutFocusFlicker() {
+        let icon = NSImage(size: NSSize(width: 16, height: 16))
+        func makeDisplay(windowIDs: [CGWindowID]) -> [SpaceBarDisplay] {
+            let windows = windowIDs.map { SpaceBarWindowRef(windowID: $0, pid: 30767, title: "App", ownerName: "App") }
+            let glyph = SpaceBarGlyph(pid: 30767, appName: "App", icon: icon, windows: windows)
+            let space = SpaceBarSpace(id: 7, key: "space-7", number: 2, isCurrent: true, isFullScreen: false, glyphs: [glyph])
+            return [SpaceBarDisplay(id: "display-1", spaces: [space])]
+        }
+
+        // Splash window 15297 replaced by main window 15304 (same PID, same count 1) -> fingerprint MUST change
+        let splash = SpaceBarController.snapshotFingerprint(of: makeDisplay(windowIDs: [15297]), iconRevision: 0)
+        let main = SpaceBarController.snapshotFingerprint(of: makeDisplay(windowIDs: [15304]), iconRevision: 0)
+        #expect(splash != main)
+
+        // Focusing between two open windows [100, 200] -> [200, 100] -> fingerprint stays identical (no bar redraw)
+        let orderA = SpaceBarController.snapshotFingerprint(of: makeDisplay(windowIDs: [100, 200]), iconRevision: 0)
+        let orderB = SpaceBarController.snapshotFingerprint(of: makeDisplay(windowIDs: [200, 100]), iconRevision: 0)
+        #expect(orderA == orderB)
+    }
+
+    @Test("resolvedLiveWindow keeps a live preferred window and falls back when a splash window closed")
+    func resolvedLiveWindowFallsBackWhenStale() {
+        let splash = SpaceBarWindowRef(windowID: 15297, pid: 30767, title: " ", ownerName: "GGPoker")
+        let main = SpaceBarWindowRef(windowID: 15304, pid: 30767, title: "GGPoker", ownerName: "GGPoker")
+
+        #expect(SpaceBarController.resolvedLiveWindow(
+            preferred: splash, isPreferredLive: true, liveWindows: [main]
+        )?.windowID == 15297)
+
+        #expect(SpaceBarController.resolvedLiveWindow(
+            preferred: splash, isPreferredLive: false, liveWindows: [main]
+        )?.windowID == 15304)
+
+        #expect(SpaceBarController.resolvedLiveWindow(
+            preferred: splash, isPreferredLive: false, liveWindows: []
+        ) == nil)
     }
 }

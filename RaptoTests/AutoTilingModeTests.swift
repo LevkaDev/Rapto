@@ -144,4 +144,72 @@ struct AutoTilingModeTests {
             savedLayout: saved
         ))
     }
+
+    @Test("Delayed Auto-tiling redistribution aborts if the desktop changed, mode is not Auto-tiling, or a Desktops Bar move is in flight")
+    func delayedAutoTilingRedistributeGuards() {
+        #expect(AppState.shouldRunDelayedAutoTilingRedistribute(
+            capturedSpaceID: "space-4",
+            currentSpaceID: "space-4",
+            currentMode: .autoTiling,
+            isAutoTilingActive: true,
+            isDrivingMouse: false,
+            isPaused: false
+        ))
+
+        // Desktop switched during the 0.6 s delay (e.g. Auto-tiling space 4 -> Drag to Snap space 5)
+        #expect(!AppState.shouldRunDelayedAutoTilingRedistribute(
+            capturedSpaceID: "space-4",
+            currentSpaceID: "space-5",
+            currentMode: .dragSnap,
+            isAutoTilingActive: true,
+            isDrivingMouse: false,
+            isPaused: false
+        ))
+
+        // Even another Auto-tiling desktop must not inherit space 4's delayed redistribution
+        #expect(!AppState.shouldRunDelayedAutoTilingRedistribute(
+            capturedSpaceID: "space-4",
+            currentSpaceID: "space-6",
+            currentMode: .autoTiling,
+            isAutoTilingActive: true,
+            isDrivingMouse: false,
+            isPaused: false
+        ))
+
+        // Desktops Bar move in flight while activeSpaceDidChangeNotification has not caught up yet
+        #expect(!AppState.shouldRunDelayedAutoTilingRedistribute(
+            capturedSpaceID: "space-4",
+            currentSpaceID: "space-4",
+            currentMode: .autoTiling,
+            isAutoTilingActive: true,
+            isDrivingMouse: true,
+            isPaused: false
+        ))
+
+        // Mode switched away, Auto-tiling stopped, or Rapto paused
+        #expect(!AppState.shouldRunDelayedAutoTilingRedistribute(
+            capturedSpaceID: "space-4",
+            currentSpaceID: "space-4",
+            currentMode: .manualAssignment,
+            isAutoTilingActive: true,
+            isDrivingMouse: false,
+            isPaused: false
+        ))
+        #expect(!AppState.shouldRunDelayedAutoTilingRedistribute(
+            capturedSpaceID: "space-4",
+            currentSpaceID: "space-4",
+            currentMode: .autoTiling,
+            isAutoTilingActive: false,
+            isDrivingMouse: false,
+            isPaused: false
+        ))
+        #expect(!AppState.shouldRunDelayedAutoTilingRedistribute(
+            capturedSpaceID: "space-4",
+            currentSpaceID: "space-4",
+            currentMode: .autoTiling,
+            isAutoTilingActive: true,
+            isDrivingMouse: false,
+            isPaused: true
+        ))
+    }
 }

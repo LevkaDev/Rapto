@@ -814,7 +814,7 @@ class AutoTilingService: ObservableObject {
     
     private func setupMouseMonitor() {
         mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
-            guard let self else { return }
+            guard let self, !SpaceBarController.isDrivingMouse else { return }
             let releasedAt = Date()
             Task { @MainActor [weak self] in
                 // Delay to let resize service process first (it runs on mouse up too)
@@ -836,6 +836,10 @@ class AutoTilingService: ObservableObject {
     /// Snap windows back to their assigned slots if they've been moved.
     /// Reads slot assignments from layoutManager and handles cross-screen moves
     private func snapBackWindows(releasedAt: Date) {
+        guard !SpaceBarController.isDrivingMouse else {
+            debugLog("AutoTiling", "Snap-back skipped (Desktops Bar is moving a window)")
+            return
+        }
         guard !snapBackDisabled else {
             debugLog("AutoTiling", "Snap-back skipped (disabled for resize)")
             return
@@ -1209,6 +1213,13 @@ class AutoTilingService: ObservableObject {
         guard !spaceChangeInProgress else {
             redistributionsAfterSpaceChange[screenID] = savedSpaceID
             debugLog("AutoTiling", " Space change in progress, redistributing screen \(screenID) once it settles")
+            return
+        }
+
+        // Stand down while the Desktops Bar is carrying a window across desktops so we never
+        // rearrange windows on the source or destination desktop mid-move.
+        guard !SpaceBarController.isDrivingMouse else {
+            debugLog("AutoTiling", " Skipping redistributeWindows for screen \(screenID): Desktops Bar is moving a window")
             return
         }
         
