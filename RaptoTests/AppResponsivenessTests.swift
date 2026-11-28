@@ -135,4 +135,27 @@ struct AppResponsivenessTests {
             respondingRetryCount: 0
         ))
     }
+
+    @MainActor
+    @Test("WindowClassifier invalidates only cached axUnavailable entries for the target PID or window")
+    func windowClassifierTargetedAXUnavailableInvalidation() {
+        let classifier = WindowClassifier()
+        classifier.cacheClassification(.unknown(.axUnavailable), for: 101, pid: 500)
+        classifier.cacheClassification(.notTilable(.fixedSize), for: 102, pid: 500)
+        classifier.cacheClassification(.unknown(.axUnavailable), for: 201, pid: 600)
+        classifier.cacheClassification(.tilable, for: 202, pid: 600)
+
+        // PID recovery clears only PID 500's .axUnavailable entry
+        classifier.invalidateAXUnavailable(forPID: 500)
+        #expect(classifier.getCachedClassification(for: 101) == nil)
+        #expect(classifier.getCachedClassification(for: 102) == .notTilable(.fixedSize))
+        #expect(classifier.getCachedClassification(for: 201) == .unknown(.axUnavailable))
+        #expect(classifier.getCachedClassification(for: 202) == .tilable)
+
+        // Single-window retry invalidation clears only .axUnavailable, never .tilable
+        classifier.invalidateAXUnavailable(for: 201)
+        classifier.invalidateAXUnavailable(for: 202)
+        #expect(classifier.getCachedClassification(for: 201) == nil)
+        #expect(classifier.getCachedClassification(for: 202) == .tilable)
+    }
 }

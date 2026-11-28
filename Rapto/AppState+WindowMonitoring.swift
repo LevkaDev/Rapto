@@ -313,6 +313,9 @@ extension AppState {
     func appIsRespondingAgain(_ pid: pid_t) {
         groupIndicatorManager?.updateIndicators()
         guard NSRunningApplication(processIdentifier: pid) != nil else { return }
+        // Drop any cached `.axUnavailable` results for this app so the immediate follow-up check
+        // classifies newly opened windows right away instead of waiting for the 2 s cache TTL.
+        WindowClassifier.shared.invalidateAXUnavailable(forPID: pid)
         let isInLayout = layoutManager.screensWithActiveLayouts.contains { screenID in
             layoutManager.state(forScreenID: screenID).slots.contains { slot in
                 slot.windows.contains { $0.ownerPID == pid }
@@ -751,6 +754,9 @@ extension AppState {
             
             for newWindowID in trulyNewWindowIDs {
                 if let newWindow = currentWindows.first(where: { $0.windowID == newWindowID }) {
+                    if deferredNewWindowRetries[newWindowID] != nil {
+                        WindowClassifier.shared.invalidateAXUnavailable(for: newWindowID)
+                    }
                     var deferred = false
                     tryAutoGroupWindow(newWindow) {
                         deferred = true
