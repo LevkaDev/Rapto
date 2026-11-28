@@ -248,44 +248,178 @@ struct DesktopMoveGrabTests {
         #expect(DesktopMoveGrabPlanner.classifyHitChain(genericTabButton) == .control)
     }
 
-    @Test("Native chrome, web title bars, containers and scroll areas map to distinct tiers")
+    @Test("Native chrome, non-web containers, web content and scroll areas map to distinct tiers")
     func hitChainsClassifyIntoPriorityTiers() {
+        #expect(GrabHitTier.chrome < .container)
+        #expect(GrabHitTier.container < .webContent)
+        #expect(GrabHitTier.webContent < .fallback)
+        #expect(GrabHitTier.fallback < .control)
+
         #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXWindow", nil)]) == .chrome)
         #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXToolbar", nil), ("AXWindow", nil)]) == .chrome)
         #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXGroup", nil), ("AXToolbar", nil), ("AXWindow", nil)]) == .chrome)
         #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXStaticText", nil), ("AXWindow", nil)]) == .chrome)
 
-        // Web-drawn title bar (Orca / Antigravity / Vivaldi) is probed, not trusted blindly
-        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXGroup", nil), ("AXWebArea", nil), ("AXWindow", nil)]) == .webOrContainer)
-        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXWebArea", nil), ("AXWindow", nil)]) == .webOrContainer)
-        // Bare group/split outside toolbar (Yab / Hark / Simplenote)
-        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXGroup", nil), ("AXWindow", nil)]) == .webOrContainer)
-        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXSplitGroup", nil), ("AXWindow", nil)]) == .webOrContainer)
+        // Native container outside AXWebArea (Electron -webkit-app-region: drag, Yab / Hark / Simplenote)
+        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXGroup", nil), ("AXWindow", nil)]) == .container)
+        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXSplitGroup", nil), ("AXWindow", nil)]) == .container)
+
+        // Inside AXWebArea (Electron -webkit-app-region: no-drag or full-DOM title bar like Vivaldi)
+        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXGroup", nil), ("AXWebArea", nil), ("AXWindow", nil)]) == .webContent)
+        #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXWebArea", nil), ("AXWindow", nil)]) == .webContent)
 
         // Scroll area is fallback-only
         #expect(DesktopMoveGrabPlanner.classifyHitChain([("AXScrollArea", nil), ("AXSplitGroup", nil), ("AXWindow", nil)]) == .fallback)
     }
 
-    @Test("Candidate prioritization orders chrome before web/containers before fallback and skips controls")
+    @Test("Web-drawn tabs inside AXWebArea are rejected as controls while tab-bar headers stay eligible")
+    func webTabDOMClassesAreRejectedAsControls() {
+        // Real TradingView pattern: tab rendered as AXGroup/AXApplicationGroup with DOM class "tab"
+        let tradingViewTab: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXGroup", subrole: nil, domClasses: ["tab-title"]),
+            DesktopMoveAXNode(role: "AXGroup", subrole: "AXApplicationGroup", domClasses: ["tab", "active"]),
+            DesktopMoveAXNode(role: "AXGroup", subrole: "AXLandmarkBanner", domClasses: ["header"]),
+            DesktopMoveAXNode(role: "AXWebArea", subrole: nil, domClasses: []),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", domClasses: [])
+        ]
+        #expect(DesktopMoveGrabPlanner.classifyHitNodes(tradingViewTab) == .control)
+
+        // Direct hit on the tab container itself
+        let tabDirect = Array(tradingViewTab.dropFirst())
+        #expect(DesktopMoveGrabPlanner.classifyHitNodes(tabDirect) == .control)
+
+        // Empty web header or tab-bar wrapper (NOT an individual tab) remains webContent
+        let webHeader: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXGroup", subrole: "AXLandmarkBanner", domClasses: ["header", "tab-bar", "tabs"]),
+            DesktopMoveAXNode(role: "AXWebArea", subrole: nil, domClasses: []),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", domClasses: [])
+        ]
+        #expect(DesktopMoveGrabPlanner.classifyHitNodes(webHeader) == .webContent)
+
+        // Electron -webkit-app-region: drag hit bypasses AXWebArea completely -> native container tier
+        let electronDragZone: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXGroup", subrole: nil, domClasses: ["View"]),
+            DesktopMoveAXNode(role: "AXGroup", subrole: nil, domClasses: ["View"]),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", domClasses: [])
+        ]
+        #expect(DesktopMoveGrabPlanner.classifyHitNodes(electronDragZone) == .container)
+    }
+
+    @Test("Full-window AXTextArea canvas (e.g. Warp) falls back to probing only inside the traffic-light title-bar band")
+    func fullWindowTextCanvasFallsBackSafelyWithinTitleBarBand() {
+        let windowFrame = CGRect(x: 10, y: 807, width: 1341, height: 782)
+        let buttonFrame = CGRect(x: 61, y: 822.2, width: 16, height: 16) // midY = 830.2, maxY = 838.2
+        let warpCanvas: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXTextArea", frame: windowFrame),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+
+        // Level with traffic lights and top hairline strip -> eligible as lowest-priority .fallback
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .fallback
+        )
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 812)
+            ) == .fallback
+        )
+
+        // Below the traffic-light band (terminal body) -> stays .control
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 841)
+            ) == .control
+        )
+
+        // Frameless text window without traffic lights -> stays .control
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                warpCanvas, windowFrame: windowFrame, buttonFrame: nil,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .control
+        )
+
+        // Normal editor AXTextArea starting below a native title bar -> stays .control
+        let normalEditor: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXTextArea", frame: CGRect(x: 10, y: 835, width: 1341, height: 754)),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                normalEditor, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .control
+        )
+
+        // Full-window AXTextArea inside AXWebArea -> stays .control
+        let webTextArea: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXTextArea", frame: windowFrame),
+            DesktopMoveAXNode(role: "AXWebArea"),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                webTextArea, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 711, y: 830.2)
+            ) == .control
+        )
+
+        // Real control nested inside full-window canvas -> stays .control
+        let buttonInCanvas: [DesktopMoveAXNode] = [
+            DesktopMoveAXNode(role: "AXButton", subrole: "AXCloseButton"),
+            DesktopMoveAXNode(role: "AXTextArea", frame: windowFrame),
+            DesktopMoveAXNode(role: "AXWindow", subrole: "AXStandardWindow", frame: windowFrame)
+        ]
+        #expect(
+            DesktopMoveGrabPlanner.classifyHitNodes(
+                buttonInCanvas, windowFrame: windowFrame, buttonFrame: buttonFrame,
+                hitPoint: CGPoint(x: 29, y: 830.2)
+            ) == .control
+        )
+
+        // Direct helper check: non-AXTextArea or partial-width/height text areas never qualify
+        #expect(DesktopMoveGrabPlanner.isFullWindowTextCanvas(role: "AXTextArea", nodeFrame: windowFrame, windowFrame: windowFrame))
+        #expect(!DesktopMoveGrabPlanner.isFullWindowTextCanvas(role: "AXTextField", nodeFrame: windowFrame, windowFrame: windowFrame))
+        #expect(!DesktopMoveGrabPlanner.isFullWindowTextCanvas(
+            role: "AXTextArea",
+            nodeFrame: CGRect(x: 10, y: 807, width: 600, height: 782),
+            windowFrame: windowFrame
+        ))
+        #expect(!DesktopMoveGrabPlanner.isFullWindowTextCanvas(
+            role: "AXTextArea",
+            nodeFrame: CGRect(x: 10, y: 807, width: 1341, height: 40),
+            windowFrame: windowFrame
+        ))
+    }
+
+    @Test("Candidate prioritization orders chrome, non-web containers, web content, then fallback and skips controls")
     func prioritizeCandidatesOrdersByTierAndDropsDuplicates() {
+        // Simulates TradingView / Orca: btn+10 (.webContent) appears before empty drag header (.container)
         let candidates: [(CGPoint, GrabHitTier)] = [
-            (CGPoint(x: 100, y: 50), .fallback),
+            (CGPoint(x: 91, y: 50), .webContent),
+            (CGPoint(x: 150, y: 50), .fallback),
             (CGPoint(x: 200, y: 50), .control),
-            (CGPoint(x: 300, y: 50), .webOrContainer),
+            (CGPoint(x: 713, y: 50), .container),
             (CGPoint(x: 400, y: 50), .chrome),
             (CGPoint(x: 408, y: 52), .chrome), // duplicate of 400
-            (CGPoint(x: 500, y: 50), .webOrContainer),
+            (CGPoint(x: 500, y: 50), .container),
         ]
 
         let ordered = DesktopMoveGrabPlanner.prioritizeCandidates(
             candidates,
             excluding: [CGPoint(x: 505, y: 50)],
-            limit: 4
+            limit: 5
         )
         #expect(ordered == [
-            CGPoint(x: 400, y: 50),
-            CGPoint(x: 300, y: 50),
-            CGPoint(x: 100, y: 50),
+            CGPoint(x: 400, y: 50),  // .chrome
+            CGPoint(x: 713, y: 50),  // .container (beats earlier .webContent!)
+            CGPoint(x: 91, y: 50),   // .webContent
+            CGPoint(x: 150, y: 50),  // .fallback
         ])
     }
 
@@ -341,6 +475,36 @@ struct DesktopMoveGrabTests {
         let tiny = CGRect(x: 0, y: 34, width: 120, height: 300)
         let buttons = CGRect(x: 58, y: 43, width: 14, height: 14)
         #expect(memory.resolve(for: "app.example.tight", in: tiny, buttonFrame: buttons) == nil)
+    }
+
+    @Test("Failed carry anchors are remembered, track window moves, invalidate cache and clear on success")
+    func failedCarryMemoryExcludesBadSpotsAndClearsOnSuccess() {
+        var memory = DesktopMoveGrabMemory()
+        let appKey = "com.tradingview.tradingviewapp.desktop"
+        let frame = CGRect(x: 9, y: 803, width: 1343, height: 786)
+        let buttons = CGRect(x: 65, y: 812, width: 16, height: 16) // maxX = 81, midY = 820
+        let tabSpot = CGPoint(x: 91, y: 820)
+        let headerSpot = CGPoint(x: 713.5, y: 820)
+
+        memory.remember(point: tabSpot, in: frame, buttonFrame: buttons, for: appKey)
+        #expect(memory.resolve(for: appKey, in: frame, buttonFrame: buttons) == tabSpot)
+
+        // Carry failed at tabSpot -> positive cache is invalidated and tabSpot is marked rejected
+        memory.rememberFailedCarry(point: tabSpot, in: frame, buttonFrame: buttons, for: appKey)
+        #expect(memory.resolve(for: appKey, in: frame, buttonFrame: buttons) == nil)
+        #expect(memory.isRejected(tabSpot, for: appKey, in: frame, buttonFrame: buttons))
+        #expect(memory.isRejected(CGPoint(x: 100, y: 820), for: appKey, in: frame, buttonFrame: buttons))
+        #expect(!memory.isRejected(headerSpot, for: appKey, in: frame, buttonFrame: buttons))
+
+        // Rejection follows the window when it moves to another position
+        let movedFrame = CGRect(x: 509, y: 103, width: 1343, height: 786)
+        let movedButtons = CGRect(x: 565, y: 112, width: 16, height: 16)
+        let movedRejected = memory.rejectedPoints(for: appKey, in: movedFrame, buttonFrame: movedButtons)
+        #expect(movedRejected == [CGPoint(x: 591, y: 120)])
+
+        // Clearing rejections after a successful carry resets the list
+        memory.clearRejections(for: appKey)
+        #expect(memory.rejectedPoints(for: appKey, in: frame, buttonFrame: buttons).isEmpty)
     }
 
     // MARK: - Inward drag, dual CG+AX detection, raise check & safer release

@@ -86,12 +86,17 @@ nonisolated enum DesktopMoveGrabAnchor: Equatable, Sendable {
     }
 }
 
-/// Session memory of proven title-bar grab anchors keyed by app identifier.
+/// Session memory of proven and carry-rejected title-bar grab anchors keyed by app identifier.
 nonisolated struct DesktopMoveGrabMemory: Sendable {
     private var anchors: [String: DesktopMoveGrabAnchor] = [:]
     /// Frame-relative backup recorded alongside button-relative anchors so a cached spot still
     /// resolves when an App-Napped app hasn't reported traffic-light buttons via Accessibility yet.
     private var frameFallbacks: [String: DesktopMoveGrabAnchor] = [:]
+    /// Anchors where a probe drag moved the window (e.g. an Electron JS tab drag) yet WindowServer
+    /// did not carry it across desktops; excluded on subsequent moves until a carry succeeds.
+    private var rejectedAnchors: [String: [DesktopMoveGrabAnchor]] = [:]
+    private static let maxRejectedPerApp = 6
+    private static let rejectionRadius: CGFloat = 24
 
     mutating func remember(point: CGPoint, in frame: CGRect, buttonFrame: CGRect?, for appKey: String) {
         guard !appKey.isEmpty else { return }
@@ -114,8 +119,52 @@ nonisolated struct DesktopMoveGrabMemory: Sendable {
         frameFallbacks.removeValue(forKey: appKey)
     }
 
+    /// Invalidates the cached spot and records `point` as rejected after a desktop carry fails,
+    /// so retries skip spots that only move a window in JavaScript without native WindowServer carry.
+    mutating func rememberFailedCarry(point: CGPoint, in frame: CGRect, buttonFrame: CGRect?, for appKey: String) {
+        guard !appKey.isEmpty else { return }
+        invalidate(for: appKey)
+        guard !isRejected(point, for: appKey, in: frame, buttonFrame: buttonFrame) else { return }
+        let anchor = DesktopMoveGrabAnchor.record(point: point, in: frame, buttonFrame: buttonFrame)
+        var list = rejectedAnchors[appKey] ?? []
+        list.append(anchor)
+        if list.count > Self.maxRejectedPerApp {
+            list.removeFirst(list.count - Self.maxRejectedPerApp)
+        }
+        rejectedAnchors[appKey] = list
+    }
+
+    func rejectedPoints(for appKey: String, in frame: CGRect, buttonFrame: CGRect?) -> [CGPoint] {
+        (rejectedAnchors[appKey] ?? []).compactMap { $0.resolve(in: frame, buttonFrame: buttonFrame) }
+    }
+
+    func isRejected(_ point: CGPoint, for appKey: String, in frame: CGRect, buttonFrame: CGRect?) -> Bool {
+        rejectedPoints(for: appKey, in: frame, buttonFrame: buttonFrame).contains {
+            abs($0.x - point.x) < Self.rejectionRadius && abs($0.y - point.y) < Self.rejectionRadius
+        }
+    }
+
+    mutating func clearRejections(for appKey: String) {
+        rejectedAnchors.removeValue(forKey: appKey)
+    }
+
     func anchor(for appKey: String) -> DesktopMoveGrabAnchor? {
         anchors[appKey]
+    }
+}
+
+/// Single Accessibility node along an ancestor hit chain used to classify a title-bar spot.
+nonisolated struct DesktopMoveAXNode: Equatable, Sendable {
+    let role: String
+    let subrole: String?
+    let domClasses: [String]
+    let frame: CGRect?
+
+    init(role: String, subrole: String? = nil, domClasses: [String] = [], frame: CGRect? = nil) {
+        self.role = role
+        self.subrole = subrole
+        self.domClasses = domClasses
+        self.frame = frame
     }
 }
 
@@ -123,12 +172,16 @@ nonisolated struct DesktopMoveGrabMemory: Sendable {
 nonisolated enum GrabHitTier: Int, Comparable, Sendable {
     /// Native window or toolbar chrome (or window title text) outside any control or web view.
     case chrome = 0
-    /// Web-drawn or container chrome (AXWebArea, AXGroup, AXSplitGroup, AXUnknown) outside controls.
-    case webOrContainer = 1
-    /// Other non-control container (e.g. AXScrollArea, AXImage); tried only if higher tiers fail.
-    case fallback = 2
+    /// Native non-web container (`AXGroup`, `AXSplitGroup`, `AXUnknown` outside `AXWebArea`),
+    /// including Electron/Chromium `-webkit-app-region: drag` title-bar regions.
+    case container = 1
+    /// Elements inside `AXWebArea` outside interactive controls (Electron `-webkit-app-region: no-drag`
+    /// web chrome or full-DOM title bars); tried only after native containers.
+    case webContent = 2
+    /// Other non-control container (e.g. `AXScrollArea`, `AXImage`); tried only if higher tiers fail.
+    case fallback = 3
     /// Interactive control (or descendant of one); must never be pressed.
-    case control = 3
+    case control = 4
 
     static func < (lhs: GrabHitTier, rhs: GrabHitTier) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -155,33 +208,101 @@ nonisolated enum DesktopMoveGrabPlanner {
         "AXTextLink"
     ]
 
+    /// Exact DOM class tokens inside `AXWebArea` that identify a custom web-drawn tab rather than
+    /// empty title-bar chrome (e.g. Electron apps where dragging a tab tears it off in JS instead
+    /// of triggering a native WindowServer window drag).
+    static let webControlDOMClasses: Set<String> = [
+        "tab"
+    ]
+
     /// Native chrome roles that typically drag the window immediately when outside controls and web views.
     static let nativeChromeRoles: Set<String> = [
         "AXWindow", "AXToolbar", "AXStaticText"
     ]
 
-    /// Container or web-drawn roles that may drag the window depending on the app (probed before trusting).
+    /// Container roles outside `AXWebArea` that often back draggable title bars (probed before trusting).
     static let containerChromeRoles: Set<String> = [
-        "AXWebArea", "AXGroup", "AXSplitGroup", "AXUnknown"
+        "AXGroup", "AXSplitGroup", "AXUnknown"
     ]
 
     /// Classifies an Accessibility ancestor chain (from hit leaf up toward `AXWindow`) into a grab tier.
     /// Any control role or subrole anywhere along the chain rejects the spot as `.control`.
     static func classifyHitChain(_ chain: [(role: String, subrole: String?)]) -> GrabHitTier {
+        classifyHitNodes(chain.map { DesktopMoveAXNode(role: $0.role, subrole: $0.subrole) })
+    }
+
+    /// Whether an Accessibility node is a full-window GPU/custom-rendered canvas exposed as `AXTextArea`
+    /// (e.g. Warp's `NSWindowStyleMaskFullSizeContentView` terminal view) that covers the entire window
+    /// from its top edge, rather than a regular text editor placed below a title bar.
+    static func isFullWindowTextCanvas(
+        role: String,
+        nodeFrame: CGRect?,
+        windowFrame: CGRect?
+    ) -> Bool {
+        guard role == "AXTextArea",
+              let nodeFrame,
+              let windowFrame,
+              windowFrame.width >= 40,
+              windowFrame.height >= 40 else {
+            return false
+        }
+        return nodeFrame.minY <= windowFrame.minY + 4
+            && nodeFrame.width >= windowFrame.width * 0.9
+            && nodeFrame.height >= windowFrame.height * 0.9
+    }
+
+    /// Whether `point` lies inside the vertical title-bar band from the window's top edge down to its
+    /// traffic-light buttons, preventing full-window canvas probes from reaching content below.
+    static func isWithinTitleBarButtonBand(
+        point: CGPoint?,
+        windowFrame: CGRect?,
+        buttonFrame: CGRect?
+    ) -> Bool {
+        guard let point, let windowFrame, let buttonFrame else { return false }
+        return point.y >= windowFrame.minY && point.y <= buttonFrame.maxY
+    }
+
+    /// Classifies an Accessibility ancestor chain (including optional Chromium/WebKit `AXDOMClassList`
+    /// tokens and full-window custom canvas frames) into a grab tier. Native containers outside
+    /// `AXWebArea` (such as Electron `-webkit-app-region: drag` areas) rank strictly ahead of elements
+    /// inside `AXWebArea`.
+    static func classifyHitNodes(
+        _ chain: [DesktopMoveAXNode],
+        windowFrame: CGRect? = nil,
+        buttonFrame: CGRect? = nil,
+        hitPoint: CGPoint? = nil
+    ) -> GrabHitTier {
         guard let leaf = chain.first else { return .control }
         var hasWebArea = false
         var insideToolbar = false
+        var sawWebControlClass = false
+        var sawFullWindowTextCanvas = false
 
         for node in chain {
             if node.role == "AXWindow" { break }
+            if isFullWindowTextCanvas(role: node.role, nodeFrame: node.frame, windowFrame: windowFrame) {
+                sawFullWindowTextCanvas = true
+                continue
+            }
             if controlRoles.contains(node.role) { return .control }
             if let subrole = node.subrole, controlSubroles.contains(subrole) { return .control }
-            if node.role == "AXWebArea" { hasWebArea = true }
+            if node.role == "AXWebArea" {
+                hasWebArea = true
+            } else if !hasWebArea && node.domClasses.contains(where: { webControlDOMClasses.contains($0.lowercased()) }) {
+                sawWebControlClass = true
+            }
             if node.role == "AXToolbar" { insideToolbar = true }
         }
 
+        if sawFullWindowTextCanvas {
+            guard !hasWebArea,
+                  isWithinTitleBarButtonBand(point: hitPoint, windowFrame: windowFrame, buttonFrame: buttonFrame) else {
+                return .control
+            }
+            return .fallback
+        }
         if hasWebArea {
-            return .webOrContainer
+            return sawWebControlClass ? .control : .webContent
         }
         if nativeChromeRoles.contains(leaf.role) {
             return .chrome
@@ -190,7 +311,7 @@ nonisolated enum DesktopMoveGrabPlanner {
             return .chrome
         }
         if containerChromeRoles.contains(leaf.role) {
-            return .webOrContainer
+            return .container
         }
         return .fallback
     }
