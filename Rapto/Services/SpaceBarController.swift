@@ -146,7 +146,7 @@ enum SpaceBarMoveTarget: Equatable {
 enum SpaceBarPresentation: String, CaseIterable, Identifiable {
     case always
     case onHover
-    /// On hover on screens with a notch, where the menu bar has no room. Always on the others.
+    /// In the menu bar when there is room; auto-hides below it on notched screens or when crowded.
     case automatic
 
     var id: String { rawValue }
@@ -155,7 +155,7 @@ enum SpaceBarPresentation: String, CaseIterable, Identifiable {
         switch self {
         case .always: return "Always On"
         case .onHover: return "Auto-Hide"
-        case .automatic: return "Notched Screens"
+        case .automatic: return "Automatic"
         }
     }
 }
@@ -261,14 +261,19 @@ final class SpaceBarController: ObservableObject {
             }
         }
     }
-    var presentation: SpaceBarPresentation = .automatic {
+    @Published var presentation: SpaceBarPresentation = .automatic {
         didSet {
             guard presentation != oldValue else { return }
             cancelHoverAnimations()
             revealed.removeAll()
-            if started { layoutPanels() }
+            if started {
+                applyStyle()
+                layoutPanels()
+            }
         }
     }
+    /// Displays whose pill grew too wide for the center of the menu bar and stepped below it on hover.
+    @Published private(set) var crowdedDisplays = Set<String>()
     /// Displays whose hover-only pill is showing right now.
     private var revealed = Set<String>()
     /// Displays currently running a hover fade-out animation so refresh ticks do not cut it short.
@@ -369,11 +374,11 @@ final class SpaceBarController: ObservableObject {
         askForSwitchPermissionIfNeeded()
     }
 
-    /// The style drawn on this display. On a screen with a notch the pill hangs
-    /// below the menu bar, over windows, where only the dark pill stays readable.
+    /// The style drawn on this display. Whenever the pill hangs below the menu bar (notched screens,
+    /// Auto-Hide, or crowded Automatic), it sits over windows where only the dark pill stays readable.
     func look(displayID: String) -> SpaceBarStyle {
         guard style != .dark, let screen = screensByDisplay[displayID] ?? screen(forDisplayID: displayID) else { return style }
-        return hasNotch(screen) ? .dark : style
+        return placesBelowMenuBar(screen, displayID: displayID) ? .dark : style
     }
 
     /// App icon size in the pill, in step with the menu bar's own icons: 16 pt in a
@@ -2541,7 +2546,27 @@ final class SpaceBarController: ObservableObject {
     func updateSize(_ size: CGSize, for displayID: String) {
         guard size.width > 1, size.height > 1, let panel = panels[displayID] else { return }
         guard let screen = screen(forDisplayID: displayID) else { return }
-        place(panel, on: screen, size: size)
+        let wasCrowded = crowdedDisplays.contains(displayID)
+        let nowCrowded = Self.isCrowdedInMenuBar(
+            panelWidth: size.width, screenWidth: screen.frame.width, wasCrowded: wasCrowded
+        )
+        if nowCrowded != wasCrowded {
+            if nowCrowded {
+                crowdedDisplays.insert(displayID)
+            } else {
+                crowdedDisplays.remove(displayID)
+            }
+            panel.hasShadow = look(displayID: displayID) == .dark
+            panel.invalidateShadow()
+            place(panel, on: screen, size: size, displayID: displayID)
+            applyPresentation(to: panel, displayID: displayID, on: screen)
+            updatePointerTracking(needed: needsPointerTracking())
+            if nowCrowded, presentation == .automatic, !hasNotch(screen), !fullscreenDisplays.contains(displayID) {
+                flash(displayID: displayID)
+            }
+        } else {
+            place(panel, on: screen, size: size, displayID: displayID)
+        }
     }
 
     // MARK: - Refresh
@@ -2624,28 +2649,125 @@ final class SpaceBarController: ObservableObject {
     // Context: A display's current desktop is full screen if its type in the desktop list is not 0.
     //          The bar then behaves as in "on hover" mode and slides out together with
     //          the menu bar when the pointer is at the top edge.
-    private func isHoverOnly(_ screen: NSScreen, displayID: String) -> Bool {
-        if fullscreenDisplays.contains(displayID) { return true }
+    /// Reserved horizontal menu-bar room on both sides combined (app menus left + status icons right)
+    /// before an Automatic Desktops Bar steps below the menu bar on hover.
+    nonisolated static let reservedMenuBarSidesWidth: CGFloat = 880
+    /// Hysteresis margin (pt) so style or single-window width changes near the threshold never oscillate.
+    nonisolated static let menuBarCrowdingHysteresis: CGFloat = 32
+
+    /// Whether a Desktops Bar of `panelWidth` is too wide to sit comfortably in the center of a
+    /// `screenWidth`-wide menu bar without overlapping app menus or status bar icons.
+    nonisolated static func isCrowdedInMenuBar(
+        panelWidth: CGFloat,
+        screenWidth: CGFloat,
+        wasCrowded: Bool
+    ) -> Bool {
+        guard panelWidth > 1, screenWidth > 0 else { return false }
+        let maxInlineWidth = max(0, min(screenWidth - reservedMenuBarSidesWidth, screenWidth * 0.5))
+        if wasCrowded {
+            return panelWidth > max(0, maxInlineWidth - menuBarCrowdingHysteresis)
+        }
+        return panelWidth > maxInlineWidth
+    }
+
+    /// Whether the Desktops Bar should auto-hide until hovered on this display.
+    nonisolated static func shouldHoverOnly(
+        presentation: SpaceBarPresentation,
+        hasNotch: Bool,
+        isFullscreen: Bool,
+        isCrowded: Bool
+    ) -> Bool {
+        if isFullscreen { return true }
         switch presentation {
         case .always: return false
         case .onHover: return true
-        case .automatic: return hasNotch(screen)
+        case .automatic: return hasNotch || isCrowded
         }
+    }
+
+    /// Whether the Desktops Bar should sit below the menu bar (instead of inside it) so it never
+    /// covers app menus or right-side status icons.
+    nonisolated static func shouldPlaceBelowMenuBar(
+        presentation: SpaceBarPresentation,
+        hasNotch: Bool,
+        isFullscreen: Bool,
+        isCrowded: Bool
+    ) -> Bool {
+        if hasNotch { return true }
+        if isFullscreen { return false }
+        switch presentation {
+        case .always: return false
+        case .onHover: return true
+        case .automatic: return isCrowded
+        }
+    }
+
+    /// Narrow center hover strip in the menu bar so moving the pointer over app menus (left) or
+    /// status bar icons (right) never accidentally reveals a wide Desktops Bar.
+    nonisolated static func hoverZoneRect(
+        screenFrame: CGRect,
+        menuBarHeight: CGFloat,
+        notchWidth: CGFloat?
+    ) -> CGRect {
+        let width: CGFloat
+        if let notchWidth, notchWidth > 0 {
+            width = max(notchWidth, 120)
+        } else {
+            width = min(200, max(120, screenFrame.width * 0.25))
+        }
+        // One point taller: at the very top edge the pointer sits on maxY, which a rect does not contain.
+        return CGRect(
+            x: screenFrame.midX - width / 2,
+            y: screenFrame.maxY - menuBarHeight,
+            width: width,
+            height: menuBarHeight + 1
+        )
+    }
+
+    private func isHoverOnly(_ screen: NSScreen, displayID: String) -> Bool {
+        Self.shouldHoverOnly(
+            presentation: presentation,
+            hasNotch: hasNotch(screen),
+            isFullscreen: fullscreenDisplays.contains(displayID),
+            isCrowded: crowdedDisplays.contains(displayID)
+        )
+    }
+
+    private func placesBelowMenuBar(_ screen: NSScreen, displayID: String) -> Bool {
+        Self.shouldPlaceBelowMenuBar(
+            presentation: presentation,
+            hasNotch: hasNotch(screen),
+            isFullscreen: fullscreenDisplays.contains(displayID),
+            isCrowded: crowdedDisplays.contains(displayID)
+        )
+    }
+
+    private func needsPointerTracking() -> Bool {
+        for (displayID, screen) in screensByDisplay {
+            if menuBarHeight(of: screen) < 8 && !fullscreenDisplays.contains(displayID) {
+                return true
+            }
+            if isHoverOnly(screen, displayID: displayID) {
+                return true
+            }
+        }
+        return false
     }
 
     private func hasNotch(_ screen: NSScreen) -> Bool {
         screen.safeAreaInsets.top > 0
     }
 
-    /// The pointer opens the pill here: the notch, or the middle of the menu bar.
-    private func hoverZone(on screen: NSScreen, panel: NSPanel) -> CGRect {
+    /// The pointer opens the pill here: the notch, or a narrow strip in the center of the menu bar.
+    private func hoverZone(on screen: NSScreen) -> CGRect {
         let menuBar = max(menuBarHeight(of: screen), screen.safeAreaInsets.top, NSStatusBar.system.thickness)
-        var width = max(panel.frame.width, 200)
+        let notchWidth: CGFloat?
         if hasNotch(screen), let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
-            width = screen.frame.width - left.width - right.width
+            notchWidth = screen.frame.width - left.width - right.width
+        } else {
+            notchWidth = nil
         }
-        // One point taller: at the very top edge the pointer sits on maxY, which a rect does not contain.
-        return CGRect(x: screen.frame.midX - width / 2, y: screen.frame.maxY - menuBar, width: width, height: menuBar + 1)
+        return Self.hoverZoneRect(screenFrame: screen.frame, menuBarHeight: menuBar, notchWidth: notchWidth)
     }
 
     /// The notch rectangle in AppKit coordinates when `screen` hides its Desktops Bar
@@ -2679,8 +2801,8 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func pointer(_ mouse: NSPoint, keeps panel: NSPanel, on screen: NSScreen, displayID: String) -> Bool {
-        if hoverZone(on: screen, panel: panel).contains(mouse) { return true }
-        // The gap between the notch and the pill must not close it.
+        if hoverZone(on: screen).contains(mouse) { return true }
+        // The gap between the notch/menu bar and the pill must not close it.
         return revealed.contains(displayID) && panel.frame.insetBy(dx: -12, dy: -12).contains(mouse)
     }
 
@@ -2765,17 +2887,21 @@ final class SpaceBarController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.35, flashLeft), execute: work)
     }
 
+    private func flash(displayID: String) {
+        flashUntil[displayID] = Date().addingTimeInterval(1.2)
+        reveal(displayID)
+        hideWork[displayID]?.cancel()
+        hideWork[displayID] = nil
+        scheduleHide(displayID)
+    }
+
     /// Show a hover-only pill for a moment after a desktop switch, so the new desktop is visible.
     private func flashHoverPanels() {
         refresh()
         for (displayID, _) in panels {
             guard let screen = screen(forDisplayID: displayID), isHoverOnly(screen, displayID: displayID),
                   !fullscreenDisplays.contains(displayID) else { continue }
-            flashUntil[displayID] = Date().addingTimeInterval(1.2)
-            reveal(displayID)
-            hideWork[displayID]?.cancel()
-            hideWork[displayID] = nil
-            scheduleHide(displayID)
+            flash(displayID: displayID)
         }
     }
 
@@ -3239,11 +3365,27 @@ final class SpaceBarController: ObservableObject {
                 needsPointer = true
                 continue
             }
+            let wasCrowded = crowdedDisplays.contains(displayID)
+            let nowCrowded = Self.isCrowdedInMenuBar(
+                panelWidth: panel.frame.width, screenWidth: screen.frame.width, wasCrowded: wasCrowded
+            )
+            if nowCrowded != wasCrowded {
+                if nowCrowded {
+                    crowdedDisplays.insert(displayID)
+                } else {
+                    crowdedDisplays.remove(displayID)
+                }
+            }
             if isHoverOnly(screen, displayID: displayID) {
                 needsPointer = true
             }
+            let shouldHaveShadow = look(displayID: displayID) == .dark
+            if panel.hasShadow != shouldHaveShadow {
+                panel.hasShadow = shouldHaveShadow
+                panel.invalidateShadow()
+            }
             let wasVisible = panel.isVisible
-            place(panel, on: screen, size: panel.frame.size)
+            place(panel, on: screen, size: panel.frame.size, displayID: displayID)
             applyPresentation(to: panel, displayID: displayID, on: screen)
             if !wasVisible {
                 panel.orderFrontRegardless()
@@ -3253,6 +3395,7 @@ final class SpaceBarController: ObservableObject {
         for displayID in panels.keys where !seen.contains(displayID) {
             cancelHoverAnimations(for: displayID)
             revealed.remove(displayID)
+            crowdedDisplays.remove(displayID)
             flashUntil[displayID] = nil
             hideAnimationTokens[displayID] = nil
             panels[displayID]?.orderOut(nil)
@@ -3296,20 +3439,21 @@ final class SpaceBarController: ObservableObject {
         return panel
     }
 
-    /// Computes an integral panel frame centered in the menu bar (or below a notch) without
-    /// `NSRect.integral` expanding width or height by 1 pt when an origin lands on `.5` (e.g. 25 pt bars).
+    /// Computes an integral panel frame centered in the menu bar (or below it when notched,
+    /// auto-hidden, or crowded) without `NSRect.integral` expanding width or height by 1 pt on odd bars.
     nonisolated static func panelFrame(
         size: CGSize,
         screenFrame: CGRect,
         visibleFrame: CGRect,
-        safeAreaTop: CGFloat
+        safeAreaTop: CGFloat,
+        belowMenuBar: Bool = false
     ) -> NSRect {
         // Subtract a tiny epsilon before ceiling so floating-point noise like 413.0001 stays 413.
         let width = (max(size.width, 24) - 0.001).rounded(.up)
         let height = (max(size.height, 22) - 0.001).rounded(.up)
         let x = (screenFrame.midX - width / 2).rounded()
         let y: CGFloat
-        if safeAreaTop > 0 {
+        if safeAreaTop > 0 || belowMenuBar {
             y = (visibleFrame.maxY - height - 2).rounded()
         } else {
             let menuBar = screenFrame.maxY - visibleFrame.maxY
@@ -3326,12 +3470,13 @@ final class SpaceBarController: ObservableObject {
             || abs(current.height - target.height) > tolerance
     }
 
-    private func place(_ panel: NSPanel, on screen: NSScreen, size: CGSize) {
+    private func place(_ panel: NSPanel, on screen: NSScreen, size: CGSize, displayID: String) {
         let frame = Self.panelFrame(
             size: size,
             screenFrame: screen.frame,
             visibleFrame: screen.visibleFrame,
-            safeAreaTop: screen.safeAreaInsets.top
+            safeAreaTop: screen.safeAreaInsets.top,
+            belowMenuBar: placesBelowMenuBar(screen, displayID: displayID)
         )
         let current = panel.frame
         guard Self.shouldUpdatePanelFrame(current: current, target: frame) else { return }

@@ -208,4 +208,89 @@ struct SpaceBarStabilityTests {
             preferred: splash, isPreferredLive: false, liveWindows: []
         ) == nil)
     }
+
+    // MARK: - Menu bar overlap prevention & narrow hover zone
+
+    @Test("hoverZoneRect stays narrow at the center of the menu bar so wide bars never block status icons")
+    func hoverZoneStaysNarrowAndCentered() {
+        let laptop = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        // Even if the bar itself is 800 pt wide, the trigger strip stays narrow in the center
+        let zone = SpaceBarController.hoverZoneRect(
+            screenFrame: laptop, menuBarHeight: 24, notchWidth: nil
+        )
+        #expect(zone.width <= 200)
+        #expect(zone.midX == laptop.midX)
+        #expect(zone.minY == laptop.maxY - 24)
+        #expect(zone.maxY == laptop.maxY + 1)
+
+        // Notched display uses the notch width (clamped to >= 120 pt)
+        let notched = SpaceBarController.hoverZoneRect(
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            menuBarHeight: 37,
+            notchWidth: 184
+        )
+        #expect(notched.width == 184)
+        #expect(notched.midX == 756)
+    }
+
+    @Test("isCrowdedInMenuBar detects overflow on laptop/Retina screens with hysteresis and leaves ultrawides inline")
+    func menuBarCrowdingWithHysteresis() {
+        // 1440 pt Retina MacBook: max inline width = min(1440 - 880, 720) = 560 pt
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 500, screenWidth: 1440, wasCrowded: false))
+        #expect(SpaceBarController.isCrowdedInMenuBar(panelWidth: 580, screenWidth: 1440, wasCrowded: false))
+
+        // Hysteresis (32 pt): 545 pt stays crowded until it shrinks to <= 528 pt
+        #expect(SpaceBarController.isCrowdedInMenuBar(panelWidth: 545, screenWidth: 1440, wasCrowded: true))
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 520, screenWidth: 1440, wasCrowded: true))
+
+        // 1920 pt scaled Retina: max inline width = min(1040, 960) = 960 pt
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 900, screenWidth: 1920, wasCrowded: false))
+        #expect(SpaceBarController.isCrowdedInMenuBar(panelWidth: 980, screenWidth: 1920, wasCrowded: false))
+
+        // 3840 pt ultrawide: stays inline even with a wide bar
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 1400, screenWidth: 3840, wasCrowded: false))
+    }
+
+    @Test("Auto-Hide and crowded Automatic bars hover below the menu bar while roomy Automatic bars stay inline")
+    func presentationHoverAndPlacementRules() {
+        // Auto-Hide (.onHover) on a non-notched screen hovers and sits below the menu bar
+        #expect(SpaceBarController.shouldHoverOnly(presentation: .onHover, hasNotch: false, isFullscreen: false, isCrowded: false))
+        #expect(SpaceBarController.shouldPlaceBelowMenuBar(presentation: .onHover, hasNotch: false, isFullscreen: false, isCrowded: false))
+
+        // Automatic on a roomy non-notched screen stays inline and always visible
+        #expect(!SpaceBarController.shouldHoverOnly(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: false))
+        #expect(!SpaceBarController.shouldPlaceBelowMenuBar(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: false))
+
+        // Automatic on a crowded non-notched screen auto-hides below the menu bar
+        #expect(SpaceBarController.shouldHoverOnly(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: true))
+        #expect(SpaceBarController.shouldPlaceBelowMenuBar(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: true))
+
+        // Notched display always places below the menu bar
+        #expect(SpaceBarController.shouldPlaceBelowMenuBar(presentation: .always, hasNotch: true, isFullscreen: false, isCrowded: false))
+        #expect(!SpaceBarController.shouldHoverOnly(presentation: .always, hasNotch: true, isFullscreen: false, isCrowded: false))
+
+        // Always On on a non-notched display honors the user's explicit inline choice
+        #expect(!SpaceBarController.shouldHoverOnly(presentation: .always, hasNotch: false, isFullscreen: false, isCrowded: true))
+        #expect(!SpaceBarController.shouldPlaceBelowMenuBar(presentation: .always, hasNotch: false, isFullscreen: false, isCrowded: true))
+
+        // Fullscreen spaces hover without dropping below the hidden menu bar
+        #expect(SpaceBarController.shouldHoverOnly(presentation: .always, hasNotch: false, isFullscreen: true, isCrowded: false))
+        #expect(!SpaceBarController.shouldPlaceBelowMenuBar(presentation: .onHover, hasNotch: false, isFullscreen: true, isCrowded: false))
+    }
+
+    @Test("panelFrame places below the menu bar on non-notched displays when belowMenuBar is true")
+    func panelFramePlacesBelowMenuBarWhenRequested() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 876) // 24 pt menu bar, no notch
+
+        let below = SpaceBarController.panelFrame(
+            size: CGSize(width: 680, height: 26),
+            screenFrame: screen,
+            visibleFrame: visible,
+            safeAreaTop: 0,
+            belowMenuBar: true
+        )
+        #expect(below == CGRect(x: 380, y: 848, width: 680, height: 26))
+        #expect(below.maxY <= visible.maxY)
+    }
 }
