@@ -886,6 +886,9 @@ class AppState: ObservableObject {
     
     /// Last known window IDs (to detect new windows)
     var lastKnownWindowIDs: Set<CGWindowID> = []
+    /// Retry counts for newly seen windows deferred while their app was responding, so permanently
+    /// non-AX helper windows never loop forever.
+    var deferredNewWindowRetries: [CGWindowID: Int] = [:]
     
     /// Window IDs that existed when layout was applied (should not be auto-grouped)
     var windowIDsAtLayoutApply: Set<CGWindowID> = []

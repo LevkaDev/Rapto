@@ -86,6 +86,7 @@ class WindowClassifier {
     // MARK: - Cache
     
     private struct CacheEntry {
+        let pid: pid_t
         let classification: WindowClassification
         let timestamp: Date
     }
@@ -104,7 +105,7 @@ class WindowClassifier {
     // Nothing fills this set and there is no UI for it, so `canOverrideHeuristics` is always false.
     var userWhitelistedBundleIDs: Set<String> = []
     
-    private init() {}
+    init() {}
     
     // MARK: - Public API
     
@@ -116,11 +117,35 @@ class WindowClassifier {
         
         let classification = performClassification(window)
         
-        cacheClassification(classification, for: window.windowID)
+        cacheClassification(classification, for: window.windowID, pid: window.ownerPID)
         
         logClassification(window, classification)
         
         return classification
+    }
+
+    /// Clears a cached `.axUnavailable` result for one window before a deferred retry, leaving
+    /// `.tilable` and `.notTilable` entries untouched.
+    func invalidateAXUnavailable(for windowID: CGWindowID) {
+        cacheQueue.sync {
+            guard let entry = cache[windowID],
+                  Self.isAXUnavailable(entry.classification) else { return }
+            cache.removeValue(forKey: windowID)
+        }
+    }
+
+    /// Clears cached `.axUnavailable` results for an app that started answering Accessibility again,
+    /// leaving `.tilable` and `.notTilable` entries untouched.
+    func invalidateAXUnavailable(forPID pid: pid_t) {
+        cacheQueue.sync {
+            cache = cache.filter { _, entry in
+                !(entry.pid == pid && Self.isAXUnavailable(entry.classification))
+            }
+        }
+    }
+
+    private static func isAXUnavailable(_ classification: WindowClassification) -> Bool {
+        classification.decision == .unknown && classification.reasons.contains(.axUnavailable)
     }
     
     /// For auto-operations: unknown is treated as notTilable.
@@ -477,7 +502,7 @@ class WindowClassifier {
     
     // MARK: - Cache Management
     
-    private func getCachedClassification(for windowID: CGWindowID) -> WindowClassification? {
+    func getCachedClassification(for windowID: CGWindowID) -> WindowClassification? {
         return cacheQueue.sync {
             guard let entry = cache[windowID] else { return nil }
             
@@ -490,7 +515,7 @@ class WindowClassifier {
         }
     }
     
-    private func cacheClassification(_ classification: WindowClassification, for windowID: CGWindowID) {
+    func cacheClassification(_ classification: WindowClassification, for windowID: CGWindowID, pid: pid_t) {
         cacheQueue.sync {
             if cache.count >= maxCacheSize {
                 if let oldest = cache.min(by: { $0.value.timestamp < $1.value.timestamp }) {
@@ -498,7 +523,7 @@ class WindowClassifier {
                 }
             }
             
-            cache[windowID] = CacheEntry(classification: classification, timestamp: Date())
+            cache[windowID] = CacheEntry(pid: pid, classification: classification, timestamp: Date())
         }
     }
     

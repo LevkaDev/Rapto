@@ -75,4 +75,87 @@ struct AppResponsivenessTests {
         let before = CGRect(x: 8, y: 34, width: 1342, height: 753)
         #expect(AppState.isOffItsSlot(windowFrame: before, slotFrame: slot))
     }
+
+    @MainActor
+    @Test("Manual mode defers new windows skipped for transient axUnavailable and stops retrying non-AX helpers")
+    func manualNewWindowDeferralAfterTransientAXFailure() {
+        // Slow-starting app temporarily marked unresponsive (e.g. Warp on launch): defer indefinitely with 0 AX IPC
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: false,
+            respondingRetryCount: 10
+        ))
+
+        // Responsive app whose AX window briefly failed on launch: defer up to retry cap, then stop
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: true,
+            respondingRetryCount: AppState.maxRespondingNewWindowRetries - 1
+        ))
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.axUnavailable),
+            isAppResponding: true,
+            respondingRetryCount: AppState.maxRespondingNewWindowRetries
+        ))
+
+        // Busy layout mid-operation: defer up to retry cap, then stop
+        #expect(AppState.shouldDeferNewWindow(
+            isLayoutIdle: false,
+            classification: nil,
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: false,
+            classification: nil,
+            isAppResponding: true,
+            respondingRetryCount: AppState.maxRespondingNewWindowRetries
+        ))
+
+        // Deliberately non-tilable or non-matching windows are never deferred
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .notTilable(.fixedSize),
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+        #expect(!AppState.shouldDeferNewWindow(
+            isLayoutIdle: true,
+            classification: .unknown(.noConfidentMatch),
+            isAppResponding: true,
+            respondingRetryCount: 0
+        ))
+    }
+
+    @MainActor
+    @Test("WindowClassifier invalidates only cached axUnavailable entries for the target PID or window")
+    func windowClassifierTargetedAXUnavailableInvalidation() {
+        let classifier = WindowClassifier()
+        classifier.cacheClassification(.unknown(.axUnavailable), for: 101, pid: 500)
+        classifier.cacheClassification(.notTilable(.fixedSize), for: 102, pid: 500)
+        classifier.cacheClassification(.unknown(.axUnavailable), for: 201, pid: 600)
+        classifier.cacheClassification(.tilable, for: 202, pid: 600)
+
+        // PID recovery clears only PID 500's .axUnavailable entry
+        classifier.invalidateAXUnavailable(forPID: 500)
+        #expect(classifier.getCachedClassification(for: 101) == nil)
+        #expect(classifier.getCachedClassification(for: 102) == .notTilable(.fixedSize))
+        #expect(classifier.getCachedClassification(for: 201) == .unknown(.axUnavailable))
+        #expect(classifier.getCachedClassification(for: 202) == .tilable)
+
+        // Single-window retry invalidation clears only .axUnavailable, never .tilable
+        classifier.invalidateAXUnavailable(for: 201)
+        classifier.invalidateAXUnavailable(for: 202)
+        #expect(classifier.getCachedClassification(for: 201) == nil)
+        #expect(classifier.getCachedClassification(for: 202) == .tilable)
+    }
 }
