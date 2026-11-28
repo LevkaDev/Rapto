@@ -1214,8 +1214,13 @@ final class SpaceBarController: ObservableObject {
            SpaceBarController.windowIsOnTop(pid: pid, at: cached, among: windows) {
             return .ready(GrabPlan(points: [cached], isGuess: false, usedCache: true))
         }
-        let spots = DesktopMoveGrabPlanner.cgFallbackSpots(in: frame, limit: Self.probeLimit)
+        let rejected = grabMemory.rejectedPoints(for: appKey, in: frame, buttonFrame: nil)
+        var spots = DesktopMoveGrabPlanner.cgFallbackSpots(in: frame, excluding: rejected, limit: Self.probeLimit)
             .filter { SpaceBarController.windowIsOnTop(pid: pid, at: $0, among: windows) }
+        if spots.isEmpty && !rejected.isEmpty {
+            spots = DesktopMoveGrabPlanner.cgFallbackSpots(in: frame, limit: Self.probeLimit)
+                .filter { SpaceBarController.windowIsOnTop(pid: pid, at: $0, among: windows) }
+        }
         return spots.isEmpty ? .none : .ready(GrabPlan(points: spots, isGuess: true))
     }
 
@@ -1384,12 +1389,14 @@ final class SpaceBarController: ObservableObject {
                 if let resolvedAX {
                     candidates = self.fallbackSpots(
                         after: point, in: resolvedAX, frame: grab.frame,
-                        button: grab.buttonFrame ?? self.titleBarButtonFrame(of: resolvedAX), pid: grab.window.pid
+                        button: grab.buttonFrame ?? self.titleBarButtonFrame(of: resolvedAX),
+                        pid: grab.window.pid, appKey: grab.appKey
                     )
                 } else {
                     let windows = SpaceBarController.windowsFrontToBack()
+                    let rejected = self.grabMemory.rejectedPoints(for: grab.appKey, in: grab.frame, buttonFrame: nil)
                     candidates = DesktopMoveGrabPlanner.cgFallbackSpots(
-                        in: grab.frame, excluding: [point], limit: Self.fallbackLimit
+                        in: grab.frame, excluding: [point] + rejected, limit: Self.fallbackLimit
                     ).filter { SpaceBarController.windowIsOnTop(pid: grab.window.pid, at: $0, among: windows) }
                 }
                 let next = Grab(
@@ -1681,6 +1688,7 @@ final class SpaceBarController: ObservableObject {
             logger.notice("Move \(window.ownerName, privacy: .public) window \(window.windowID) to desktop \(move.targetID): \(done ? "done" : "failed", privacy: .public)")
             if done {
                 self.grabMemory.remember(point: move.grab, in: move.frame, buttonFrame: move.buttonFrame, for: move.appKey)
+                self.grabMemory.clearRejections(for: move.appKey)
                 self.undoProbeShift(move)
                 if let targetKey = move.targetKey {
                     self.onDidMoveWindow?(window.windowID, targetKey, move.displayID)
@@ -1689,7 +1697,9 @@ final class SpaceBarController: ObservableObject {
                     self.performFocus(pid: window.pid, windowID: window.windowID)
                 }
             } else {
-                self.grabMemory.invalidate(for: move.appKey)
+                self.grabMemory.rememberFailedCarry(
+                    point: move.grab, in: move.frame, buttonFrame: move.buttonFrame, for: move.appKey
+                )
                 NSSound.beep()
             }
             self.refresh()
@@ -1825,6 +1835,10 @@ final class SpaceBarController: ObservableObject {
         appKey: String, windows: [(pid: pid_t, frame: CGRect)], didRetrySlowAX: Bool
     ) -> GrabPlanOutcome {
         let systemWide = AXUIElementCreateSystemWide()
+        let rejected = grabMemory.rejectedPoints(for: appKey, in: frame, buttonFrame: button)
+        let isRejected: (CGPoint) -> Bool = { point in
+            rejected.contains { abs($0.x - point.x) < 24 && abs($0.y - point.y) < 24 }
+        }
 
         // 0. Per-app session anchor memory: re-verify it is still on top and not over a control.
         if let cached = grabMemory.resolve(for: appKey, in: frame, buttonFrame: button),
@@ -1835,23 +1849,27 @@ final class SpaceBarController: ObservableObject {
         }
 
         // 1. Spots right next to the traffic lights (instant path for standard macOS apps).
-        var firstWebOrContainer: CGPoint?
+        var firstContainer: CGPoint?
+        var firstWebContent: CGPoint?
         if let button {
             let nextToButtons = [10.0, 28.0, 56.0].map { CGPoint(x: button.maxX + $0, y: button.midY) }
-            for point in nextToButtons where frame.contains(point) {
+            for point in nextToButtons where frame.contains(point) && !isRejected(point) {
                 guard SpaceBarController.windowIsOnTop(pid: pid, at: point, among: windows),
                       let info = classifySpot(at: point, frame: frame, pid: pid, systemWide: systemWide) else { continue }
                 if info.tier == .chrome {
                     return .ready(GrabPlan(points: [point], isGuess: false))
                 }
-                if info.tier == .webOrContainer && firstWebOrContainer == nil {
-                    firstWebOrContainer = point
+                if info.tier == .container && firstContainer == nil {
+                    firstContainer = point
+                } else if info.tier == .webContent && firstWebContent == nil {
+                    firstWebContent = point
                 }
             }
         }
 
         // 2. Native window title element (`AXTitleUIElement`), if unobstructed and outside controls.
         if let titlePoint = titleElementCenter(in: window, frame: frame),
+           !isRejected(titlePoint),
            SpaceBarController.windowIsOnTop(pid: pid, at: titlePoint, among: windows),
            let info = classifySpot(at: titlePoint, frame: frame, pid: pid, systemWide: systemWide),
            info.tier == .chrome {
@@ -1863,7 +1881,7 @@ final class SpaceBarController: ObservableObject {
         let rows = DesktopMoveGrabPlanner.titleBarRows(for: frame, buttonFrame: button)
         if let primaryRow = rows.first {
             let primaryGaps = DesktopMoveGrabPlanner.emptyGapMidpoints(in: frame, rowY: primaryRow, obstacles: obstacles)
-            for point in primaryGaps.prefix(3) where frame.contains(point) {
+            for point in primaryGaps.prefix(3) where frame.contains(point) && !isRejected(point) {
                 guard SpaceBarController.windowIsOnTop(pid: pid, at: point, among: windows),
                       let info = classifySpot(at: point, frame: frame, pid: pid, systemWide: systemWide) else { continue }
                 if info.tier == .chrome {
@@ -1876,7 +1894,7 @@ final class SpaceBarController: ObservableObject {
         let alongTop = [frame.midX, frame.minX + 90, frame.minX + 20, frame.minX + 50, frame.minX + 130, frame.maxX - 60, frame.maxX - 150]
             .map { CGPoint(x: $0, y: frame.minY + 10) }
         var firstChromeAlongTop: CGPoint?
-        for point in alongTop where frame.contains(point) {
+        for point in alongTop where frame.contains(point) && !isRejected(point) {
             guard SpaceBarController.windowIsOnTop(pid: pid, at: point, among: windows),
                   let info = classifySpot(at: point, frame: frame, pid: pid, systemWide: systemWide) else { continue }
             if info.tier == .chrome && info.inToolbar {
@@ -1886,7 +1904,7 @@ final class SpaceBarController: ObservableObject {
                 firstChromeAlongTop = point
             }
         }
-        if button == nil && !didRetrySlowAX && firstWebOrContainer == nil {
+        if button == nil && !didRetrySlowAX && firstContainer == nil && firstWebContent == nil {
             return .retrySlowAX
         }
         if let point = firstChromeAlongTop {
@@ -1894,9 +1912,10 @@ final class SpaceBarController: ObservableObject {
         }
 
         // 5. Multi-row adaptive probe plan (Electron/web title bars, frameless and Wine windows).
-        let probePoints = buildProbeCandidates(
-            leading: firstWebOrContainer,
-            excluding: [],
+        let leading = firstContainer ?? firstWebContent
+        var probePoints = buildProbeCandidates(
+            leading: leading,
+            excluding: rejected,
             frame: frame,
             button: button,
             obstacles: obstacles,
@@ -1905,22 +1924,51 @@ final class SpaceBarController: ObservableObject {
             systemWide: systemWide,
             limit: Self.probeLimit
         )
+        if probePoints.isEmpty && !rejected.isEmpty {
+            probePoints = buildProbeCandidates(
+                leading: leading,
+                excluding: [],
+                frame: frame,
+                button: button,
+                obstacles: obstacles,
+                pid: pid,
+                windows: windows,
+                systemWide: systemWide,
+                limit: Self.probeLimit
+            )
+        }
         return probePoints.isEmpty ? .none : .ready(GrabPlan(points: probePoints, isGuess: true))
     }
 
     /// Lazily built fallback candidates when a confirmed or cached spot did not drag the window.
     private func fallbackSpots(
-        after failed: CGPoint, in window: AXUIElement, frame: CGRect, button: CGRect?, pid: pid_t
+        after failed: CGPoint, in window: AXUIElement, frame: CGRect, button: CGRect?, pid: pid_t, appKey: String
     ) -> [CGPoint] {
         let windows = SpaceBarController.windowsFrontToBack()
         let systemWide = AXUIElementCreateSystemWide()
         let obstacles = topStripObstacles(in: window, frame: frame)
+        let rejected = grabMemory.rejectedPoints(for: appKey, in: frame, buttonFrame: button)
         var extraLeading: [CGPoint] = []
         if let titlePoint = titleElementCenter(in: window, frame: frame) {
             extraLeading.append(titlePoint)
         }
         if let button {
             extraLeading += [10.0, 28.0, 56.0].map { CGPoint(x: button.maxX + $0, y: button.midY) }
+        }
+        let candidates = buildProbeCandidates(
+            leading: nil,
+            extraLeading: extraLeading,
+            excluding: [failed] + rejected,
+            frame: frame,
+            button: button,
+            obstacles: obstacles,
+            pid: pid,
+            windows: windows,
+            systemWide: systemWide,
+            limit: Self.fallbackLimit
+        )
+        if !candidates.isEmpty || rejected.isEmpty {
+            return candidates
         }
         return buildProbeCandidates(
             leading: nil,
@@ -1983,14 +2031,8 @@ final class SpaceBarController: ObservableObject {
             classified.append((point, info.tier))
         }
 
-        // Keep an explicit leading web/title-bar spot (e.g. Vivaldi next-to-buttons) first.
-        if let leading, let idx = classified.firstIndex(where: { $0.point == leading }) {
-            let lead = classified.remove(at: idx)
-            let rest = DesktopMoveGrabPlanner.prioritizeCandidates(
-                classified, excluding: excluding + [lead.point], limit: max(0, limit - 1)
-            )
-            return [lead.point] + rest
-        }
+        // Let tier ordering decide precedence (native non-web `.container` drag regions always beat
+        // `.webContent` elements inside `AXWebArea`), while preserving `leading` first within its tier.
         return DesktopMoveGrabPlanner.prioritizeCandidates(classified, excluding: excluding, limit: limit)
     }
 
@@ -2074,26 +2116,45 @@ final class SpaceBarController: ObservableObject {
         var hitPID: pid_t = 0
         AXUIElementGetPid(hit, &hitPID)
         let chain = hitChain(of: hit)
+        let tier = DesktopMoveGrabPlanner.classifyHitNodes(chain)
         let summary = chain.prefix(5).map(\.role).joined(separator: " < ")
-        logger.notice("Move: at \(String(describing: point), privacy: .public) pid \(hitPID) roles \(summary, privacy: .public)")
+        logger.notice("Move: at \(String(describing: point), privacy: .public) pid \(hitPID) tier \(String(describing: tier), privacy: .public) roles \(summary, privacy: .public)")
         guard hitPID == pid else { return nil }
-        let tier = DesktopMoveGrabPlanner.classifyHitChain(chain)
         let inToolbar = chain.contains { $0.role == kAXToolbarRole }
         return (tier, inToolbar)
     }
 
-    private func hitChain(of element: AXUIElement) -> [(role: String, subrole: String?)] {
-        var result: [(role: String, subrole: String?)] = []
+    private func hitChain(of element: AXUIElement) -> [DesktopMoveAXNode] {
+        var raw: [(element: AXUIElement, role: String, subrole: String?)] = []
+        var webAreaIndex: Int?
         var current: AXUIElement? = element
-        for _ in 0..<16 {
+        for idx in 0..<16 {
             guard let node = current else { break }
             let role = stringAttribute(kAXRoleAttribute, of: node) ?? "?"
             let subrole = stringAttribute(kAXSubroleAttribute, of: node)
-            result.append((role, subrole))
+            raw.append((node, role, subrole))
+            if role == "AXWebArea" && webAreaIndex == nil {
+                webAreaIndex = idx
+            }
             if role == kAXWindowRole { break }
             current = elementAttribute(kAXParentAttribute, of: node)
         }
-        return result
+        // Only query `AXDOMClassList` on nodes inside an `AXWebArea` so native AppKit hits pay zero extra IPC.
+        return raw.enumerated().map { idx, entry in
+            let domClasses: [String]
+            if let webAreaIndex, idx < webAreaIndex {
+                domClasses = stringArrayAttribute("AXDOMClassList", of: entry.element) ?? []
+            } else {
+                domClasses = []
+            }
+            return DesktopMoveAXNode(role: entry.role, subrole: entry.subrole, domClasses: domClasses)
+        }
+    }
+
+    private func stringArrayAttribute(_ attribute: String, of element: AXUIElement) -> [String]? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
+        return value as? [String]
     }
 
     private func frame(of element: AXUIElement) -> CGRect? {
