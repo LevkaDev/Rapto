@@ -10,6 +10,7 @@
 
 ### Fixes
 - Moving windows with custom title bars — such as TradingView and Warp — to another desktop from the Desktops Bar or by shortcut now grabs the empty title bar reliably.
+- Clicking or moving apps that start with a splash screen (such as Discord or GGPoker) in the Desktops Bar now targets the main window right away instead of the closed splash window.
 
 ---
 
