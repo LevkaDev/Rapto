@@ -400,18 +400,29 @@ extension AppState {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 600_000_000) // 0.6 sec - after Space animation
                 guard let self else { return }
-                
-                // Verify this screen is still on the same Space (user might have switched during delay)
+
+                // Query macOS live space before deciding: activeSpaceDidChangeNotification can trail
+                // the actual desktop switch during a Desktops Bar move by ~50–100 ms.
+                self.spaceManager.catchUpWithDesktopChange()
                 let currentSpace = self.spaceID(for: screen)
-                let savedSpaceID: String? = (currentSpace == capturedSpaceID) ? capturedSpaceID : nil
-                
-                if savedSpaceID == nil && currentSpace != capturedSpaceID {
-                    debugLog("AppState", " Space changed during delay (\(capturedSpaceID) -> \(currentSpace)), skipping saved layout restore")
+                let currentMode = self.configuration(forSpaceID: currentSpace, screenID: screenID).mode
+                let isActive = self.autoTilingService?.isActive(forScreenID: screenID) ?? false
+
+                guard Self.shouldRunDelayedAutoTilingRedistribute(
+                    capturedSpaceID: capturedSpaceID,
+                    currentSpaceID: currentSpace,
+                    currentMode: currentMode,
+                    isAutoTilingActive: isActive,
+                    isDrivingMouse: SpaceBarController.isDrivingMouse,
+                    isPaused: self.isPaused
+                ) else {
+                    debugLog("AppState", " Skipping delayed auto-tiling redistribute (captured=\(capturedSpaceID), current=\(currentSpace), mode=\(currentMode.displayName), active=\(isActive), drivingMouse=\(SpaceBarController.isDrivingMouse))")
+                    return
                 }
-                
+
                 // Now CGWindowListCopyWindowInfo should return correct window list
                 debugLog("AppState", " Space transition complete, redistributing windows for auto-tiling")
-                self.autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: savedSpaceID)
+                self.autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: capturedSpaceID)
             }
             
             Task { @MainActor [weak self] in
@@ -428,6 +439,21 @@ extension AppState {
         groupIndicatorManager?.updateIndicators()
     }
     
+    /// Whether a delayed post-space-switch Auto-tiling redistribution is still valid.
+    /// Aborts if the desktop changed during the settle delay, the current desktop is no longer in
+    /// Auto-tiling mode, the Desktops Bar is mid-move, Auto-tiling stopped, or Rapto is paused.
+    nonisolated static func shouldRunDelayedAutoTilingRedistribute(
+        capturedSpaceID: String,
+        currentSpaceID: String,
+        currentMode: TilingMode,
+        isAutoTilingActive: Bool,
+        isDrivingMouse: Bool,
+        isPaused: Bool
+    ) -> Bool {
+        guard !isPaused, !isDrivingMouse, isAutoTilingActive else { return false }
+        return currentSpaceID == capturedSpaceID && currentMode == .autoTiling
+    }
+
     /// Start services for a screen WITHOUT clearing its layout
     /// Used when a new display is detected - we want to start services but preserve any existing window tracking
     func startServicesForScreen(screenID: String, mode: TilingMode, screen: NSScreen) {
