@@ -453,14 +453,16 @@ final class SpaceBarController: ObservableObject {
         onUserUsedDesktopsBar?()
         let key = "\(spaceID)-\(glyph.pid)"
         let index = cycleIndex[key] ?? 0
-        let window = glyph.windows[index % glyph.windows.count]
+        let candidate = glyph.windows[index % glyph.windows.count]
         cycleIndex[key] = (index + 1) % glyph.windows.count
+        guard let window = resolveLiveWindow(candidate, pid: glyph.pid, on: spaceID, displayID: displayID) else { return }
         if !AppResponsiveness.isResponding(glyph.pid), let screen = screen(forDisplayID: displayID) {
             showNotice(AppResponsiveness.notRespondingMessage(appName: glyph.appName), on: screen)
         }
         whenOnScreen(spaceID, displayID: displayID) { [weak self] in
-            guard let self, self.window(window.windowID, isOn: spaceID) else { return false }
-            self.performFocus(pid: window.pid, windowID: window.windowID)
+            guard let self,
+                  let live = self.resolveLiveWindow(window, pid: glyph.pid, on: spaceID, displayID: displayID) else { return false }
+            self.performFocus(pid: live.pid, windowID: live.windowID)
             return true
         }
     }
@@ -551,11 +553,45 @@ final class SpaceBarController: ObservableObject {
         return SpaceBarAXGetWindow(value as! AXUIElement, &id) == .success ? id : nil
     }
 
+    /// Keeps `preferred` while it is still open on the desktop, and falls back to the app's
+    /// current frontmost window on that desktop when a cached splash/closed window ID was replaced.
+    nonisolated static func resolvedLiveWindow(
+        preferred: SpaceBarWindowRef?,
+        isPreferredLive: Bool,
+        liveWindows: [SpaceBarWindowRef]
+    ) -> SpaceBarWindowRef? {
+        if let preferred, isPreferredLive {
+            return preferred
+        }
+        return liveWindows.first
+    }
+
+    private func resolveLiveWindow(
+        _ preferred: SpaceBarWindowRef?, pid: pid_t, on spaceID: UInt64, displayID: String
+    ) -> SpaceBarWindowRef? {
+        if let preferred, isOrderedIn(preferred.windowID), self.window(preferred.windowID, isOn: spaceID) {
+            return preferred
+        }
+        let liveWindows = makeSnapshot(rememberOrder: false)
+            .first { $0.id == displayID }?
+            .spaces.first { $0.id == spaceID }?
+            .glyphs.first { $0.pid == pid }?
+            .windows ?? []
+        let resolved = Self.resolvedLiveWindow(
+            preferred: preferred, isPreferredLive: false, liveWindows: liveWindows
+        )
+        if let preferred, let resolved, resolved.windowID != preferred.windowID {
+            logger.notice("SpaceBar: refreshed stale window \(preferred.windowID) to live window \(resolved.windowID) for \(resolved.ownerName, privacy: .public)")
+        }
+        return resolved
+    }
+
     private func move(
         _ glyph: SpaceBarGlyph, from sourceID: UInt64, to targetID: UInt64, displayID: String, follow: Bool,
         spaces: [SpaceBarSpace]
     ) {
-        guard sourceID != targetID, !isMovingWindow, let window = glyph.windows.first else { return }
+        guard sourceID != targetID, !isMovingWindow,
+              let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID) else { return }
         guard AXIsProcessTrusted() else {
             logger.notice("Move: not trusted for accessibility")
             askForSwitchPermissionIfNeeded()
@@ -563,7 +599,7 @@ final class SpaceBarController: ObservableObject {
         }
         logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) from \(sourceID) to \(targetID), follow \(follow)")
         // A window assigned to All Desktops in the Dock is on both already and cannot be moved
-        if refuseIfOnAllDesktops(glyph, displayID: displayID) { return }
+        if refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) { return }
         let current = desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
         let home = follow ? targetID : current
         let keys = (
@@ -579,11 +615,11 @@ final class SpaceBarController: ObservableObject {
         preWakeApp(pid: window.pid)
         whenOnScreen(sourceID, displayID: displayID) { [weak self] in
             guard let self else { return false }
-            guard self.window(window.windowID, isOn: sourceID) else {
+            guard let live = self.resolveLiveWindow(window, pid: glyph.pid, on: sourceID, displayID: displayID) else {
                 logger.notice("Move: window \(window.windowID) is not on desktop \(sourceID) yet")
                 return false
             }
-            self.beginMove(window, to: targetID, displayID: displayID, home: home, keys: keys)
+            self.beginMove(live, to: targetID, displayID: displayID, home: home, keys: keys)
             return true
         }
     }
@@ -609,11 +645,10 @@ final class SpaceBarController: ObservableObject {
 
     /// A window assigned to All Desktops in the Dock is on every desktop and cannot be moved to one.
     /// Says so instead of acting out a move that changes nothing.
-    private func refuseIfOnAllDesktops(_ glyph: SpaceBarGlyph, displayID: String) -> Bool {
-        guard let window = glyph.windows.first,
-              spaceIDs(for: window.windowID, connection: SpaceBarMainConnectionID()).count > 1 else { return false }
+    private func refuseIfOnAllDesktops(window: SpaceBarWindowRef, appName: String, displayID: String) -> Bool {
+        guard spaceIDs(for: window.windowID, connection: SpaceBarMainConnectionID()).count > 1 else { return false }
         logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) is on all desktops")
-        showOnAllDesktopsHint(appName: glyph.appName, displayID: displayID)
+        showOnAllDesktopsHint(appName: appName, displayID: displayID)
         return true
     }
 
@@ -760,7 +795,9 @@ final class SpaceBarController: ObservableObject {
     }
 
     func moveToNewDesktop(_ glyph: SpaceBarGlyph, from sourceID: UInt64, displayID: String, follow: Bool) {
-        guard !isMovingWindow, !refuseIfOnAllDesktops(glyph, displayID: displayID) else { return }
+        guard !isMovingWindow,
+              let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID),
+              !refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) else { return }
         addDesktop(displayID: displayID) { [weak self] newID in
             self?.move(glyph, from: sourceID, to: newID, displayID: displayID, follow: follow)
         }
@@ -3158,14 +3195,25 @@ final class SpaceBarController: ObservableObject {
         return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)?.dataProvider?.data as Data?
     }
 
-    private func fingerprint(of displays: [SpaceBarDisplay]) -> String {
+    /// Stable snapshot fingerprint used to skip redundant Desktops Bar redraws.
+    /// Includes sorted per-glyph window IDs so z-order focus changes across multiple windows of one
+    /// app do not redraw the bar, while a replaced splash window (same PID and count, new window ID)
+    /// updates immediately.
+    static func snapshotFingerprint(of displays: [SpaceBarDisplay], iconRevision: Int) -> String {
         displays.map { display in
             let spaces = display.spaces.map { space in
-                let glyphs = space.glyphs.map { "\($0.pid)x\($0.count)" }.joined(separator: ",")
+                let glyphs = space.glyphs.map { glyph in
+                    let windowIDs = glyph.windows.map { String($0.windowID) }.sorted().joined(separator: "+")
+                    return "\(glyph.pid)x\(glyph.count):\(windowIDs)"
+                }.joined(separator: ",")
                 return "\(space.id):\(space.number):\(space.isCurrent ? 1 : 0):\(space.isFullScreen ? 1 : 0):\(glyphs)"
             }.joined(separator: "|")
             return "\(display.id)#\(spaces)"
         }.joined(separator: ";") + "@\(iconRevision)"
+    }
+
+    private func fingerprint(of displays: [SpaceBarDisplay]) -> String {
+        Self.snapshotFingerprint(of: displays, iconRevision: iconRevision)
     }
 
     // MARK: - Panels
