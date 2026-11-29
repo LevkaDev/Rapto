@@ -894,6 +894,9 @@ class AppState: ObservableObject {
     /// Retry counts for newly seen windows deferred while their app was responding, so permanently
     /// non-AX helper windows never loop forever.
     var deferredNewWindowRetries: [CGWindowID: Int] = [:]
+    /// Windows currently being positioned into a Manual slot (or awaiting a placement retry / unlock),
+    /// kept unhighlighted until their frame settles in the slot.
+    var pendingSlotPlacementWindowIDs: Set<CGWindowID> = []
     
     /// Window IDs that existed when layout was applied (should not be auto-grouped)
     var windowIDsAtLayoutApply: Set<CGWindowID> = []
@@ -1018,6 +1021,10 @@ class AppState: ObservableObject {
             windowManager: windowManager,
             accessibilityService: accessibilityService
         )
+        self.windowHighlightService?.shouldHighlightWindow = { [weak self] window in
+            guard let self else { return true }
+            return self.shouldHighlightWindow(window)
+        }
         
         self.windowSwapService = WindowSwapService(
             accessibilityService: accessibilityService,
@@ -1138,6 +1145,9 @@ class AppState: ObservableObject {
             } else {
                 self?.windowHighlightService?.endLayoutTransition()
             }
+        }
+        self.autoTilingService?.onLayoutSettled = { [weak self] in
+            self?.windowHighlightService?.refresh()
         }
         
         self.dragSnapService?.layoutZones = { [weak self] screen in

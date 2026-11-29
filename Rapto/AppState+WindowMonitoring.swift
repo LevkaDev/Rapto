@@ -646,6 +646,7 @@ extension AppState {
         
         lastKnownWindowIDs.removeAll()
         deferredNewWindowRetries.removeAll()
+        pendingSlotPlacementWindowIDs.removeAll()
     }
     
     private func checkForNewWindows() {
@@ -747,6 +748,7 @@ extension AppState {
         let trulyNewWindowIDs = newWindowIDs.subtracting(windowIDsInSlots)
         
         deferredNewWindowRetries = deferredNewWindowRetries.filter { currentWindowIDs.contains($0.key) }
+        pendingSlotPlacementWindowIDs = pendingSlotPlacementWindowIDs.filter { currentWindowIDs.contains($0) }
         var deferredWindowIDs = Set<CGWindowID>()
         var needsShortRetry = false
         if !trulyNewWindowIDs.isEmpty {
@@ -1277,7 +1279,11 @@ extension AppState {
         if let (slotIndex, fills) = slotStartingAt(newWindow, in: slots), slots[slotIndex].isEmpty {
             debugLog("AppState"," '\(newWindow.title)' opened at slot \(slotIndex) (fills=\(fills)), keeping it there")
             layoutManager.assignWindow(newWindow, to: slotIndex, forScreenID: targetScreenID)
-            if !fills { positionWindowInZone(newWindow, zoneIndex: slotIndex, forScreenID: targetScreenID) }
+            if !fills {
+                positionWindowInZone(newWindow, zoneIndex: slotIndex, forScreenID: targetScreenID)
+            } else {
+                windowHighlightService?.refresh()
+            }
             setupAXObserver(for: newWindow.ownerPID)
             layoutManager.saveLayoutInfo(forSpaceID: targetSpaceID, screenID: targetScreenID)
             groupIndicatorManager?.updateIndicators()
@@ -1416,6 +1422,8 @@ extension AppState {
         
         if reposition {
             positionWindowInZone(newWindow, zoneIndex: slotIndex, forScreenID: targetScreenID)
+        } else {
+            windowHighlightService?.refresh()
         }
         
         raiseWindowViaAccessibility(newWindow)
@@ -1460,10 +1468,13 @@ extension AppState {
         let windowCurrentScreen = screenManager.identifier(for: screenManager.screen(for: windowToPosition))
         debugLog("AppState"," positionWindowInZone: '\(windowToPosition.title)' zone \(zoneIndex) frame = \(cgFrame) on screen \(targetScreenID), windowCurrentScreen=\(windowCurrentScreen)")
         
+        pendingSlotPlacementWindowIDs.insert(window.windowID)
+        windowHighlightService?.beginLayoutTransition()
         let success = accessibilityService.setWindowFrame(windowToPosition, frame: cgFrame)
         
         if success {
             debugLog("AppState"," Positioned '\(windowToPosition.title)' in zone \(zoneIndex) at \(cgFrame)")
+            pendingSlotPlacementWindowIDs.remove(window.windowID)
             windowsToPlaceAfterUnlock.removeValue(forKey: window.windowID)
         } else {
             debugLog("AppState"," Failed to position '\(windowToPosition.title)'")
@@ -1474,8 +1485,11 @@ extension AppState {
                 windowsToPlaceAfterUnlock[window.windowID] = (zoneIndex, targetScreenID)
             } else if attempt < Self.maxPlacementRetries {
                 retryPositionWindowInZone(window.windowID, zoneIndex: zoneIndex, screenID: targetScreenID, attempt: attempt + 1)
+            } else {
+                pendingSlotPlacementWindowIDs.remove(window.windowID)
             }
         }
+        windowHighlightService?.endLayoutTransition()
     }
 
     // MARK: - Workaround: A window that is still being created can't be moved yet
@@ -1492,7 +1506,11 @@ extension AppState {
             guard NSEvent.pressedMouseButtons == 0,
                   zoneIndex < slots.count,
                   slots[zoneIndex].windows.contains(where: { $0.windowID == windowID }),
-                  let window = self.windowManager.refreshWindowInfo(for: windowID) else { return }
+                  let window = self.windowManager.refreshWindowInfo(for: windowID) else {
+                self.pendingSlotPlacementWindowIDs.remove(windowID)
+                self.windowHighlightService?.refresh()
+                return
+            }
             debugLog("AppState", "Retrying to put '\(window.ownerName)' into slot \(zoneIndex + 1), attempt \(attempt)")
             self.positionWindowInZone(window, zoneIndex: zoneIndex, forScreenID: screenID, attempt: attempt)
         }
@@ -1527,7 +1545,10 @@ extension AppState {
             // Skip windows closed, moved to another slot or left on another desktop meanwhile
             guard let window = openWindows[windowID],
                   target.zoneIndex < slots.count,
-                  slots[target.zoneIndex].windows.contains(where: { $0.windowID == windowID }) else { continue }
+                  slots[target.zoneIndex].windows.contains(where: { $0.windowID == windowID }) else {
+                pendingSlotPlacementWindowIDs.remove(windowID)
+                continue
+            }
             debugLog("AppState", "Screen unlocked, putting '\(window.ownerName)' into slot \(target.zoneIndex + 1) it couldn't be moved to before")
             positionWindowInZone(window, zoneIndex: target.zoneIndex, forScreenID: target.screenID)
         }

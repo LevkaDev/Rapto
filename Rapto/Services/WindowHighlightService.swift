@@ -30,6 +30,55 @@ class WindowHighlightService: ObservableObject {
     
     /// Not @Published to avoid the "Publishing changes from within view updates" warning
     var borderWidth: CGFloat = 2
+
+    /// Optional gate provided by `AppState` to keep the active-window border hidden while a
+    /// newly launched window in Manual or Auto-tiling is still waiting to be placed in a slot.
+    var shouldHighlightWindow: ((WindowInfo) -> Bool)?
+
+    /// Whether the active-window border may be shown for a window on a screen in `mode`.
+    /// Keeps newly opened windows unhighlighted until they are assigned to a slot and have
+    /// finished placement, preventing phantom borders where slow-starting apps briefly appear
+    /// before tiling.
+    nonisolated static func shouldAllowHighlight(
+        mode: TilingMode,
+        isFloating: Bool,
+        isInFocusMode: Bool,
+        isAutoPlacementActive: Bool,
+        hasActiveOrConfiguredGrid: Bool,
+        isAssignedToSlot: Bool,
+        isPendingSlotPlacement: Bool,
+        isExcludedFromAutoPlacement: Bool = false
+    ) -> Bool {
+        if isFloating || isInFocusMode {
+            return true
+        }
+        if isPendingSlotPlacement {
+            return false
+        }
+        switch mode {
+        case .none, .dragSnap:
+            return true
+        case .autoTiling:
+            guard hasActiveOrConfiguredGrid else { return true }
+            return isAssignedToSlot
+        case .manualAssignment:
+            guard isAutoPlacementActive, hasActiveOrConfiguredGrid else { return true }
+            if isExcludedFromAutoPlacement {
+                return true
+            }
+            return isAssignedToSlot
+        }
+    }
+
+    /// Whether a window's real frame drifted far enough from `lastKnownFrame` that the border
+    /// must be repositioned (for example, after a programmatic slot move with no AX notification).
+    nonisolated static func frameMovedSignificantly(from oldFrame: CGRect, to newFrame: CGRect) -> Bool {
+        let tolerance: CGFloat = 1.5
+        return abs(newFrame.origin.x - oldFrame.origin.x) > tolerance
+            || abs(newFrame.origin.y - oldFrame.origin.y) > tolerance
+            || abs(newFrame.width - oldFrame.width) > tolerance
+            || abs(newFrame.height - oldFrame.height) > tolerance
+    }
     
     private let windowManager: WindowManager
     private let accessibilityService: AccessibilityService
@@ -790,10 +839,21 @@ class WindowHighlightService: ObservableObject {
         }
         
         let windows = windowManager.enumerateWindows()
-        let windowStillExists = windows.contains { $0.windowID == windowID && $0.frame.width > 0 && $0.frame.height > 0 }
-        
-        if !windowStillExists {
+        guard let currentWindow = windows.first(where: { $0.windowID == windowID && $0.frame.width > 0 && $0.frame.height > 0 }) else {
             logger.debug("Verify: window \(windowID) no longer exists, updating")
+            updateHighlight()
+            return
+        }
+
+        if let shouldHighlightWindow, !shouldHighlightWindow(currentWindow) {
+            logger.debug("Verify: window \(windowID) is waiting for slot placement, hiding highlight")
+            updateHighlight()
+            return
+        }
+
+        if !isDragging, !hiddenForResize,
+           Self.frameMovedSignificantly(from: lastKnownFrame, to: currentWindow.frame) {
+            logger.debug("Verify: window \(windowID) frame drifted, updating highlight")
             updateHighlight()
             return
         }
@@ -1246,6 +1306,13 @@ class WindowHighlightService: ObservableObject {
             focusedWindow = appWindows[0]
         }
         
+        if let shouldHighlightWindow, !shouldHighlightWindow(focusedWindow) {
+            logger.debug("updateHighlight: waiting for '\(focusedWindow.title)' to enter a slot, hiding")
+            hideHighlight(keepObservingApp: true)
+            startObservingWindowEvents(pid: frontApp.processIdentifier)
+            return
+        }
+
         logger.debug("updateHighlight: showing for '\(focusedWindow.title)'")
         
         currentHighlightedWindowID = focusedWindow.windowID

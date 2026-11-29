@@ -5,6 +5,9 @@
 ### Improvements
 - Moving windows between desktops now remembers how to grab each app across restarts, updates, and Mac reboots, learns grab spots seamlessly as you drag windows normally, and handles apps waking from sleep more smoothly without repeatedly searching across the title bar.
 
+### Fixes
+- Fixed a phantom active-window border that could stay behind in the center of the screen when slow-starting apps (such as Warp) opened and moved into a slot; the active-window border now waits until new windows settle into their slot.
+
 ---
 
 ## Version 6.5
