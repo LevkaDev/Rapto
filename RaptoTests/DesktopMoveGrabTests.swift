@@ -915,4 +915,40 @@ struct DesktopMoveGrabTests {
         let tiny = CGRect(x: 0, y: 25, width: 30, height: 20)
         #expect(DesktopMoveGrabPlanner.projectGrabPoint(CGPoint(x: 191, y: 72), from: initial, to: tiny) == nil)
     }
+
+    @Test("Teach prompt policy, copy, and guided rejection override behave as expected")
+    func teachPromptPolicyAndGuidedOverride() {
+        #expect(DesktopMoveGrabPlanner.shouldPromptUserToTeachGrabSpot(appIsResponding: true, hasCachedAnchor: false))
+        #expect(!DesktopMoveGrabPlanner.shouldPromptUserToTeachGrabSpot(appIsResponding: false, hasCachedAnchor: false))
+        #expect(!DesktopMoveGrabPlanner.shouldPromptUserToTeachGrabSpot(appIsResponding: true, hasCachedAnchor: true))
+
+        #expect(DesktopMoveGrabPlanner.teachPromptTitle(appName: "Spotify") == "Couldn't move Spotify")
+        #expect(DesktopMoveGrabPlanner.teachPromptTitle(appName: "  ") == "Couldn't move this app")
+        #expect(DesktopMoveGrabPlanner.learnedConfirmationTitle(appName: "Spotify") == "Spotify is ready")
+        #expect(DesktopMoveGrabPlanner.learnedConfirmationTitle(appName: "") == "App is ready")
+
+        // When answering an explicit teach prompt, a confirmed user drag can override a nearby
+        // failed-carry rejection and clear stale rejections for that app.
+        var memory = DesktopMoveGrabMemory()
+        let frame = CGRect(x: 100, y: 40, width: 1000, height: 700)
+        let buttons = CGRect(x: 112, y: 52, width: 52, height: 14)
+        memory.rememberFailedCarry(
+            point: CGPoint(x: 400, y: 59), in: frame, buttonFrame: buttons, for: "com.custom.app"
+        )
+        let blocked = memory.rememberIfMissing(
+            point: CGPoint(x: 405, y: 59), in: frame, buttonFrame: buttons, for: "com.custom.app"
+        )
+        #expect(!blocked)
+
+        let overridden = memory.rememberIfMissing(
+            point: CGPoint(x: 405, y: 59),
+            in: frame,
+            buttonFrame: buttons,
+            for: "com.custom.app",
+            allowOverridingRejections: true
+        )
+        #expect(overridden)
+        #expect(memory.resolve(for: "com.custom.app", in: frame, buttonFrame: buttons) == CGPoint(x: 405, y: 59))
+        #expect(memory.rejectedPoints(for: "com.custom.app", in: frame, buttonFrame: buttons).isEmpty)
+    }
 }

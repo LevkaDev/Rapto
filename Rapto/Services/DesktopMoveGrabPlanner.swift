@@ -168,19 +168,28 @@ nonisolated struct DesktopMoveGrabMemory: Sendable {
     }
 
     /// Passively learns a grab anchor from a user-initiated window drag without ever overwriting
-    /// an existing anchor or re-learning a spot rejected after a failed carry. Returns `true` if stored.
+    /// an existing anchor. Pass `allowOverridingRejections: true` when the user is explicitly
+    /// answering a failed-move prompt so a live drag can replace a previously rejected spot.
+    /// Returns `true` if stored.
     @discardableResult
     mutating func rememberIfMissing(
         point: CGPoint,
         in frame: CGRect,
         buttonFrame: CGRect?,
-        for appKey: String
+        for appKey: String,
+        allowOverridingRejections: Bool = false
     ) -> Bool {
         guard !appKey.isEmpty, anchors[appKey] == nil else { return false }
-        guard !isRejected(point, for: appKey, in: frame, buttonFrame: buttonFrame) else { return false }
+        if !allowOverridingRejections,
+           isRejected(point, for: appKey, in: frame, buttonFrame: buttonFrame) {
+            return false
+        }
         let candidate = DesktopMoveGrabAnchor.record(point: point, in: frame, buttonFrame: buttonFrame)
         guard candidate.resolve(in: frame, buttonFrame: buttonFrame) != nil else { return false }
         remember(point: point, in: frame, buttonFrame: buttonFrame, for: appKey)
+        if allowOverridingRejections {
+            clearRejections(for: appKey)
+        }
         return true
     }
 
@@ -840,4 +849,33 @@ nonisolated enum DesktopMoveGrabPlanner {
         let frameAnchor = DesktopMoveGrabAnchor.record(point: clickPoint, in: initialFrame, buttonFrame: nil)
         return frameAnchor.resolve(in: finalFrame, buttonFrame: nil)
     }
+
+    // MARK: - Guided Learn Prompt After a Failed Move
+
+    /// How long after prompting the user to drag an app's window we treat their drag as answering
+    /// the prompt (allowing it to clear prior carry rejections and showing a brief confirmation).
+    static let teachPromptWindow: TimeInterval = 180
+
+    /// Whether a failed desktop move should ask the user to drag the app's window once so Rapto
+    /// can remember it. Suppressed for unresponsive apps or when a cached anchor is still stored.
+    static func shouldPromptUserToTeachGrabSpot(
+        appIsResponding: Bool,
+        hasCachedAnchor: Bool
+    ) -> Bool {
+        appIsResponding && !hasCachedAnchor
+    }
+
+    static func teachPromptTitle(appName: String) -> String {
+        let name = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Couldn't move \(name.isEmpty ? "this app" : name)"
+    }
+
+    static let teachPromptDetail = "Drag its window a little once — Rapto will remember it from then on"
+
+    static func learnedConfirmationTitle(appName: String) -> String {
+        let name = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(name.isEmpty ? "App" : name) is ready"
+    }
+
+    static let learnedConfirmationDetail = "You can now move it between desktops"
 }

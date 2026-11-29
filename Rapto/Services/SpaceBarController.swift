@@ -247,6 +247,8 @@ final class SpaceBarController: ObservableObject {
     /// on an uncached app; removed as soon as the press ends or cancels.
     private var userDragActiveMonitor: Any?
     private var userDragCandidate: UserDragCandidate?
+    /// Apps we recently asked the user to drag once after a failed desktop move.
+    private var pendingTeachRequests: [String: PendingTeachRequest] = [:]
 
     /// Builds the right-click menu for a desktop (and optional clicked app glyph) on a display.
     var menuBuilder: ((SpaceBarSpace, SpaceBarGlyph?, String) -> NSMenu?)?
@@ -1260,6 +1262,12 @@ final class SpaceBarController: ObservableObject {
             logger.notice("Move: no free title bar spot in \(window.ownerName, privacy: .public), frame \(String(describing: liveFrame), privacy: .public)")
             endDrivingMouse()
             NSSound.beep()
+            showTeachGrabPromptIfNeeded(
+                appKey: appKey,
+                appName: window.ownerName,
+                pid: window.pid,
+                displayID: displayID
+            )
             return
         case .ready(let plan):
             let source = CGEventSource(stateID: .hidSystemState)
@@ -1792,6 +1800,7 @@ final class SpaceBarController: ObservableObject {
             if done {
                 self.grabMemory.remember(point: move.grab, in: move.frame, buttonFrame: move.buttonFrame, for: move.appKey)
                 self.grabMemory.clearRejections(for: move.appKey)
+                self.pendingTeachRequests.removeValue(forKey: move.appKey)
                 self.persistGrabMemory()
                 self.undoProbeShift(move)
                 if let targetKey = move.targetKey {
@@ -1806,6 +1815,12 @@ final class SpaceBarController: ObservableObject {
                 )
                 self.persistGrabMemory()
                 NSSound.beep()
+                self.showTeachGrabPromptIfNeeded(
+                    appKey: move.appKey,
+                    appName: window.ownerName,
+                    pid: window.pid,
+                    displayID: move.displayID
+                )
             }
             self.refresh()
         }
@@ -2744,7 +2759,52 @@ final class SpaceBarController: ObservableObject {
         let buttonFrame: CGRect?
     }
 
+    private struct PendingTeachRequest {
+        let appName: String
+        let expiresAt: Date
+    }
+
     private static let userDragDisallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
+
+    private func pruneExpiredTeachRequests(now: Date = Date()) {
+        pendingTeachRequests = pendingTeachRequests.filter { $0.value.expiresAt > now }
+    }
+
+    private func showTeachGrabPromptIfNeeded(
+        appKey: String,
+        appName: String,
+        pid: pid_t,
+        displayID: String
+    ) {
+        guard !appKey.isEmpty else { return }
+        let appIsResponding = !AppResponsiveness.shared.notRespondingPIDs.contains(pid)
+        guard DesktopMoveGrabPlanner.shouldPromptUserToTeachGrabSpot(
+            appIsResponding: appIsResponding,
+            hasCachedAnchor: grabMemory.anchor(for: appKey) != nil
+        ) else { return }
+
+        let now = Date()
+        pruneExpiredTeachRequests(now: now)
+        pendingTeachRequests[appKey] = PendingTeachRequest(
+            appName: appName,
+            expiresAt: now.addingTimeInterval(DesktopMoveGrabPlanner.teachPromptWindow)
+        )
+        updateUserDragLearning(needed: isEnabled || !pendingTeachRequests.isEmpty)
+
+        guard let targetScreen = screen(forDisplayID: displayID) ?? NSScreen.main else { return }
+        let content = HintCardContent(
+            icon: "hand.draw",
+            title: DesktopMoveGrabPlanner.teachPromptTitle(appName: appName),
+            detail: DesktopMoveGrabPlanner.teachPromptDetail
+        )
+        hint.show(
+            content,
+            placement: .below(barAnchor(on: targetScreen)),
+            on: targetScreen,
+            look: lookForHint(on: targetScreen),
+            autoHideAfter: 7
+        )
+    }
 
     private func updateUserDragLearning(needed: Bool) {
         if needed, userDragDownMonitor == nil {
@@ -2761,6 +2821,7 @@ final class SpaceBarController: ObservableObject {
                 userDragDownMonitor = nil
             }
             stopUserDragActiveTracking()
+            pendingTeachRequests.removeAll()
         }
     }
 
@@ -2774,7 +2835,13 @@ final class SpaceBarController: ObservableObject {
 
     private func handleUserDragMouseDown(at location: CGPoint?, modifiers: NSEvent.ModifierFlags) {
         stopUserDragActiveTracking()
-        guard isEnabled, !Self.isDrivingMouse, let point = location else { return }
+        pruneExpiredTeachRequests()
+        let activeMonitoring = isEnabled || !pendingTeachRequests.isEmpty
+        guard activeMonitoring else {
+            updateUserDragLearning(needed: false)
+            return
+        }
+        guard !Self.isDrivingMouse, let point = location else { return }
         guard modifiers.intersection(Self.userDragDisallowedModifiers).isEmpty else { return }
         guard let window = topWindowForUserDrag(at: point) else { return }
         guard DesktopMoveGrabPlanner.isEligibleUserDragStart(point: point, windowFrame: window.frame) else { return }
@@ -2782,7 +2849,11 @@ final class SpaceBarController: ObservableObject {
         let appKey = appIdentityKey(pid: window.pid, ownerName: window.ownerName)
         guard !appKey.isEmpty, grabMemory.anchor(for: appKey) == nil else { return }
         guard !AppResponsiveness.shared.notRespondingPIDs.contains(window.pid) else { return }
-        guard !grabMemory.isRejected(point, for: appKey, in: window.frame, buttonFrame: nil) else { return }
+        let answeringTeachPrompt = pendingTeachRequests[appKey] != nil
+        if !answeringTeachPrompt,
+           grabMemory.isRejected(point, for: appKey, in: window.frame, buttonFrame: nil) {
+            return
+        }
 
         userDragCandidate = UserDragCandidate(
             windowID: window.windowID,
@@ -2810,7 +2881,7 @@ final class SpaceBarController: ObservableObject {
             stopUserDragActiveTracking()
             return
         }
-        guard isEnabled, !Self.isDrivingMouse,
+        guard (isEnabled || pendingTeachRequests[candidate.appKey] != nil), !Self.isDrivingMouse,
               modifiers.intersection(Self.userDragDisallowedModifiers).isEmpty else {
             stopUserDragActiveTracking()
             return
@@ -2894,15 +2965,39 @@ final class SpaceBarController: ObservableObject {
             let verified = Self.verifyUserDragSpotOffMainThread(candidate: candidate, timeout: timeout)
             guard let verified else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.isEnabled else { return }
+                guard let self else { return }
+                self.pruneExpiredTeachRequests()
+                let teachRequest = self.pendingTeachRequests[candidate.appKey]
+                guard self.isEnabled || teachRequest != nil else { return }
                 if self.grabMemory.rememberIfMissing(
                     point: verified.point,
                     in: verified.frame,
                     buttonFrame: verified.buttonFrame,
-                    for: candidate.appKey
+                    for: candidate.appKey,
+                    allowOverridingRejections: teachRequest != nil
                 ) {
                     self.persistGrabMemory()
                     logger.notice("Move: learned grab spot for \(candidate.appKey, privacy: .public) from user window drag")
+                    if let teachRequest {
+                        self.pendingTeachRequests.removeValue(forKey: candidate.appKey)
+                        self.updateUserDragLearning(needed: self.isEnabled || !self.pendingTeachRequests.isEmpty)
+                        let center = CGPoint(x: verified.frame.midX, y: verified.frame.midY)
+                        let targetScreen = NSScreen.screens.first { self.axRect(of: $0.frame).contains(center) } ?? NSScreen.main
+                        if let targetScreen {
+                            let content = HintCardContent(
+                                icon: "checkmark.circle.fill",
+                                title: DesktopMoveGrabPlanner.learnedConfirmationTitle(appName: teachRequest.appName),
+                                detail: DesktopMoveGrabPlanner.learnedConfirmationDetail
+                            )
+                            self.hint.show(
+                                content,
+                                placement: .below(self.barAnchor(on: targetScreen)),
+                                on: targetScreen,
+                                look: self.lookForHint(on: targetScreen),
+                                autoHideAfter: 3.5
+                            )
+                        }
+                    }
                 }
             }
         }
