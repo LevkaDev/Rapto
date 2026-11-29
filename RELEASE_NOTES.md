@@ -4,7 +4,7 @@
 
 ### Improvements
 - Improved window moving between desktops from the Desktops Bar and by shortcut, with better reliability for Electron apps, custom title bars, and apps that start with a loading screen.
-- The Desktops Bar no longer blocks app menus or menu bar icons when many windows are open on laptop and Retina displays: Auto-Hide now reveals below the menu bar from a narrow center hover zone, and Automatic mode steps below the menu bar automatically whenever menu bar space gets tight.
+- The Desktops Bar no longer blocks app menus or menu bar icons when space gets tight: Auto-Hide now shows a desktop badge in the menu bar and reveals the full bar below when you point at the empty menu bar space, and Automatic mode switches to Auto-Hide automatically whenever the bar would touch menus or status icons.
 
 ### Fixes
 - Moving a window away from an Auto-tiling desktop via the Desktops Bar no longer rearranges or resizes windows on the destination desktop.

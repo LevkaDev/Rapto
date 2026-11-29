@@ -269,13 +269,27 @@ final class SpaceBarController: ObservableObject {
             if started {
                 applyStyle()
                 layoutPanels()
+                if presentation != .always {
+                    scheduleMenuBarScan(fullDiscovery: knownMenuBarExtraPIDs.isEmpty, delay: 0.05)
+                }
             }
         }
     }
     /// Displays whose pill grew too wide for the center of the menu bar and stepped below it on hover.
     @Published private(set) var crowdedDisplays = Set<String>()
+    /// Displays whose compact Auto-Hide indicator had to fall back below the menu bar (menu bar packed edge-to-edge).
+    @Published private(set) var indicatorBelowMenuBar = Set<String>()
+    /// Last measured width occupied by left app menus and right status icons in the menu bar.
+    private var measuredMenuBarOccupancy: MenuBarOccupancy?
+    /// PIDs observed to own right-side menu bar status items (`AXExtrasMenuBar`), for fast (~5 ms) refreshes.
+    private var knownMenuBarExtraPIDs = Set<pid_t>()
+    private var lastFullMenuBarDiscovery: Date = .distantPast
+    private var menuBarScanWork: DispatchWorkItem?
+    private var isScanningMenuBar = false
+    private var pendingMenuBarScan: Bool? // nil = none, false = fast refresh, true = full discovery
+    private let menuBarProbeQueue = DispatchQueue(label: "app.rapto.menubar-probe", qos: .utility)
     /// Displays whose hover-only pill is showing right now.
-    private var revealed = Set<String>()
+    @Published private(set) var revealed = Set<String>()
     /// Displays currently running a hover fade-out animation so refresh ticks do not cut it short.
     private var hidingDisplays = Set<String>()
     private var hideAnimationTokens: [String: Int] = [:]
@@ -326,6 +340,9 @@ final class SpaceBarController: ObservableObject {
     }()
 
     private var panels: [String: NSPanel] = [:]
+    /// Compact menu-bar hover badge shown on non-notched displays while the full bar is auto-hidden.
+    private var indicatorPanels: [String: NSPanel] = [:]
+    private var indicatorSizes: [String: CGSize] = [:]
     /// Screen of each display with a pill, kept from the last layout for the pointer handler
     private var screensByDisplay: [String: NSScreen] = [:]
     private var observers: [NSObjectProtocol] = []
@@ -371,6 +388,7 @@ final class SpaceBarController: ObservableObject {
         applyStyle()
         observe()
         refresh()
+        scheduleMenuBarScan(fullDiscovery: true, delay: 0.2)
         askForSwitchPermissionIfNeeded()
     }
 
@@ -2548,7 +2566,10 @@ final class SpaceBarController: ObservableObject {
         guard let screen = screen(forDisplayID: displayID) else { return }
         let wasCrowded = crowdedDisplays.contains(displayID)
         let nowCrowded = Self.isCrowdedInMenuBar(
-            panelWidth: size.width, screenWidth: screen.frame.width, wasCrowded: wasCrowded
+            panelWidth: size.width,
+            screenWidth: screen.frame.width,
+            wasCrowded: wasCrowded,
+            occupancy: measuredMenuBarOccupancy
         )
         if nowCrowded != wasCrowded {
             if nowCrowded {
@@ -2558,6 +2579,7 @@ final class SpaceBarController: ObservableObject {
             }
             panel.hasShadow = look(displayID: displayID) == .dark
             panel.invalidateShadow()
+            layoutIndicator(for: displayID, on: screen)
             place(panel, on: screen, size: size, displayID: displayID)
             applyPresentation(to: panel, displayID: displayID, on: screen)
             updatePointerTracking(needed: needsPointerTracking())
@@ -2567,6 +2589,22 @@ final class SpaceBarController: ObservableObject {
         } else {
             place(panel, on: screen, size: size, displayID: displayID)
         }
+    }
+
+    func updateIndicatorSize(_ size: CGSize, for displayID: String) {
+        guard size.width > 1, size.height > 1 else { return }
+        indicatorSizes[displayID] = size
+        guard let screen = screensByDisplay[displayID] ?? screen(forDisplayID: displayID) else { return }
+        layoutIndicator(for: displayID, on: screen)
+        if let panel = panels[displayID] {
+            place(panel, on: screen, size: panel.frame.size, displayID: displayID)
+        }
+    }
+
+    func revealFromIndicator(_ displayID: String) {
+        guard let screen = screensByDisplay[displayID] ?? screen(forDisplayID: displayID),
+              isHoverOnly(screen, displayID: displayID) else { return }
+        reveal(displayID)
     }
 
     // MARK: - Refresh
@@ -2582,11 +2620,27 @@ final class SpaceBarController: ObservableObject {
             NSWorkspace.didUnhideApplicationNotification
         ]
         for name in names {
-            let observer = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let observer = workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 guard let controller = self else { return }
+                let terminatedPID: pid_t? = (name == NSWorkspace.didTerminateApplicationNotification)
+                    ? (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                    : nil
                 Task { @MainActor in
                     controller.hiddenByPID.removeAll()
                     controller.refresh()
+                    switch name {
+                    case NSWorkspace.didLaunchApplicationNotification:
+                        controller.scheduleMenuBarScan(fullDiscovery: true, delay: 1.5)
+                    case NSWorkspace.didTerminateApplicationNotification:
+                        if let terminatedPID {
+                            controller.knownMenuBarExtraPIDs.remove(terminatedPID)
+                        }
+                        controller.scheduleMenuBarScan(fullDiscovery: false, delay: 0.3)
+                    case NSWorkspace.didActivateApplicationNotification:
+                        controller.scheduleMenuBarScan(fullDiscovery: false, delay: 0.15)
+                    default:
+                        break
+                    }
                 }
             }
             observers.append(observer)
@@ -2604,7 +2658,10 @@ final class SpaceBarController: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             guard let controller = self else { return }
-            Task { @MainActor in controller.refresh() }
+            Task { @MainActor in
+                controller.refresh()
+                controller.scheduleMenuBarScan(fullDiscovery: true, delay: 0.25)
+            }
         }
         observers.append(screenObserver)
 
@@ -2649,21 +2706,77 @@ final class SpaceBarController: ObservableObject {
     // Context: A display's current desktop is full screen if its type in the desktop list is not 0.
     //          The bar then behaves as in "on hover" mode and slides out together with
     //          the menu bar when the pointer is at the top edge.
-    /// Reserved horizontal menu-bar room on both sides combined (app menus left + status icons right)
-    /// before an Automatic Desktops Bar steps below the menu bar on hover.
+    /// Measured width occupied by left app menus and right status bar icons in the menu bar.
+    nonisolated struct MenuBarOccupancy: Equatable, Sendable {
+        let leftWidth: CGFloat
+        let rightWidth: CGFloat
+    }
+
+    /// Fallback horizontal menu-bar room on both sides combined (used only before the first
+    /// Accessibility measurement completes or when Accessibility is unavailable).
     nonisolated static let reservedMenuBarSidesWidth: CGFloat = 880
+    /// Minimum breathing room (pt) between the Desktops Bar pill and the nearest menu item or status icon.
+    nonisolated static let menuBarEdgeMargin: CGFloat = 12
     /// Hysteresis margin (pt) so style or single-window width changes near the threshold never oscillate.
     nonisolated static let menuBarCrowdingHysteresis: CGFloat = 32
+
+    /// Computes occupied menu-bar spans from raw Accessibility item frames (in top-left CG coordinates)
+    /// relative to connected displays' CG frames, ignoring off-screen and spacer items (such as
+    /// hidden-icon separators created by menu-bar managers).
+    nonisolated static func menuBarOccupancy(
+        leftMenuFrames: [CGRect],
+        rightExtraFrames: [CGRect],
+        screenCGFrames: [CGRect],
+        ownRightWidth: CGFloat = 0
+    ) -> MenuBarOccupancy? {
+        guard !screenCGFrames.isEmpty else { return nil }
+        var leftWidth: CGFloat = 0
+        var rightWidth = max(0, ownRightWidth)
+        var foundRight = ownRightWidth > 0
+
+        for rect in leftMenuFrames {
+            guard rect.width > 0, rect.height > 4, rect.height <= 60 else { continue }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            guard let screen = screenCGFrames.first(where: {
+                $0.contains(center) && rect.minY >= $0.minY - 4 && rect.minY < $0.minY + 60
+            }) else { continue }
+            guard rect.width < screen.width * 0.9 else { continue }
+            leftWidth = max(leftWidth, rect.maxX - screen.minX)
+        }
+
+        for rect in rightExtraFrames {
+            guard rect.width > 1, rect.width < 400, rect.height > 4, rect.height <= 60 else { continue }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            guard let screen = screenCGFrames.first(where: {
+                $0.contains(center) && rect.minY >= $0.minY - 4 && rect.minY < $0.minY + 60
+            }) else { continue }
+            // Ignore items pushed off-screen or into the Apple-menu region by menu-bar managers.
+            guard rect.minX >= screen.minX + 40, rect.maxX <= screen.maxX + 4 else { continue }
+            foundRight = true
+            rightWidth = max(rightWidth, screen.maxX - rect.minX)
+        }
+
+        guard foundRight || leftWidth > 0 else { return nil }
+        return MenuBarOccupancy(leftWidth: leftWidth, rightWidth: rightWidth)
+    }
 
     /// Whether a Desktops Bar of `panelWidth` is too wide to sit comfortably in the center of a
     /// `screenWidth`-wide menu bar without overlapping app menus or status bar icons.
     nonisolated static func isCrowdedInMenuBar(
         panelWidth: CGFloat,
         screenWidth: CGFloat,
-        wasCrowded: Bool
+        wasCrowded: Bool,
+        occupancy: MenuBarOccupancy? = nil
     ) -> Bool {
         guard panelWidth > 1, screenWidth > 0 else { return false }
-        let maxInlineWidth = max(0, min(screenWidth - reservedMenuBarSidesWidth, screenWidth * 0.5))
+        let maxInlineWidth: CGFloat
+        if let occupancy {
+            let leftSafeHalf = screenWidth / 2 - occupancy.leftWidth - menuBarEdgeMargin
+            let rightSafeHalf = screenWidth / 2 - occupancy.rightWidth - menuBarEdgeMargin
+            maxInlineWidth = max(0, min(leftSafeHalf, rightSafeHalf) * 2)
+        } else {
+            maxInlineWidth = max(0, min(screenWidth - reservedMenuBarSidesWidth, screenWidth * 0.5))
+        }
         if wasCrowded {
             return panelWidth > max(0, maxInlineWidth - menuBarCrowdingHysteresis)
         }
@@ -2700,6 +2813,104 @@ final class SpaceBarController: ObservableObject {
         case .onHover: return true
         case .automatic: return isCrowded
         }
+    }
+
+    /// Placement result for the compact Auto-Hide badge in (or, if packed edge-to-edge, below) the menu bar.
+    nonisolated struct IndicatorPlacement: Equatable, Sendable {
+        let frame: CGRect
+        let belowMenuBar: Bool
+    }
+
+    /// Whether a display should show the compact menu-bar hover badge (non-notched, non-fullscreen,
+    /// hover-only displays where there is no physical notch to point at).
+    nonisolated static func shouldShowIndicator(
+        isHoverOnly: Bool,
+        hasNotch: Bool,
+        isFullscreen: Bool
+    ) -> Bool {
+        isHoverOnly && !hasNotch && !isFullscreen
+    }
+
+    /// Computes the compact Auto-Hide badge frame inside the menu bar (centered when room exists,
+    /// or shifted into the free gap between app menus and right-side status icons), falling back
+    /// just below the menu bar only when the menu bar has no free horizontal gap wide enough.
+    nonisolated static func indicatorPlacement(
+        size: CGSize,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        occupancy: MenuBarOccupancy?
+    ) -> IndicatorPlacement {
+        let width = (max(size.width, 32) - 0.001).rounded(.up)
+        let height = (max(size.height, 18) - 0.001).rounded(.up)
+        let menuBar = screenFrame.maxY - visibleFrame.maxY
+        let idealX = (screenFrame.midX - width / 2).rounded()
+
+        var x = idealX
+        var belowMenuBar = false
+        if let occupancy {
+            let freeMinX = screenFrame.minX + occupancy.leftWidth + menuBarEdgeMargin
+            let freeMaxX = screenFrame.maxX - occupancy.rightWidth - menuBarEdgeMargin
+            if freeMaxX - freeMinX >= width {
+                x = min(max(idealX, freeMinX.rounded(.up)), (freeMaxX - width).rounded(.down))
+            } else {
+                belowMenuBar = true
+            }
+        }
+
+        let y: CGFloat
+        if belowMenuBar {
+            y = (visibleFrame.maxY - height - 2).rounded()
+        } else {
+            y = (screenFrame.maxY - menuBar + (menuBar - height) / 2).rounded()
+        }
+        return IndicatorPlacement(
+            frame: CGRect(x: x, y: y, width: width, height: height),
+            belowMenuBar: belowMenuBar
+        )
+    }
+
+    /// Hover trigger for a display with a compact badge: covers the entire measured free stretch
+    /// of the menu bar between left app menus and right status icons (with `menuBarEdgeMargin`
+    /// clearance on both sides so menus and icons never trigger it). Falls back to a tight band
+    /// around the badge when the menu bar is packed edge-to-edge (`belowMenuBar == true`).
+    nonisolated static func indicatorHoverZone(
+        indicatorFrame: CGRect,
+        screenFrame: CGRect,
+        menuBarHeight: CGFloat,
+        belowMenuBar: Bool,
+        occupancy: MenuBarOccupancy? = nil
+    ) -> CGRect {
+        if belowMenuBar {
+            let padX: CGFloat = 8
+            let minX = max(screenFrame.minX, indicatorFrame.minX - padX)
+            let maxX = min(screenFrame.maxX, indicatorFrame.maxX + padX)
+            let minY = indicatorFrame.minY - 4
+            return CGRect(x: minX, y: minY, width: maxX - minX, height: screenFrame.maxY + 1 - minY)
+        }
+
+        let minX: CGFloat
+        let maxX: CGFloat
+        if let occupancy {
+            let freeMinX = screenFrame.minX + occupancy.leftWidth + menuBarEdgeMargin
+            let freeMaxX = screenFrame.maxX - occupancy.rightWidth - menuBarEdgeMargin
+            if freeMaxX > freeMinX {
+                minX = min(freeMinX, indicatorFrame.minX)
+                maxX = max(freeMaxX, indicatorFrame.maxX)
+            } else {
+                minX = max(screenFrame.minX, indicatorFrame.minX - 8)
+                maxX = min(screenFrame.maxX, indicatorFrame.maxX + 8)
+            }
+        } else {
+            let fallbackWidth = min(200, max(120, screenFrame.width * 0.25))
+            minX = max(screenFrame.minX, min(indicatorFrame.minX - 8, indicatorFrame.midX - fallbackWidth / 2))
+            maxX = min(screenFrame.maxX, max(indicatorFrame.maxX + 8, indicatorFrame.midX + fallbackWidth / 2))
+        }
+        return CGRect(
+            x: minX,
+            y: screenFrame.maxY - menuBarHeight,
+            width: maxX - minX,
+            height: menuBarHeight + 1
+        )
     }
 
     /// Narrow center hover strip in the menu bar so moving the pointer over app menus (left) or
@@ -2758,9 +2969,20 @@ final class SpaceBarController: ObservableObject {
         screen.safeAreaInsets.top > 0
     }
 
-    /// The pointer opens the pill here: the notch, or a narrow strip in the center of the menu bar.
-    private func hoverZone(on screen: NSScreen) -> CGRect {
+    /// The pointer opens the pill here: the notch, the visible menu-bar badge, or a narrow center strip.
+    private func hoverZone(on screen: NSScreen, displayID: String) -> CGRect {
         let menuBar = max(menuBarHeight(of: screen), screen.safeAreaInsets.top, NSStatusBar.system.thickness)
+        if !hasNotch(screen),
+           let indicator = indicatorPanels[displayID],
+           indicator.isVisible {
+            return Self.indicatorHoverZone(
+                indicatorFrame: indicator.frame,
+                screenFrame: screen.frame,
+                menuBarHeight: menuBar,
+                belowMenuBar: indicatorBelowMenuBar.contains(displayID),
+                occupancy: measuredMenuBarOccupancy
+            )
+        }
         let notchWidth: CGFloat?
         if hasNotch(screen), let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
             notchWidth = screen.frame.width - left.width - right.width
@@ -2801,7 +3023,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func pointer(_ mouse: NSPoint, keeps panel: NSPanel, on screen: NSScreen, displayID: String) -> Bool {
-        if hoverZone(on: screen).contains(mouse) { return true }
+        if hoverZone(on: screen, displayID: displayID).contains(mouse) { return true }
         // The gap between the notch/menu bar and the pill must not close it.
         return revealed.contains(displayID) && panel.frame.insetBy(dx: -12, dy: -12).contains(mouse)
     }
@@ -2843,6 +3065,7 @@ final class SpaceBarController: ObservableObject {
         cancelHoverAnimations(for: displayID)
         guard !revealed.contains(displayID), let panel = panels[displayID] else { return }
         revealed.insert(displayID)
+        updateIndicatorVisibility(for: displayID)
         refresh()
         panel.ignoresMouseEvents = false
         NSAnimationContext.runAnimationGroup { context in
@@ -2860,6 +3083,7 @@ final class SpaceBarController: ObservableObject {
             guard let panel = self.panels[displayID], let screen = self.screen(forDisplayID: displayID) else { return }
             guard self.isHoverOnly(screen, displayID: displayID) else {
                 self.revealed.remove(displayID)
+                self.updateIndicatorVisibility(for: displayID)
                 return
             }
             let keep = self.isShowingMenu || self.isMovingWindow || self.isAddingDesktop || self.activeGlyphDrag != nil
@@ -2880,6 +3104,7 @@ final class SpaceBarController: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.hideAnimationTokens[displayID] == token else { return }
                     self.hidingDisplays.remove(displayID)
+                    self.updateIndicatorVisibility(for: displayID)
                 }
             })
         }
@@ -2932,6 +3157,7 @@ final class SpaceBarController: ObservableObject {
     private func refresh() {
         guard isEnabled else {
             for panel in panels.values { panel.orderOut(nil) }
+            for indicator in indicatorPanels.values { indicator.orderOut(nil) }
             return
         }
         readMenuBarAppearance()
@@ -2943,21 +3169,299 @@ final class SpaceBarController: ObservableObject {
         }
         noteCurrentSpaces()
         layoutPanels()
+        if presentation != .always, Date().timeIntervalSince(lastFullMenuBarDiscovery) > 30 {
+            scheduleMenuBarScan(fullDiscovery: true, delay: 0)
+        }
     }
 
     private func applyVisibility() {
         updateTimer()
         if isEnabled {
             refresh()
+            if presentation != .always {
+                scheduleMenuBarScan(fullDiscovery: knownMenuBarExtraPIDs.isEmpty, delay: 0.1)
+            }
         } else {
             endGlyphDrag()
             cancelHoverAnimations()
+            menuBarScanWork?.cancel()
+            menuBarScanWork = nil
+            pendingMenuBarScan = nil
             revealed.removeAll()
             for panel in panels.values {
                 panel.orderOut(nil)
             }
+            for indicator in indicatorPanels.values {
+                indicator.orderOut(nil)
+            }
             updatePointerTracking(needed: false)
         }
+    }
+
+    // MARK: - Menu Bar Occupancy Probe
+
+    private func scheduleMenuBarScan(fullDiscovery: Bool, delay: TimeInterval) {
+        guard started, isEnabled, presentation != .always else { return }
+        guard NSScreen.screens.contains(where: { !hasNotch($0) }) else { return }
+        if isScanningMenuBar {
+            pendingMenuBarScan = (pendingMenuBarScan ?? false) || fullDiscovery
+            return
+        }
+        if delay <= 0 {
+            menuBarScanWork?.cancel()
+            menuBarScanWork = nil
+            runMenuBarScan(fullDiscovery: fullDiscovery)
+            return
+        }
+        let nextFull = fullDiscovery || (pendingMenuBarScan ?? false)
+        pendingMenuBarScan = nextFull
+        menuBarScanWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.menuBarScanWork = nil
+            let full = self.pendingMenuBarScan ?? fullDiscovery
+            self.pendingMenuBarScan = nil
+            self.runMenuBarScan(fullDiscovery: full)
+        }
+        menuBarScanWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func runMenuBarScan(fullDiscovery: Bool) {
+        guard started, isEnabled, presentation != .always, !isScanningMenuBar else { return }
+        guard AXIsProcessTrusted() else { return }
+        let screens = NSScreen.screens
+        guard screens.contains(where: { !hasNotch($0) }) else { return }
+
+        let screenCGFrames: [CGRect] = screens.compactMap { screen in
+            guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+                return nil
+            }
+            return CGDisplayBounds(displayID)
+        }
+        guard !screenCGFrames.isEmpty else { return }
+
+        let myPID = ProcessInfo.processInfo.processIdentifier
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let effectiveFull = fullDiscovery || knownMenuBarExtraPIDs.isEmpty
+        let candidatePIDs: [pid_t]
+        if effectiveFull {
+            candidatePIDs = NSWorkspace.shared.runningApplications
+                .filter { $0.activationPolicy != .prohibited && $0.processIdentifier != myPID }
+                .map(\.processIdentifier)
+        } else {
+            candidatePIDs = knownMenuBarExtraPIDs.filter { $0 != myPID }
+        }
+        let ownRightWidth = ownStatusItemRightWidth()
+        let previousLeftWidth = measuredMenuBarOccupancy?.leftWidth ?? 0
+
+        isScanningMenuBar = true
+        menuBarProbeQueue.async { [weak self] in
+            let probe = Self.probeMenuBarOccupancy(
+                candidatePIDs: candidatePIDs,
+                frontPID: frontPID == myPID ? nil : frontPID,
+                screenCGFrames: screenCGFrames,
+                ownRightWidth: ownRightWidth,
+                previousLeftWidth: previousLeftWidth
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isScanningMenuBar = false
+                if effectiveFull {
+                    self.knownMenuBarExtraPIDs = probe.discoveredExtraPIDs
+                    self.lastFullMenuBarDiscovery = Date()
+                }
+                if let occupancy = probe.occupancy, occupancy != self.measuredMenuBarOccupancy {
+                    self.measuredMenuBarOccupancy = occupancy
+                    self.reevaluateCrowding()
+                    self.layoutIndicatorPanels()
+                }
+                if let pendingFull = self.pendingMenuBarScan {
+                    self.pendingMenuBarScan = nil
+                    self.runMenuBarScan(fullDiscovery: pendingFull)
+                }
+            }
+        }
+    }
+
+    private func ownStatusItemRightWidth() -> CGFloat {
+        var rightWidth: CGFloat = 0
+        for window in NSApp.windows {
+            guard window.isVisible,
+                  window.level == .statusBar,
+                  !panels.values.contains(where: { $0 === window }),
+                  !indicatorPanels.values.contains(where: { $0 === window }),
+                  window.frame.width > 1,
+                  window.frame.width < 120,
+                  window.frame.height > 4,
+                  window.frame.height <= 60,
+                  let screen = window.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(window.frame) }) else {
+                continue
+            }
+            guard window.frame.maxY >= screen.frame.maxY - 60,
+                  window.frame.minX >= screen.frame.minX + 40 else { continue }
+            rightWidth = max(rightWidth, screen.frame.maxX - window.frame.minX)
+        }
+        return rightWidth
+    }
+
+    private func reevaluateCrowding() {
+        guard started, isEnabled else { return }
+        var changed = false
+        for (displayID, panel) in panels {
+            guard let screen = screensByDisplay[displayID] ?? screen(forDisplayID: displayID) else { continue }
+            let wasCrowded = crowdedDisplays.contains(displayID)
+            let nowCrowded = Self.isCrowdedInMenuBar(
+                panelWidth: panel.frame.width,
+                screenWidth: screen.frame.width,
+                wasCrowded: wasCrowded,
+                occupancy: measuredMenuBarOccupancy
+            )
+            guard nowCrowded != wasCrowded else { continue }
+            changed = true
+            if nowCrowded {
+                crowdedDisplays.insert(displayID)
+            } else {
+                crowdedDisplays.remove(displayID)
+            }
+            panel.hasShadow = look(displayID: displayID) == .dark
+            panel.invalidateShadow()
+            layoutIndicator(for: displayID, on: screen)
+            place(panel, on: screen, size: panel.frame.size, displayID: displayID)
+            applyPresentation(to: panel, displayID: displayID, on: screen)
+            if nowCrowded, presentation == .automatic, !hasNotch(screen), !fullscreenDisplays.contains(displayID) {
+                flash(displayID: displayID)
+            }
+        }
+        if changed {
+            updatePointerTracking(needed: needsPointerTracking())
+        }
+    }
+
+    private func layoutIndicatorPanels() {
+        guard started, isEnabled else { return }
+        for (displayID, panel) in panels {
+            guard let screen = screensByDisplay[displayID] ?? screen(forDisplayID: displayID) else { continue }
+            layoutIndicator(for: displayID, on: screen)
+            place(panel, on: screen, size: panel.frame.size, displayID: displayID)
+        }
+    }
+
+    private nonisolated final class MenuBarProbeAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var rightExtraFrames: [CGRect] = []
+        private var discoveredExtraPIDs = Set<pid_t>()
+
+        nonisolated init() {}
+
+        nonisolated func append(pid: pid_t, frames: [CGRect]) {
+            lock.lock()
+            discoveredExtraPIDs.insert(pid)
+            rightExtraFrames.append(contentsOf: frames)
+            lock.unlock()
+        }
+
+        nonisolated func snapshot() -> (frames: [CGRect], pids: Set<pid_t>) {
+            lock.lock()
+            let result = (rightExtraFrames, discoveredExtraPIDs)
+            lock.unlock()
+            return result
+        }
+    }
+
+    private nonisolated static func axRect(of element: AXUIElement) -> CGRect? {
+        var posVal: AnyObject?
+        var sizeVal: AnyObject?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posVal) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeVal) == .success,
+              let posAX = posVal, let sizeAX = sizeVal,
+              CFGetTypeID(posAX) == AXValueGetTypeID(),
+              CFGetTypeID(sizeAX) == AXValueGetTypeID() else {
+            return nil
+        }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posAX as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sizeAX as! AXValue, .cgSize, &size) else {
+            return nil
+        }
+        return CGRect(origin: point, size: size)
+    }
+
+    private nonisolated static func probeMenuBarOccupancy(
+        candidatePIDs: [pid_t],
+        frontPID: pid_t?,
+        screenCGFrames: [CGRect],
+        ownRightWidth: CGFloat,
+        previousLeftWidth: CGFloat
+    ) -> (occupancy: MenuBarOccupancy?, discoveredExtraPIDs: Set<pid_t>) {
+        let accumulator = MenuBarProbeAccumulator()
+        if !candidatePIDs.isEmpty {
+            DispatchQueue.concurrentPerform(iterations: candidatePIDs.count) { index in
+                let pid = candidatePIDs[index]
+                let appEl = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(appEl, 0.05)
+                var extrasVal: AnyObject?
+                guard AXUIElementCopyAttributeValue(appEl, "AXExtrasMenuBar" as CFString, &extrasVal) == .success,
+                      let extrasObj = extrasVal,
+                      CFGetTypeID(extrasObj) == AXUIElementGetTypeID() else {
+                    return
+                }
+                let extrasEl = extrasObj as! AXUIElement
+                AXUIElementSetMessagingTimeout(extrasEl, 0.05)
+                var childrenVal: AnyObject?
+                guard AXUIElementCopyAttributeValue(extrasEl, kAXChildrenAttribute as CFString, &childrenVal) == .success,
+                      let children = childrenVal as? [AXUIElement], !children.isEmpty else {
+                    return
+                }
+                var frames: [CGRect] = []
+                frames.reserveCapacity(children.count)
+                for child in children {
+                    if let rect = axRect(of: child) {
+                        frames.append(rect)
+                    }
+                }
+                if !frames.isEmpty {
+                    accumulator.append(pid: pid, frames: frames)
+                }
+            }
+        }
+
+        var leftMenuFrames: [CGRect] = []
+        if let frontPID {
+            let appEl = AXUIElementCreateApplication(frontPID)
+            AXUIElementSetMessagingTimeout(appEl, 0.05)
+            var barVal: AnyObject?
+            if AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &barVal) == .success,
+               let barObj = barVal,
+               CFGetTypeID(barObj) == AXUIElementGetTypeID() {
+                let barEl = barObj as! AXUIElement
+                AXUIElementSetMessagingTimeout(barEl, 0.05)
+                var childrenVal: AnyObject?
+                if AXUIElementCopyAttributeValue(barEl, kAXChildrenAttribute as CFString, &childrenVal) == .success,
+                   let children = childrenVal as? [AXUIElement] {
+                    leftMenuFrames.reserveCapacity(children.count)
+                    for child in children {
+                        if let rect = axRect(of: child) {
+                            leftMenuFrames.append(rect)
+                        }
+                    }
+                }
+            }
+        }
+
+        let collected = accumulator.snapshot()
+        var occupancy = menuBarOccupancy(
+            leftMenuFrames: leftMenuFrames,
+            rightExtraFrames: collected.frames,
+            screenCGFrames: screenCGFrames,
+            ownRightWidth: ownRightWidth
+        )
+        // If frontmost app is Rapto itself or briefly did not respond, preserve the previous left width.
+        if leftMenuFrames.isEmpty, previousLeftWidth > 0, let measured = occupancy {
+            occupancy = MenuBarOccupancy(leftWidth: previousLeftWidth, rightWidth: measured.rightWidth)
+        }
+        return (occupancy, collected.pids)
     }
 
     private func updateTimer() {
@@ -3362,13 +3866,18 @@ final class SpaceBarController: ObservableObject {
             let panel = panel(for: displayID)
             if menuBarHeight(of: screen) < 8, !fullscreenDisplays.contains(displayID) {
                 panel.orderOut(nil)
+                hideIndicator(for: displayID)
                 needsPointer = true
                 continue
             }
             let wasCrowded = crowdedDisplays.contains(displayID)
             let nowCrowded = Self.isCrowdedInMenuBar(
-                panelWidth: panel.frame.width, screenWidth: screen.frame.width, wasCrowded: wasCrowded
+                panelWidth: panel.frame.width,
+                screenWidth: screen.frame.width,
+                wasCrowded: wasCrowded,
+                occupancy: measuredMenuBarOccupancy
             )
+            let becameCrowded = nowCrowded && !wasCrowded
             if nowCrowded != wasCrowded {
                 if nowCrowded {
                     crowdedDisplays.insert(displayID)
@@ -3384,11 +3893,15 @@ final class SpaceBarController: ObservableObject {
                 panel.hasShadow = shouldHaveShadow
                 panel.invalidateShadow()
             }
+            layoutIndicator(for: displayID, on: screen)
             let wasVisible = panel.isVisible
             place(panel, on: screen, size: panel.frame.size, displayID: displayID)
             applyPresentation(to: panel, displayID: displayID, on: screen)
             if !wasVisible {
                 panel.orderFrontRegardless()
+            }
+            if becameCrowded, presentation == .automatic, !hasNotch(screen), !fullscreenDisplays.contains(displayID) {
+                flash(displayID: displayID)
             }
         }
 
@@ -3396,15 +3909,101 @@ final class SpaceBarController: ObservableObject {
             cancelHoverAnimations(for: displayID)
             revealed.remove(displayID)
             crowdedDisplays.remove(displayID)
+            indicatorBelowMenuBar.remove(displayID)
             flashUntil[displayID] = nil
             hideAnimationTokens[displayID] = nil
             panels[displayID]?.orderOut(nil)
             panels[displayID] = nil
+            indicatorPanels[displayID]?.orderOut(nil)
+            indicatorPanels[displayID] = nil
+            indicatorSizes[displayID] = nil
         }
         for displayID in screensByDisplay.keys where !seen.contains(displayID) {
             screensByDisplay[displayID] = nil
         }
         updatePointerTracking(needed: needsPointer)
+    }
+
+    private func indicatorPanel(for displayID: String) -> NSPanel {
+        if let panel = indicatorPanels[displayID] { return panel }
+        let panel = SpaceBarPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 38, height: 20),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = false
+        panel.animationBehavior = .none
+        panel.isMovable = false
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+
+        let host = SpaceBarHostingView(rootView: SpaceBarIndicatorView(displayID: displayID, controller: self))
+        host.autoresizingMask = [.width, .height]
+        panel.contentView = host
+        indicatorPanels[displayID] = panel
+        return panel
+    }
+
+    private func hideIndicator(for displayID: String) {
+        indicatorBelowMenuBar.remove(displayID)
+        indicatorPanels[displayID]?.orderOut(nil)
+    }
+
+    private func updateIndicatorVisibility(for displayID: String) {
+        guard let indicator = indicatorPanels[displayID], indicator.isVisible else { return }
+        let hideForOverlap = indicatorBelowMenuBar.contains(displayID)
+            && (revealed.contains(displayID) || hidingDisplays.contains(displayID))
+        indicator.ignoresMouseEvents = hideForOverlap
+        indicator.alphaValue = hideForOverlap ? 0 : 1
+    }
+
+    private func layoutIndicator(for displayID: String, on screen: NSScreen) {
+        let shouldShow = isEnabled
+            && menuBarHeight(of: screen) >= 8
+            && Self.shouldShowIndicator(
+                isHoverOnly: isHoverOnly(screen, displayID: displayID),
+                hasNotch: hasNotch(screen),
+                isFullscreen: fullscreenDisplays.contains(displayID)
+            )
+        guard shouldShow else {
+            hideIndicator(for: displayID)
+            return
+        }
+        let indicator = indicatorPanel(for: displayID)
+        let size = indicatorSizes[displayID] ?? indicator.frame.size
+        let placement = Self.indicatorPlacement(
+            size: size,
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame,
+            occupancy: measuredMenuBarOccupancy
+        )
+        if placement.belowMenuBar {
+            indicatorBelowMenuBar.insert(displayID)
+        } else {
+            indicatorBelowMenuBar.remove(displayID)
+        }
+        if indicator.hasShadow != placement.belowMenuBar {
+            indicator.hasShadow = placement.belowMenuBar
+            indicator.invalidateShadow()
+        }
+        if Self.shouldUpdatePanelFrame(current: indicator.frame, target: placement.frame) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            indicator.setFrame(placement.frame, display: true)
+            CATransaction.commit()
+        }
+        if !indicator.isVisible {
+            indicator.orderFrontRegardless()
+        }
+        updateIndicatorVisibility(for: displayID)
     }
 
     private func panel(for displayID: String) -> NSPanel {
@@ -3446,12 +4045,22 @@ final class SpaceBarController: ObservableObject {
         screenFrame: CGRect,
         visibleFrame: CGRect,
         safeAreaTop: CGFloat,
-        belowMenuBar: Bool = false
+        belowMenuBar: Bool = false,
+        anchorMidX: CGFloat? = nil
     ) -> NSRect {
         // Subtract a tiny epsilon before ceiling so floating-point noise like 413.0001 stays 413.
         let width = (max(size.width, 24) - 0.001).rounded(.up)
         let height = (max(size.height, 22) - 0.001).rounded(.up)
-        let x = (screenFrame.midX - width / 2).rounded()
+        let centerX = anchorMidX ?? screenFrame.midX
+        let rawX = (centerX - width / 2).rounded()
+        let x: CGFloat
+        if anchorMidX != nil {
+            let minX = screenFrame.minX + 8
+            let maxX = max(minX, screenFrame.maxX - width - 8)
+            x = min(max(rawX, minX), maxX)
+        } else {
+            x = rawX
+        }
         let y: CGFloat
         if safeAreaTop > 0 || belowMenuBar {
             y = (visibleFrame.maxY - height - 2).rounded()
@@ -3471,12 +4080,21 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func place(_ panel: NSPanel, on screen: NSScreen, size: CGSize, displayID: String) {
+        let below = placesBelowMenuBar(screen, displayID: displayID)
+        let anchorMidX: CGFloat? = if below, !hasNotch(screen),
+                                      let indicator = indicatorPanels[displayID],
+                                      indicator.isVisible {
+            indicator.frame.midX
+        } else {
+            nil
+        }
         let frame = Self.panelFrame(
             size: size,
             screenFrame: screen.frame,
             visibleFrame: screen.visibleFrame,
             safeAreaTop: screen.safeAreaInsets.top,
-            belowMenuBar: placesBelowMenuBar(screen, displayID: displayID)
+            belowMenuBar: below,
+            anchorMidX: anchorMidX
         )
         let current = panel.frame
         guard Self.shouldUpdatePanelFrame(current: current, target: frame) else { return }

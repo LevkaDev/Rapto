@@ -508,9 +508,9 @@ struct GeneralSettingsView: View {
 
     private var spaceBarPresentationSubtitle: String {
         switch appState.spaceBarPresentation {
-        case .automatic: return "In the menu bar when there's room. Auto-hides below it on notched screens or when the bar gets wide"
+        case .automatic: return "In the menu bar when there's room. Auto-hides below it on notched screens or when space gets tight"
         case .always: return "Always in the menu bar. Below it on screens with a notch"
-        case .onHover: return "Hidden until you point at the center of the menu bar or the notch, then shown below it"
+        case .onHover: return "Shows a desktop badge in the menu bar (or uses the notch); point at the open menu bar space to reveal the bar below"
         }
     }
 
