@@ -105,6 +105,9 @@ class AutoTilingService: ObservableObject {
 
     /// Called with `true` right before a batch window move starts and `false` once it completes.
     var onLayoutTransition: ((Bool) -> Void)? = nil
+    /// Called when a layout assignment finishes without physically moving any windows,
+    /// so an active-window border hidden while waiting for a slot appears right away.
+    var onLayoutSettled: (() -> Void)? = nil
     
     var isFollowAppToMonitorEnabled: (() -> Bool)? = nil
 
@@ -1158,6 +1161,8 @@ class AutoTilingService: ObservableObject {
         }
         if startedTransition {
             onLayoutTransition?(false)
+        } else {
+            onLayoutSettled?()
         }
     }
     
@@ -1524,6 +1529,8 @@ class AutoTilingService: ObservableObject {
 
         if startedTransition {
             onLayoutTransition?(false)
+        } else {
+            onLayoutSettled?()
         }
         
         let currentWindowIDs = Set(eligibleWindows.map { $0.windowID })

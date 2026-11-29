@@ -110,6 +110,65 @@ extension AppState {
             windowHighlightService?.start()
         }
     }
+
+    /// Whether the active-window border should be shown for `window`, hiding it while a newly
+    /// launched window in Manual or Auto-tiling is still waiting to be placed in a slot.
+    func shouldHighlightWindow(_ window: WindowInfo) -> Bool {
+        let windowScreen = screenManager.screen(for: window)
+        let screenID = screenManager.identifier(for: windowScreen)
+        let targetSpaceID = spaceID(for: windowScreen)
+        let screenConfig = configuration(forSpaceID: targetSpaceID, screenID: screenID)
+
+        let isFloating = isWindowFloating(windowID: window.windowID)
+        let isInFocusMode = focusModeService?.isFocusedWindow(window.windowID) == true
+        let isPending = pendingSlotPlacementWindowIDs.contains(window.windowID)
+            || windowsToPlaceAfterUnlock[window.windowID] != nil
+            || deferredNewWindowRetries[window.windowID] != nil
+
+        let screenLayout = layoutManager.state(forScreenID: screenID)
+        let isAssignedToSlot = screenLayout.slots.contains { slot in
+            slot.windows.contains { $0.windowID == window.windowID }
+        } || layoutManager.findWindowAcrossScreens(window.windowID) != nil
+
+        let hasActiveOrConfiguredGrid: Bool
+        switch screenConfig.mode {
+        case .autoTiling:
+            hasActiveOrConfiguredGrid = autoTilingService?.isActive(forScreenID: screenID) == true
+                || screenLayout.isActive
+        case .manualAssignment:
+            hasActiveOrConfiguredGrid = screenLayout.isActive
+                || screenConfig.templateID != nil
+                || layoutManager.loadSavedLayoutInfo(forSpaceID: targetSpaceID, screenID: screenID) != nil
+        case .none, .dragSnap:
+            hasActiveOrConfiguredGrid = false
+        }
+
+        let isExcludedFromAutoPlacement: Bool
+        if screenConfig.mode == .manualAssignment,
+           windowIDsAtLayoutApply.contains(window.windowID) {
+            let appAlreadyInLayout = screenLayout.slots.contains { slot in
+                slot.windows.contains { w in
+                    w.ownerPID == window.ownerPID ||
+                    (w.bundleIdentifier != nil && w.bundleIdentifier == window.bundleIdentifier) ||
+                    w.ownerName == window.ownerName
+                }
+            }
+            isExcludedFromAutoPlacement = !appAlreadyInLayout
+        } else {
+            isExcludedFromAutoPlacement = false
+        }
+
+        return WindowHighlightService.shouldAllowHighlight(
+            mode: screenConfig.mode,
+            isFloating: isFloating,
+            isInFocusMode: isInFocusMode,
+            isAutoPlacementActive: isGroupingEnabled && autoGroupSameApp,
+            hasActiveOrConfiguredGrid: hasActiveOrConfiguredGrid,
+            isAssignedToSlot: isAssignedToSlot,
+            isPendingSlotPlacement: isPending,
+            isExcludedFromAutoPlacement: isExcludedFromAutoPlacement
+        )
+    }
     
     /// Puts the windows back into the Manual layout kept when the desktop left Manual. Returns whether it did.
     private func bringBackManualLayout(for screen: NSScreen, screenID: String, spaceID: String) -> Bool {
@@ -212,6 +271,8 @@ extension AppState {
 
         if startedTransition {
             windowHighlightService?.endLayoutTransition()
+        } else {
+            windowHighlightService?.refresh()
         }
     }
 
@@ -272,6 +333,8 @@ extension AppState {
         groupIndicatorManager?.updateIndicators()
         if startedTransition {
             windowHighlightService?.endLayoutTransition()
+        } else {
+            windowHighlightService?.refresh()
         }
         return true
     }
@@ -686,6 +749,8 @@ extension AppState {
         }
         if startedTransition {
             windowHighlightService?.endLayoutTransition()
+        } else {
+            windowHighlightService?.refresh()
         }
         
         layoutManager.setLayoutWithSlots(template: template, slots: newSlots, forScreenID: screenID)

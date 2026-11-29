@@ -13,6 +13,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ### Improved
 - Persisted `DesktopMoveGrabMemory` proven per-app title-bar grab anchors (and frame-relative fallbacks, excluding transient carry rejections) to `UserDefaults` (`desktopMoveGrabMemory_v1`, capped at 200 apps) so desktop moves grab familiar apps on the first try across Rapto restarts, updates, and Mac reboots instead of re-probing across the title bar; also retries a proven cached anchor once after a short 0.15 s wake pause (`DesktopMoveGrabPlanner.actionAfterGrabMiss`) before invalidating it when an app is still waking from sleep / App Nap, and passively learns grab anchors for uncached apps when the user drags a window normally (verified off the main thread via Accessibility so controls such as single-tab drags, resizes, and modifier drags are excluded and existing anchors are never overwritten).
 
+### Fixed
+- Prevented phantom active-window borders when slow-starting apps (such as Warp) launch and move into a Manual or Auto-tiling slot: `WindowHighlightService` now checks `shouldHighlightWindow` (`shouldAllowHighlight`) to keep the border hidden until a newly opened window in Manual (with auto-placement and a grid) or Auto-tiling is assigned to a slot and finishes placement, `AppState.positionWindowInZone` brackets slot moves with `beginLayoutTransition()` / `endLayoutTransition()` and tracks `pendingSlotPlacementWindowIDs` across retries, `AutoTilingService` notifies `onLayoutSettled` when no physical move was needed, and `WindowHighlightService.verifyWindowStillExists` now detects frame drift (`frameMovedSignificantly`) when a window moves without emitting an Accessibility notification.
+
 ## [6.5] - 2026-11-29
 
 ### Fixed
