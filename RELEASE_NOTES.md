@@ -1,5 +1,18 @@
 # Release Notes
 
+## Version 6.6
+
+### New
+- 
+
+### Improvements
+- 
+
+### Fixes
+- 
+
+---
+
 ## Version 6.5
 
 ### Improvements
