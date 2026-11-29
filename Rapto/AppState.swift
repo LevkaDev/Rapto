@@ -725,6 +725,11 @@ class AppState: ObservableObject {
     
     /// Visible area of each screen (CG coordinates) when the screens last changed
     var knownVisibleFrames: [String: CGRect] = [:]
+    /// Monotonic counter incremented per screen whenever its visible area changes (e.g. display resolution change),
+    /// so inactive desktops resync when visited even after a round-trip resolution change (3840 -> 2560 -> 3840).
+    var screenVisibleAreaGeneration: [String: Int] = [:]
+    /// Last `screenVisibleAreaGeneration` synced for each `"\(spaceID)_\(screenID)"` desktop.
+    var syncedVisibleAreaGeneration: [String: Int] = [:]
     
     /// Windows macOS refused to move into their slot, retried when the screen is unlocked
     var windowsToPlaceAfterUnlock: [CGWindowID: (zoneIndex: Int, screenID: String)] = [:]
@@ -1239,10 +1244,16 @@ class AppState: ObservableObject {
             // Use per-screen spaceID (each display can have independent Spaces)
             let screenSpaceID = spaceID(for: screen)
             
-            guard let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID) else {
+            guard let loaded = layoutManager.loadSavedLayout(forSpaceID: screenSpaceID, screenID: screenID) else {
                 debugLog("AppState"," No saved layout info for space '\(screenSpaceID)', screen '\(screenID)'")
                 continue
             }
+            let savedInfo = loaded.info
+            let needsResync = needsVisibleAreaResync(
+                spaceID: screenSpaceID,
+                screenID: screenID,
+                savedLayoutWasRescaled: loaded.wasRescaled
+            )
             
             guard let template = template(withID: savedInfo.templateID) else {
                 debugLog("AppState"," Template not found for screen '\(screenID)': \(savedInfo.templateID)")
@@ -1254,8 +1265,14 @@ class AppState: ObservableObject {
                 return screenManager.identifier(for: windowScreen) == screenID
             }
             
-            if layoutManager.restoreLayout(from: savedInfo, template: template, currentWindows: windowsOnScreen, forScreenID: screenID) {
-                debugLog("AppState"," ✅ Layout restored for screen '\(screenID)'")
+            if layoutManager.restoreLayout(
+                from: savedInfo,
+                template: template,
+                currentWindows: windowsOnScreen,
+                forScreenID: screenID,
+                allowIdentityFallbackWithoutOverlap: needsResync
+            ) {
+                debugLog("AppState"," ✅ Layout restored for screen '\(screenID)' (resync=\(needsResync))")
                 restoredAny = true
                 
                 if mode(for: screen) == .manualAssignment && snapBackEnabled {
@@ -1266,8 +1283,14 @@ class AppState: ObservableObject {
                 processUnassignedWindowsAfterRestore(
                     allWindowsOnScreen: windowsOnScreen,
                     restoredWindows: restoredWindows,
-                    forScreenID: screenID
+                    forScreenID: screenID,
+                    repositionMoved: !needsResync
                 )
+                if needsResync {
+                    repositionRestoredSlots(forScreenID: screenID)
+                    layoutManager.saveLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID)
+                }
+                markVisibleAreaSynced(spaceID: screenSpaceID, screenID: screenID)
             } else {
                 debugLog("AppState"," Layout restoration failed for screen '\(screenID)' - no matching windows")
             }

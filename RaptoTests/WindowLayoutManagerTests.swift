@@ -357,3 +357,140 @@ struct CycleDirectionTests {
         #expect(state.findSlotIndex(forPID: 100, windowOrigin: CGPoint(x: 2000, y: 25)) == nil)
     }
 }
+
+// MARK: - Inactive Desktop Resolution Rescale Tests
+
+@Suite("Inactive Desktop Resolution Rescale Tests")
+struct InactiveDesktopRescaleTests {
+
+    @Test("shouldResyncDesktopForVisibleArea catches direct resolution changes and round-trips (3840 -> 2560 -> 3840)")
+    func resyncDecisionCatchesDirectAndRoundTripChanges() {
+        // Normal space switch at the same resolution: no repositioning needed
+        #expect(!AppState.shouldResyncDesktopForVisibleArea(
+            savedLayoutWasRescaled: false, screenGeneration: 0, syncedGeneration: 0
+        ))
+        #expect(!AppState.shouldResyncDesktopForVisibleArea(
+            savedLayoutWasRescaled: false, screenGeneration: 2, syncedGeneration: 2
+        ))
+
+        // Direct resolution change (e.g. 3840 -> 2560, or resolution changed while app was quit)
+        #expect(AppState.shouldResyncDesktopForVisibleArea(
+            savedLayoutWasRescaled: true, screenGeneration: 0, syncedGeneration: 0
+        ))
+
+        // Round-trip resolution change (3840 -> 2560 -> 3840): saved frame matches 3840 again,
+        // but macOS already clamped windows on the inactive desktop -> generation mismatch catches it
+        #expect(AppState.shouldResyncDesktopForVisibleArea(
+            savedLayoutWasRescaled: false, screenGeneration: 2, syncedGeneration: 0
+        ))
+    }
+
+    @Test("restoreLayout matches windows shifted off rescaled slots when allowIdentityFallbackWithoutOverlap is true")
+    @MainActor
+    func restoreLayoutMatchesShiftedWindowsAfterResolutionChange() {
+        let screenManager = ScreenManager(startMonitoring: false)
+        let layoutManager = WindowLayoutManager(screenManager: screenManager)
+        let screen = screenManager.activeScreen()
+        let screenID = screenManager.identifier(for: screen)
+        let visible = screenManager.visibleCGFrame(for: screen)
+        let halfW = visible.width / 2
+
+        let leftZone = Zone(
+            id: UUID(),
+            relativeFrame: CGRect(x: 0, y: 0, width: 0.5, height: 1),
+            fillOrder: 0
+        )
+        let rightZone = Zone(
+            id: UUID(),
+            relativeFrame: CGRect(x: 0.5, y: 0, width: 0.5, height: 1),
+            fillOrder: 1
+        )
+        let template = GridTemplate(id: UUID(), name: "2 Col", icon: "square.split.2x1", zones: [leftZone, rightZone])
+
+        let savedInfo = SavedLayoutInfo(
+            templateID: template.id,
+            slots: [
+                SavedLayoutInfo.SavedSlotInfo(
+                    slotID: leftZone.id,
+                    index: 0,
+                    ownerName: "Safari",
+                    bundleIdentifier: "com.apple.Safari",
+                    frame: CGRect(x: visible.minX, y: visible.minY, width: halfW, height: visible.height),
+                    groupBundleIDs: ["com.apple.Safari", "com.apple.Notes"],
+                    groupPIDs: [101, 103]
+                ),
+                SavedLayoutInfo.SavedSlotInfo(
+                    slotID: rightZone.id,
+                    index: 1,
+                    ownerName: "Slack",
+                    bundleIdentifier: "com.tinyspeck.slackmacgap",
+                    frame: CGRect(x: visible.minX + halfW, y: visible.minY, width: halfW, height: visible.height),
+                    groupBundleIDs: nil,
+                    groupPIDs: nil
+                )
+            ],
+            visibleFrame: visible
+        )
+
+        // Simulate macOS having clamped Slack far left (0% overlap with right slot) and Notes shifted off-slot
+        let safari = WindowInfo(
+            windowID: 1,
+            ownerPID: 101,
+            title: "Safari",
+            ownerName: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            frame: CGRect(x: visible.minX, y: visible.minY, width: halfW * 0.4, height: visible.height * 0.4)
+        )
+        let slackClampedLeft = WindowInfo(
+            windowID: 2,
+            ownerPID: 102,
+            title: "Slack",
+            ownerName: "Slack",
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            frame: CGRect(x: visible.minX + 10, y: visible.minY + 10, width: halfW * 0.35, height: visible.height * 0.5)
+        )
+        let notesShiftedRight = WindowInfo(
+            windowID: 3,
+            ownerPID: 103,
+            title: "Notes",
+            ownerName: "Notes",
+            bundleIdentifier: "com.apple.Notes",
+            frame: CGRect(x: visible.minX + halfW + 40, y: visible.minY + 10, width: halfW * 0.3, height: visible.height * 0.4)
+        )
+
+        // Without identity fallback, none meet the 30% overlap threshold so right slot misses Slack
+        let withoutFallback = layoutManager.restoreLayout(
+            from: savedInfo,
+            template: template,
+            currentWindows: [safari, slackClampedLeft, notesShiftedRight],
+            forScreenID: screenID,
+            allowIdentityFallbackWithoutOverlap: false
+        )
+        let slotsWithoutFallback = layoutManager.state(forScreenID: screenID).slots
+        let rightHadSlackStrict = withoutFallback && slotsWithoutFallback[1].windows.contains { $0.windowID == 2 }
+        #expect(!rightHadSlackStrict)
+
+        // With identity fallback (after resolution change), Safari -> slot 0, Slack -> slot 1, and Notes rejoins slot 0 group
+        let withFallback = layoutManager.restoreLayout(
+            from: savedInfo,
+            template: template,
+            currentWindows: [safari, slackClampedLeft, notesShiftedRight],
+            forScreenID: screenID,
+            allowIdentityFallbackWithoutOverlap: true
+        )
+        #expect(withFallback)
+        let restoredSlots = layoutManager.state(forScreenID: screenID).slots
+        #expect(restoredSlots[0].windows.map(\.windowID) == [1, 3])
+        #expect(restoredSlots[1].windows.map(\.windowID) == [2])
+    }
+
+    @Test("DragSnapService.partitionRescaleTargets moves visible windows now and defers hidden-desktop windows")
+    func dragSnapPartitionsImmediateAndDeferredRescales() {
+        let split = DragSnapService.partitionRescaleTargets(
+            snappedWindowIDs: [10, 20, 30],
+            visibleWindowIDs: [20, 99]
+        )
+        #expect(split.immediate == [20])
+        #expect(split.deferred == [10, 30])
+    }
+}

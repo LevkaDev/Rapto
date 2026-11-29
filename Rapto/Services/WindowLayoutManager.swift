@@ -1594,36 +1594,54 @@ class WindowLayoutManager: ObservableObject {
         return true
     }
     
-    func loadSavedLayoutInfo(forSpaceID spaceID: String, screenID: String) -> SavedLayoutInfo? {
+    struct LoadedSavedLayout {
+        let info: SavedLayoutInfo
+        /// True when the layout was saved for a different screen visible area and its slot frames were rescaled.
+        let wasRescaled: Bool
+    }
+
+    func loadSavedLayout(forSpaceID spaceID: String, screenID: String) -> LoadedSavedLayout? {
         let key = Self.storageKey(forSpaceID: spaceID, screenID: screenID)
-        
+        let currentVisible = visibleFrame(forScreenID: screenID)
+
         if let data = UserDefaults.standard.data(forKey: key) {
             do {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
-                logger.info("Loaded layout for space \(spaceID), screen \(screenID): templateID=\(savedInfo.templateID)")
-                return fitted(savedInfo, toScreenID: screenID)
+                let wasRescaled = savedInfo.visibleFrame != nil && currentVisible != nil && savedInfo.visibleFrame != currentVisible
+                logger.info("Loaded layout for space \(spaceID), screen \(screenID): templateID=\(savedInfo.templateID), rescaled=\(wasRescaled)")
+                return LoadedSavedLayout(info: fitted(savedInfo, toScreenID: screenID), wasRescaled: wasRescaled)
             } catch {
                 logger.error("Failed to load saved layout info: \(error.localizedDescription)")
             }
         }
-        
+
         let legacyKey = Self.legacyStorageKey(forSpaceID: spaceID)
         if let data = UserDefaults.standard.data(forKey: legacyKey) {
             do {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
                 logger.info("Loaded legacy v3 layout for space \(spaceID)")
-                return savedInfo
+                return LoadedSavedLayout(info: savedInfo, wasRescaled: false)
             } catch {
                 logger.error("Failed to load legacy v3 layout: \(error.localizedDescription)")
             }
         }
-        
+
         return nil
     }
-    
-    func restoreLayout(from savedInfo: SavedLayoutInfo, template: GridTemplate, currentWindows: [WindowInfo], forScreenID screenID: String) -> Bool {
+
+    func loadSavedLayoutInfo(forSpaceID spaceID: String, screenID: String) -> SavedLayoutInfo? {
+        loadSavedLayout(forSpaceID: spaceID, screenID: screenID)?.info
+    }
+
+    func restoreLayout(
+        from savedInfo: SavedLayoutInfo,
+        template: GridTemplate,
+        currentWindows: [WindowInfo],
+        forScreenID screenID: String,
+        allowIdentityFallbackWithoutOverlap: Bool = false
+    ) -> Bool {
         let screen = screenManager.screen(for: screenID) ?? screenManager.activeScreen()
         let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
         let screenFrame = screenManager.visibleFrame(for: screen)
@@ -1673,42 +1691,76 @@ class WindowLayoutManager: ObservableObject {
             
             slotInfos.append(SlotInfo(index: index, zone: zone, cgFrame: cgFrame, savedSlot: savedSlot))
         }
-        
+
+        func matchesSavedIdentity(_ window: WindowInfo, savedSlot: SavedLayoutInfo.SavedSlotInfo) -> Bool {
+            if let savedBundle = savedSlot.bundleIdentifier,
+               let windowBundle = window.bundleIdentifier,
+               savedBundle == windowBundle {
+                return true
+            }
+            if let savedOwner = savedSlot.ownerName, window.ownerName == savedOwner {
+                return true
+            }
+            return false
+        }
+
+        func centerDistanceSquared(_ a: CGRect, _ b: CGRect) -> CGFloat {
+            let dx = a.midX - b.midX
+            let dy = a.midY - b.midY
+            return dx * dx + dy * dy
+        }
+
+        var assignedPrimary: [Int: WindowInfo] = [:]
+
+        // Pass 1: Match windows by saved app identity AND >= 30% slot overlap.
         for slotInfo in slotInfos {
-            var windowForSlot: WindowInfo? = nil
-            
-            if let savedSlot = slotInfo.savedSlot {
+            guard let savedSlot = slotInfo.savedSlot else { continue }
+            let matchFrame = slotInfo.savedSlot?.frame ?? slotInfo.cgFrame
+            let identityMatchedWindow = currentWindows
+                .filter { window in
+                    guard !matchedWindowIDs.contains(window.windowID) else { return false }
+                    guard overlapRatio(windowFrame: window.frame, slotFrame: matchFrame) >= 0.3 else { return false }
+                    return matchesSavedIdentity(window, savedSlot: savedSlot)
+                }
+                .sorted { w1, w2 in
+                    overlapRatio(windowFrame: w1.frame, slotFrame: matchFrame)
+                        > overlapRatio(windowFrame: w2.frame, slotFrame: matchFrame)
+                }
+                .first
+            if let window = identityMatchedWindow {
+                assignedPrimary[slotInfo.index] = window
+                matchedWindowIDs.insert(window.windowID)
+            }
+        }
+
+        // Pass 2 (after a resolution change): macOS may have clamped or shifted hidden-space windows
+        // away from their rescaled slots, so fall back to saved app identity without requiring 30% overlap.
+        if allowIdentityFallbackWithoutOverlap {
+            for slotInfo in slotInfos where assignedPrimary[slotInfo.index] == nil {
+                guard let savedSlot = slotInfo.savedSlot else { continue }
                 let matchFrame = slotInfo.savedSlot?.frame ?? slotInfo.cgFrame
-                
                 let identityMatchedWindow = currentWindows
                     .filter { window in
                         guard !matchedWindowIDs.contains(window.windowID) else { return false }
-                        let overlap = overlapRatio(windowFrame: window.frame, slotFrame: matchFrame)
-                        guard overlap >= 0.3 else { return false }
-                        
-                        if let savedBundle = savedSlot.bundleIdentifier,
-                           let windowBundle = window.bundleIdentifier,
-                           savedBundle == windowBundle {
-                            return true
-                        }
-                        if let savedOwner = savedSlot.ownerName, window.ownerName == savedOwner {
-                            return true
-                        }
-                        return false
+                        return matchesSavedIdentity(window, savedSlot: savedSlot)
                     }
                     .sorted { w1, w2 in
-                        let overlap1 = overlapRatio(windowFrame: w1.frame, slotFrame: matchFrame)
-                        let overlap2 = overlapRatio(windowFrame: w2.frame, slotFrame: matchFrame)
-                        return overlap1 > overlap2
+                        let o1 = overlapRatio(windowFrame: w1.frame, slotFrame: matchFrame)
+                        let o2 = overlapRatio(windowFrame: w2.frame, slotFrame: matchFrame)
+                        if abs(o1 - o2) > 0.01 { return o1 > o2 }
+                        return centerDistanceSquared(w1.frame, matchFrame) < centerDistanceSquared(w2.frame, matchFrame)
                     }
                     .first
-                
                 if let window = identityMatchedWindow {
-                    windowForSlot = window
+                    assignedPrimary[slotInfo.index] = window
                     matchedWindowIDs.insert(window.windowID)
                 }
             }
-            
+        }
+
+        // Pass 3: Position fallback for any remaining slots.
+        for slotInfo in slotInfos {
+            var windowForSlot = assignedPrimary[slotInfo.index]
             if windowForSlot == nil {
                 let matchFrame = slotInfo.savedSlot?.frame ?? slotInfo.cgFrame
                 if let positionMatch = currentWindows.first(where: { window in
@@ -1774,6 +1826,31 @@ class WindowLayoutManager: ObservableObject {
                             break
                         }
                     }
+                }
+            }
+
+            // When resyncing after a resolution change, allow saved group membership without 30% overlap.
+            if !foundSlot, allowIdentityFallbackWithoutOverlap {
+                let candidateSlot = slotInfos.enumerated()
+                    .filter { _, slotInfo in
+                        let pidMatch = slotInfo.savedSlot?.groupPIDs?.contains(Int32(unmatchedWindow.ownerPID)) == true
+                        let bundleMatch = unmatchedWindow.bundleIdentifier.map {
+                            slotInfo.savedSlot?.groupBundleIDs?.contains($0) == true
+                        } ?? false
+                        return pidMatch || bundleMatch
+                    }
+                    .sorted { a, b in
+                        let oA = overlapRatio(windowFrame: unmatchedWindow.frame, slotFrame: a.element.cgFrame)
+                        let oB = overlapRatio(windowFrame: unmatchedWindow.frame, slotFrame: b.element.cgFrame)
+                        if abs(oA - oB) > 0.01 { return oA > oB }
+                        return centerDistanceSquared(unmatchedWindow.frame, a.element.cgFrame)
+                            < centerDistanceSquared(unmatchedWindow.frame, b.element.cgFrame)
+                    }
+                    .first
+                if let (slotIndex, _) = candidateSlot {
+                    newSlots[slotIndex].windows.append(unmatchedWindow)
+                    debugLog("WindowLayoutManager"," Screen \(screenID) Slot \(slotIndex): added '\(unmatchedWindow.ownerName)' to group after resolution change")
+                    foundSlot = true
                 }
             }
             

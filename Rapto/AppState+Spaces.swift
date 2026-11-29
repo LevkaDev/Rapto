@@ -128,6 +128,8 @@ extension AppState {
                 if !(dragSnapService?.isActive(forScreenID: screenID) ?? false) {
                     dragSnapService?.start(forScreenID: screenID)
                 }
+                dragSnapService?.applyPendingRescales(forScreenID: screenID)
+                markVisibleAreaSynced(spaceID: newSpaceID, screenID: screenID)
             }
             
             updateHighlightForCurrentMode()
@@ -382,12 +384,18 @@ extension AppState {
     private func restoreLayoutForDisplaySpace(spaceID: String, screenID: String, screen: NSScreen) {
         debugLog("AppState", " Restoring layout for display space='\(spaceID)', screen='\(screenID)'...")
         
-        guard let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: spaceID, screenID: screenID) else {
+        guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID) else {
             debugLog("AppState", " No saved layout for space '\(spaceID)' screen '\(screenID)' - not repositioning windows")
             // Still update indicators in case there are groups on other screens
             groupIndicatorManager?.updateIndicators()
             return
         }
+        let savedInfo = loaded.info
+        let needsResync = needsVisibleAreaResync(
+            spaceID: spaceID,
+            screenID: screenID,
+            savedLayoutWasRescaled: loaded.wasRescaled
+        )
         
         guard let template = allTemplates.first(where: { $0.id == savedInfo.templateID }) else {
             debugLog("AppState", " Template not found for saved layout: \(savedInfo.templateID)")
@@ -402,9 +410,15 @@ extension AppState {
         let currentWindows = windowManager.enumerateWindows()
         let windowsOnScreen = filterWindowsOnScreen(currentWindows, screen: screen)
             .filter { !isWindowFloating(windowID: $0.windowID) }
-        debugLog("AppState", " Found \(windowsOnScreen.count) windows on screen for restore")
+        debugLog("AppState", " Found \(windowsOnScreen.count) windows on screen for restore (resync=\(needsResync))")
         
-        if layoutManager.restoreLayout(from: savedInfo, template: template, currentWindows: windowsOnScreen, forScreenID: screenID) {
+        if layoutManager.restoreLayout(
+            from: savedInfo,
+            template: template,
+            currentWindows: windowsOnScreen,
+            forScreenID: screenID,
+            allowIdentityFallbackWithoutOverlap: needsResync
+        ) {
             debugLog("AppState", " ✅ Layout state restored for space '\(spaceID)' screen '\(screenID)'")
             
             if snapBackEnabled {
@@ -415,9 +429,19 @@ extension AppState {
             processUnassignedWindowsAfterRestore(
                 allWindowsOnScreen: windowsOnScreen,
                 restoredWindows: restoredWindows,
-                forScreenID: screenID
+                forScreenID: screenID,
+                repositionMoved: !needsResync
             )
+            if needsResync {
+                repositionRestoredSlots(forScreenID: screenID)
+                layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
+            }
+            let managedWindows = layoutManager.state(forScreenID: screenID).allWindows
+            if !managedWindows.isEmpty {
+                windowResizeService?.setManagedLayout(windows: managedWindows)
+            }
             fitWindowsOnAllDesktops(windowsOnScreen, forScreenID: screenID)
+            markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
         } else {
             debugLog("AppState", " Layout restore failed for space '\(spaceID)' screen '\(screenID)' - windows may have changed")
         }
@@ -434,11 +458,22 @@ extension AppState {
         // cached elements may be invalid
         accessibilityService.clearAllAXCache()
         
-        guard let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: spaceID, screenID: screenID) else {
+        guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID) else {
             debugLog("AppState", " No saved layout for auto-tiling - using current state")
-            autoTilingService?.updateKnownWindowsWithoutRedistribute()
+            if needsVisibleAreaResync(spaceID: spaceID, screenID: screenID, savedLayoutWasRescaled: false) {
+                autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: spaceID)
+                markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
+            } else {
+                autoTilingService?.updateKnownWindowsWithoutRedistribute()
+            }
             return
         }
+        let savedInfo = loaded.info
+        let needsResync = needsVisibleAreaResync(
+            spaceID: spaceID,
+            screenID: screenID,
+            savedLayoutWasRescaled: loaded.wasRescaled
+        )
         
         guard let template = allTemplates.first(where: { $0.id == savedInfo.templateID }) else {
             debugLog("AppState", " Template not found for saved layout")
@@ -469,38 +504,47 @@ extension AppState {
         let savedWindowCount = savedInfo.slots.filter { $0.ownerName != nil || $0.bundleIdentifier != nil }.count
         let currentWindowCount = eligibleWindows.count
         
-        debugLog("AppState", " Saved windows: \(savedWindowCount), current windows: \(currentWindowCount)")
+        debugLog("AppState", " Saved windows: \(savedWindowCount), current windows: \(currentWindowCount), resync=\(needsResync)")
         
         if currentWindowCount != savedWindowCount {
             debugLog("AppState", " Window count changed - triggering redistribute")
             layoutManager.clearManualModifications(forScreenID: screenID)
             autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: spaceID)
+            markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
             return
         }
         
         debugLog("AppState", " Restoring layout with saved frames (preserving resize)")
         
-        if layoutManager.restoreLayout(from: savedInfo, template: template, currentWindows: eligibleWindows, forScreenID: screenID) {
-            debugLog("AppState", " ✅ Layout state restored for auto-tiling space '\(spaceID)'")
-            
+        if layoutManager.restoreLayout(
+            from: savedInfo,
+            template: template,
+            currentWindows: eligibleWindows,
+            forScreenID: screenID,
+            allowIdentityFallbackWithoutOverlap: needsResync
+        ) {
             let screenState = layoutManager.state(forScreenID: screenID)
-            for slot in screenState.slots {
-                guard let primaryWindow = slot.primaryWindow else { continue }
-                
-                guard let currentWindow = eligibleWindows.first(where: { $0.windowID == primaryWindow.windowID }),
-                      focusModeService?.isFocusedWindow(currentWindow.windowID) != true else {
-                    continue
-                }
-                
-                let success = accessibilityService.setWindowFrame(currentWindow, frame: slot.frame)
-                if success {
-                    debugLog("AppState", " Repositioned '\(currentWindow.ownerName)' to saved frame")
-                }
+            let matchedCount = screenState.slots.flatMap(\.windows).count
+            if needsResync && matchedCount < eligibleWindows.count {
+                debugLog("AppState", " Resolution resync matched \(matchedCount)/\(eligibleWindows.count) auto-tiling windows - falling back to redistribute")
+                layoutManager.clearManualModifications(forScreenID: screenID)
+                autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: spaceID)
+                markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
+                autoTilingService?.updateKnownWindowsWithoutRedistribute()
+                return
             }
+
+            debugLog("AppState", " ✅ Layout state restored for auto-tiling space '\(spaceID)'")
+            repositionRestoredSlots(forScreenID: screenID)
+            if needsResync {
+                layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
+            }
+            markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
         } else {
             debugLog("AppState", " Layout restore failed - falling back to redistribute")
             layoutManager.clearManualModifications(forScreenID: screenID)
             autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: spaceID)
+            markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
         }
         
         autoTilingService?.updateKnownWindowsWithoutRedistribute()

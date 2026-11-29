@@ -9,6 +9,7 @@
 ### Fixes
 - Moving a window away from an Auto-tiling desktop via the Desktops Bar no longer rearranges or resizes windows on the destination desktop.
 - Slow-starting apps (such as Warp) are now placed into a Manual slot automatically once they finish launching, without needing to click them first.
+- Changing display resolution now automatically adjusts layouts and snapped windows on other desktops as soon as you switch to them, without needing to run Restore Layout manually.
 
 ---
 
