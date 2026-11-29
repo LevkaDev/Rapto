@@ -3,7 +3,7 @@
 ## Version 6.6
 
 ### Improvements
-- Moving windows between desktops now remembers how to grab each app across restarts, updates, and Mac reboots, and handles apps waking from sleep more smoothly without repeatedly searching across the title bar.
+- Moving windows between desktops now remembers how to grab each app across restarts, updates, and Mac reboots, learns grab spots seamlessly as you drag windows normally, and handles apps waking from sleep more smoothly without repeatedly searching across the title bar.
 
 ---
 

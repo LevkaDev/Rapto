@@ -238,8 +238,15 @@ final class SpaceBarController: ObservableObject {
     private var segmentFrames: [String: [UInt64: CGRect]] = [:]
     /// Frames of each app icon in its pill, for finding a right-clicked app glyph.
     private var glyphFrames: [String: [SpaceBarGlyphKey: CGRect]] = [:]
-    /// Proven title-bar grab anchors remembered per app for the current session.
+    /// Proven title-bar grab anchors remembered per app across restarts.
     private var grabMemory = DesktopMoveGrabMemory()
+    /// Lightweight global mouse-down monitor that passively learns title-bar grab spots when
+    /// the user moves a window of an app not yet stored in `grabMemory`.
+    private var userDragDownMonitor: Any?
+    /// Temporary drag/mouse-up monitor installed only while tracking a candidate title-bar press
+    /// on an uncached app; removed as soon as the press ends or cancels.
+    private var userDragActiveMonitor: Any?
+    private var userDragCandidate: UserDragCandidate?
 
     /// Builds the right-click menu for a desktop (and optional clicked app glyph) on a display.
     var menuBuilder: ((SpaceBarSpace, SpaceBarGlyph?, String) -> NSMenu?)?
@@ -1291,7 +1298,11 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func appIdentityKey(for window: SpaceBarWindowRef) -> String {
-        AppBundleLookup.bundleIdentifier(for: NSRunningApplication(processIdentifier: window.pid)) ?? window.ownerName
+        appIdentityKey(pid: window.pid, ownerName: window.ownerName)
+    }
+
+    private func appIdentityKey(pid: pid_t, ownerName: String) -> String {
+        AppBundleLookup.bundleIdentifier(for: NSRunningApplication(processIdentifier: pid)) ?? ownerName
     }
 
     /// What a move needs from the moment the mouse goes down until the desktop switches.
@@ -1335,6 +1346,10 @@ final class SpaceBarController: ObservableObject {
 
     /// Direct WindowServer bounds lookup works immediately even when an app is waking from App Nap.
     private func cgWindowFrame(windowID: CGWindowID) -> CGRect? {
+        Self.cgWindowFrameStatic(windowID: windowID)
+    }
+
+    private nonisolated static func cgWindowFrameStatic(windowID: CGWindowID) -> CGRect? {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
               let info = list.first,
               let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
@@ -1846,9 +1861,13 @@ final class SpaceBarController: ObservableObject {
     private static let probeLimit = 10
 
     private func titleBarButtonFrame(of window: AXUIElement) -> CGRect? {
-        buttonFrame(kAXZoomButtonAttribute, of: window)
-            ?? buttonFrame(kAXFullScreenButtonAttribute, of: window)
-            ?? buttonFrame(kAXCloseButtonAttribute, of: window)
+        Self.staticTitleBarButtonFrame(of: window)
+    }
+
+    private nonisolated static func staticTitleBarButtonFrame(of window: AXUIElement) -> CGRect? {
+        staticButtonFrame(kAXZoomButtonAttribute, of: window)
+            ?? staticButtonFrame(kAXFullScreenButtonAttribute, of: window)
+            ?? staticButtonFrame(kAXCloseButtonAttribute, of: window)
     }
 
     /// Center of the window's native AXTitleUIElement when it sits inside the top title-bar strip.
@@ -2152,7 +2171,7 @@ final class SpaceBarController: ObservableObject {
     /// Excludes system overlay layers (such as Dock's full-screen layer-20 window and Window Server)
     /// and Rapto's own windows (the active-window border is click-through, and clickable Rapto
     /// windows such as the group indicator are still caught by AX hit-testing `hitPID == pid`).
-    private static func windowsFrontToBack() -> [(pid: pid_t, frame: CGRect)] {
+    private nonisolated static func windowsFrontToBack() -> [(pid: pid_t, frame: CGRect)] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let ownPID = ProcessInfo.processInfo.processIdentifier
         return list.compactMap { info in
@@ -2224,31 +2243,35 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func hitChain(of element: AXUIElement) -> [DesktopMoveAXNode] {
+        Self.staticHitChain(of: element)
+    }
+
+    private nonisolated static func staticHitChain(of element: AXUIElement) -> [DesktopMoveAXNode] {
         var raw: [(element: AXUIElement, role: String, subrole: String?)] = []
         var webAreaIndex: Int?
         var current: AXUIElement? = element
         for idx in 0..<16 {
             guard let node = current else { break }
-            let role = stringAttribute(kAXRoleAttribute, of: node) ?? "?"
-            let subrole = stringAttribute(kAXSubroleAttribute, of: node)
+            let role = staticStringAttribute(kAXRoleAttribute, of: node) ?? "?"
+            let subrole = staticStringAttribute(kAXSubroleAttribute, of: node)
             raw.append((node, role, subrole))
             if role == "AXWebArea" && webAreaIndex == nil {
                 webAreaIndex = idx
             }
             if role == kAXWindowRole { break }
-            current = elementAttribute(kAXParentAttribute, of: node)
+            current = staticElementAttribute(kAXParentAttribute, of: node)
         }
         // Only query `AXDOMClassList` on nodes inside `AXWebArea` and `frame` on `AXTextArea`
         // outside `AXWebArea`, so native AppKit and standard Electron hits pay zero extra IPC.
         return raw.enumerated().map { idx, entry in
             let domClasses: [String]
             if let webAreaIndex, idx < webAreaIndex {
-                domClasses = stringArrayAttribute("AXDOMClassList", of: entry.element) ?? []
+                domClasses = staticStringArrayAttribute("AXDOMClassList", of: entry.element) ?? []
             } else {
                 domClasses = []
             }
             let nodeFrame: CGRect? = (entry.role == "AXTextArea" && webAreaIndex == nil)
-                ? self.frame(of: entry.element)
+                ? axRect(of: entry.element)
                 : nil
             return DesktopMoveAXNode(
                 role: entry.role, subrole: entry.subrole, domClasses: domClasses, frame: nodeFrame
@@ -2257,33 +2280,34 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func stringArrayAttribute(_ attribute: String, of element: AXUIElement) -> [String]? {
+        Self.staticStringArrayAttribute(attribute, of: element)
+    }
+
+    private nonisolated static func staticStringArrayAttribute(_ attribute: String, of element: AXUIElement) -> [String]? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
         return value as? [String]
     }
 
     private func frame(of element: AXUIElement) -> CGRect? {
-        var positionRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionRef) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let positionRef, let sizeRef,
-              CFGetTypeID(positionRef) == AXValueGetTypeID(),
-              CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        AXValueGetValue(positionRef as! AXValue, .cgPoint, &position)
-        AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
-        return CGRect(origin: position, size: size)
+        Self.axRect(of: element)
     }
 
     private func buttonFrame(_ attribute: String, of window: AXUIElement) -> CGRect? {
-        guard let button = elementAttribute(attribute, of: window),
-              let frame = frame(of: button), frame.width > 0 else { return nil }
+        Self.staticButtonFrame(attribute, of: window)
+    }
+
+    private nonisolated static func staticButtonFrame(_ attribute: String, of window: AXUIElement) -> CGRect? {
+        guard let button = staticElementAttribute(attribute, of: window),
+              let frame = axRect(of: button), frame.width > 0 else { return nil }
         return frame
     }
 
     private func elementAttribute(_ attribute: String, of element: AXUIElement) -> AXUIElement? {
+        Self.staticElementAttribute(attribute, of: element)
+    }
+
+    private nonisolated static func staticElementAttribute(_ attribute: String, of element: AXUIElement) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
@@ -2291,6 +2315,10 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func stringAttribute(_ attribute: String, of element: AXUIElement) -> String? {
+        Self.staticStringAttribute(attribute, of: element)
+    }
+
+    private nonisolated static func staticStringAttribute(_ attribute: String, of element: AXUIElement) -> String? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
         return value as? String
@@ -2696,6 +2724,238 @@ final class SpaceBarController: ObservableObject {
         observers.append(screenObserver)
 
         updateTimer()
+        updateUserDragLearning(needed: isEnabled)
+    }
+
+    // MARK: - Passive Grab-Spot Learning From User Drags
+
+    private nonisolated struct UserDragCandidate: Sendable {
+        let windowID: CGWindowID
+        let pid: pid_t
+        let appKey: String
+        let clickPoint: CGPoint
+        let initialFrame: CGRect
+        var confirmedDrag: Bool = false
+    }
+
+    private nonisolated struct VerifiedUserDragSpot: Sendable {
+        let point: CGPoint
+        let frame: CGRect
+        let buttonFrame: CGRect?
+    }
+
+    private static let userDragDisallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
+
+    private func updateUserDragLearning(needed: Bool) {
+        if needed, userDragDownMonitor == nil {
+            userDragDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                let location = event.cgEvent?.location ?? CGEvent(source: nil)?.location
+                let modifiers = event.modifierFlags
+                MainActor.assumeIsolated {
+                    self?.handleUserDragMouseDown(at: location, modifiers: modifiers)
+                }
+            }
+        } else if !needed {
+            if let monitor = userDragDownMonitor {
+                NSEvent.removeMonitor(monitor)
+                userDragDownMonitor = nil
+            }
+            stopUserDragActiveTracking()
+        }
+    }
+
+    private func stopUserDragActiveTracking() {
+        userDragCandidate = nil
+        if let monitor = userDragActiveMonitor {
+            NSEvent.removeMonitor(monitor)
+            userDragActiveMonitor = nil
+        }
+    }
+
+    private func handleUserDragMouseDown(at location: CGPoint?, modifiers: NSEvent.ModifierFlags) {
+        stopUserDragActiveTracking()
+        guard isEnabled, !Self.isDrivingMouse, let point = location else { return }
+        guard modifiers.intersection(Self.userDragDisallowedModifiers).isEmpty else { return }
+        guard let window = topWindowForUserDrag(at: point) else { return }
+        guard DesktopMoveGrabPlanner.isEligibleUserDragStart(point: point, windowFrame: window.frame) else { return }
+
+        let appKey = appIdentityKey(pid: window.pid, ownerName: window.ownerName)
+        guard !appKey.isEmpty, grabMemory.anchor(for: appKey) == nil else { return }
+        guard !AppResponsiveness.shared.notRespondingPIDs.contains(window.pid) else { return }
+        guard !grabMemory.isRejected(point, for: appKey, in: window.frame, buttonFrame: nil) else { return }
+
+        userDragCandidate = UserDragCandidate(
+            windowID: window.windowID,
+            pid: window.pid,
+            appKey: appKey,
+            clickPoint: point,
+            initialFrame: window.frame
+        )
+        userDragActiveMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            let eventType = event.type
+            let eventLocation = event.cgEvent?.location ?? CGEvent(source: nil)?.location
+            let eventModifiers = event.modifierFlags
+            MainActor.assumeIsolated {
+                self?.handleUserDragActiveEvent(type: eventType, at: eventLocation, modifiers: eventModifiers)
+            }
+        }
+    }
+
+    private func handleUserDragActiveEvent(
+        type: NSEvent.EventType,
+        at location: CGPoint?,
+        modifiers: NSEvent.ModifierFlags
+    ) {
+        guard var candidate = userDragCandidate else {
+            stopUserDragActiveTracking()
+            return
+        }
+        guard isEnabled, !Self.isDrivingMouse,
+              modifiers.intersection(Self.userDragDisallowedModifiers).isEmpty else {
+            stopUserDragActiveTracking()
+            return
+        }
+
+        switch type {
+        case .leftMouseDragged:
+            guard !candidate.confirmedDrag else { return }
+            guard let currentPoint = location,
+                  let currentFrame = cgWindowFrame(windowID: candidate.windowID) else {
+                stopUserDragActiveTracking()
+                return
+            }
+            switch DesktopMoveGrabPlanner.classifyUserDragProgress(
+                clickPoint: candidate.clickPoint,
+                currentPoint: currentPoint,
+                initialFrame: candidate.initialFrame,
+                currentFrame: currentFrame
+            ) {
+            case .pending:
+                return
+            case .confirmedWindowDrag:
+                candidate.confirmedDrag = true
+                userDragCandidate = candidate
+            case .cancelled:
+                stopUserDragActiveTracking()
+            }
+
+        case .leftMouseUp:
+            stopUserDragActiveTracking()
+            if !candidate.confirmedDrag,
+               let currentPoint = location,
+               let currentFrame = cgWindowFrame(windowID: candidate.windowID),
+               DesktopMoveGrabPlanner.classifyUserDragProgress(
+                   clickPoint: candidate.clickPoint,
+                   currentPoint: currentPoint,
+                   initialFrame: candidate.initialFrame,
+                   currentFrame: currentFrame
+               ) == .confirmedWindowDrag {
+                candidate.confirmedDrag = true
+            }
+            guard candidate.confirmedDrag,
+                  grabMemory.anchor(for: candidate.appKey) == nil,
+                  !AppResponsiveness.shared.notRespondingPIDs.contains(candidate.pid) else { return }
+            verifyAndLearnFromUserDrag(candidate)
+
+        default:
+            break
+        }
+    }
+
+    private func topWindowForUserDrag(
+        at point: CGPoint
+    ) -> (windowID: CGWindowID, pid: pid_t, ownerName: String, frame: CGRect)? {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        for info in list {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let windowID = info[kCGWindowNumber as String] as? CGWindowID,
+                  let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"], let height = bounds["Height"],
+                  width > 0, height > 0 else { continue }
+            let frame = CGRect(x: x, y: y, width: width, height: height)
+            guard frame.contains(point) else { continue }
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let owner = info[kCGWindowOwnerName as String] as? String ?? ""
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+            guard DesktopMoveGrabPlanner.isBlockingWindow(
+                layer: layer, owner: owner, alpha: alpha, pid: pid, ownPID: ownPID
+            ) else { continue }
+            // Stop at the topmost blocking window so we never inspect a window behind a floating panel.
+            guard layer == 0 else { return nil }
+            return (windowID, pid, owner, frame)
+        }
+        return nil
+    }
+
+    private func verifyAndLearnFromUserDrag(_ candidate: UserDragCandidate) {
+        let timeout = Self.quickAXTimeout
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            let verified = Self.verifyUserDragSpotOffMainThread(candidate: candidate, timeout: timeout)
+            guard let verified else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isEnabled else { return }
+                if self.grabMemory.rememberIfMissing(
+                    point: verified.point,
+                    in: verified.frame,
+                    buttonFrame: verified.buttonFrame,
+                    for: candidate.appKey
+                ) {
+                    self.persistGrabMemory()
+                    logger.notice("Move: learned grab spot for \(candidate.appKey, privacy: .public) from user window drag")
+                }
+            }
+        }
+    }
+
+    private nonisolated static func verifyUserDragSpotOffMainThread(
+        candidate: UserDragCandidate,
+        timeout: Float
+    ) -> VerifiedUserDragSpot? {
+        guard let finalFrame = cgWindowFrameStatic(windowID: candidate.windowID),
+              let verifyPoint = DesktopMoveGrabPlanner.projectGrabPoint(
+                  candidate.clickPoint,
+                  from: candidate.initialFrame,
+                  to: finalFrame
+              ) else { return nil }
+
+        let windows = windowsFrontToBack()
+        guard windowIsOnTop(pid: candidate.pid, at: verifyPoint, among: windows) else { return nil }
+
+        let application = AXUIElementCreateApplication(candidate.pid)
+        AXUIElementSetMessagingTimeout(application, timeout)
+        var windowsRef: CFTypeRef?
+        let windowsStatus = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &windowsRef)
+        let axWin: AXUIElement? = (windowsStatus == .success)
+            ? (windowsRef as? [AXUIElement]).flatMap { matchingAXWindow(windowID: candidate.windowID, in: $0) }
+            : nil
+
+        guard let axWin else {
+            // Only accept a CG-only anchor when the app genuinely does not expose an AX window
+            // (e.g. Wine/X11); if Accessibility merely timed out, skip learning this drag.
+            guard windowsStatus != .cannotComplete else { return nil }
+            return VerifiedUserDragSpot(point: verifyPoint, frame: finalFrame, buttonFrame: nil)
+        }
+
+        AXUIElementSetMessagingTimeout(axWin, timeout)
+        let rawButton = staticTitleBarButtonFrame(of: axWin)
+        let buttonFrame = rawButton.flatMap { finalFrame.intersects($0) ? $0 : nil }
+
+        var hit: AXUIElement?
+        let hitStatus = AXUIElementCopyElementAtPosition(application, Float(verifyPoint.x), Float(verifyPoint.y), &hit)
+        if hitStatus == .success, let hit {
+            let chain = staticHitChain(of: hit)
+            let tier = DesktopMoveGrabPlanner.classifyHitNodes(
+                chain, windowFrame: finalFrame, buttonFrame: buttonFrame, hitPoint: verifyPoint
+            )
+            // Reject interactive controls (e.g. dragging a browser window by its single tab).
+            guard tier != .control else { return nil }
+            return VerifiedUserDragSpot(point: verifyPoint, frame: finalFrame, buttonFrame: buttonFrame)
+        }
+        if hitStatus == .notImplemented || hitStatus == .attributeUnsupported {
+            return VerifiedUserDragSpot(point: verifyPoint, frame: finalFrame, buttonFrame: buttonFrame)
+        }
+        return nil
     }
 
     // MARK: - Pointer Tracking
@@ -3206,6 +3466,7 @@ final class SpaceBarController: ObservableObject {
 
     private func applyVisibility() {
         updateTimer()
+        updateUserDragLearning(needed: isEnabled)
         if isEnabled {
             refresh()
             if presentation != .always {

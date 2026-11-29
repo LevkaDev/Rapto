@@ -167,6 +167,23 @@ nonisolated struct DesktopMoveGrabMemory: Sendable {
         recentKeys.append(appKey)
     }
 
+    /// Passively learns a grab anchor from a user-initiated window drag without ever overwriting
+    /// an existing anchor or re-learning a spot rejected after a failed carry. Returns `true` if stored.
+    @discardableResult
+    mutating func rememberIfMissing(
+        point: CGPoint,
+        in frame: CGRect,
+        buttonFrame: CGRect?,
+        for appKey: String
+    ) -> Bool {
+        guard !appKey.isEmpty, anchors[appKey] == nil else { return false }
+        guard !isRejected(point, for: appKey, in: frame, buttonFrame: buttonFrame) else { return false }
+        let candidate = DesktopMoveGrabAnchor.record(point: point, in: frame, buttonFrame: buttonFrame)
+        guard candidate.resolve(in: frame, buttonFrame: buttonFrame) != nil else { return false }
+        remember(point: point, in: frame, buttonFrame: buttonFrame, for: appKey)
+        return true
+    }
+
     func resolve(for appKey: String, in frame: CGRect, buttonFrame: CGRect?) -> CGPoint? {
         if let point = anchors[appKey]?.resolve(in: frame, buttonFrame: buttonFrame) {
             return point
@@ -748,5 +765,79 @@ nonisolated enum DesktopMoveGrabPlanner {
     ) -> CachedGrabMissAction {
         guard usedCache else { return .probeFallbacks }
         return alreadyRetriedCache ? .invalidateAndProbeFallbacks : .retryCachedSpot
+    }
+
+    // MARK: - Passive Learning From User Window Drags
+
+    /// Edge insets excluded when learning grab spots from user drags so window resize borders
+    /// are never mistaken for draggable title-bar regions.
+    static let userDragTopResizeMargin: CGFloat = 6
+    static let userDragSideResizeMargin: CGFloat = 8
+    static let userDragMinPointerTravel: CGFloat = 10
+    static let userDragMinWindowMove: CGFloat = 8
+    static let userDragAbortPointerTravelWithoutMove: CGFloat = 40
+
+    /// Whether a user's `leftMouseDown` lands inside the interior title-bar band of `windowFrame`
+    /// (clear of top/side resize borders and below-title-bar content).
+    static func isEligibleUserDragStart(point: CGPoint, windowFrame: CGRect) -> Bool {
+        guard windowFrame.width >= 40, windowFrame.height >= 24 else { return false }
+        let maxY = min(windowFrame.maxY - userDragTopResizeMargin, windowFrame.minY + maxTitleBarHeight)
+        return point.x >= windowFrame.minX + userDragSideResizeMargin
+            && point.x <= windowFrame.maxX - userDragSideResizeMargin
+            && point.y >= windowFrame.minY + userDragTopResizeMargin
+            && point.y <= maxY
+    }
+
+    enum UserDragProgress: Equatable, Sendable {
+        /// Below movement threshold; keep watching until drag grows or mouse goes up.
+        case pending
+        /// The window moved together with the pointer without changing size.
+        case confirmedWindowDrag
+        /// Not a draggable window move (resize, tab/text drag with stationary window, or jump).
+        case cancelled
+    }
+
+    /// Evaluates whether an ongoing user mouse drag is genuinely moving `windowID` by its title bar.
+    static func classifyUserDragProgress(
+        clickPoint: CGPoint,
+        currentPoint: CGPoint,
+        initialFrame: CGRect,
+        currentFrame: CGRect
+    ) -> UserDragProgress {
+        let sizeChanged = abs(currentFrame.width - initialFrame.width) > 1
+            || abs(currentFrame.height - initialFrame.height) > 1
+        if sizeChanged {
+            return .cancelled
+        }
+
+        let pointerDelta = CGPoint(x: currentPoint.x - clickPoint.x, y: currentPoint.y - clickPoint.y)
+        let windowDelta = CGPoint(x: currentFrame.origin.x - initialFrame.origin.x, y: currentFrame.origin.y - initialFrame.origin.y)
+        let pointerDist = hypot(pointerDelta.x, pointerDelta.y)
+        let windowDist = hypot(windowDelta.x, windowDelta.y)
+
+        if pointerDist >= userDragAbortPointerTravelWithoutMove && windowDist < 2 {
+            return .cancelled
+        }
+        guard pointerDist >= userDragMinPointerTravel, windowDist >= userDragMinWindowMove else {
+            return .pending
+        }
+        let dot = pointerDelta.x * windowDelta.x + pointerDelta.y * windowDelta.y
+        guard dot > 0 else { return .pending }
+        guard windowDist <= pointerDist + 12 else { return .cancelled }
+        let mismatch = hypot(windowDelta.x - pointerDelta.x, windowDelta.y - pointerDelta.y)
+        let maxMismatch = max(16, pointerDist * 0.45)
+        guard mismatch <= maxMismatch else { return .pending }
+        return .confirmedWindowDrag
+    }
+
+    /// Projects a grab point recorded in `initialFrame` into `finalFrame` so post-drop Accessibility
+    /// checks inspect the same title-bar spot even after the window moved or snapped on release.
+    static func projectGrabPoint(
+        _ clickPoint: CGPoint,
+        from initialFrame: CGRect,
+        to finalFrame: CGRect
+    ) -> CGPoint? {
+        let frameAnchor = DesktopMoveGrabAnchor.record(point: clickPoint, in: initialFrame, buttonFrame: nil)
+        return frameAnchor.resolve(in: finalFrame, buttonFrame: nil)
     }
 }
