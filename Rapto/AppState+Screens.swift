@@ -56,15 +56,47 @@ extension AppState {
         followVisibleAreaChanges()
     }
     
+    /// Whether a desktop needs its windows repositioned to the current screen visible area.
+    /// True when the saved layout was recorded for a different screen size OR the display's
+    /// visible area changed (including round-trips such as 3840 -> 2560 -> 3840) since this
+    /// desktop was last synced.
+    nonisolated static func shouldResyncDesktopForVisibleArea(
+        savedLayoutWasRescaled: Bool,
+        screenGeneration: Int,
+        syncedGeneration: Int
+    ) -> Bool {
+        savedLayoutWasRescaled || syncedGeneration < screenGeneration
+    }
+
+    private func visibleAreaSyncKey(spaceID: String, screenID: String) -> String {
+        "\(spaceID)_\(screenID)"
+    }
+
+    func needsVisibleAreaResync(spaceID: String, screenID: String, savedLayoutWasRescaled: Bool) -> Bool {
+        let key = visibleAreaSyncKey(spaceID: spaceID, screenID: screenID)
+        return Self.shouldResyncDesktopForVisibleArea(
+            savedLayoutWasRescaled: savedLayoutWasRescaled,
+            screenGeneration: screenVisibleAreaGeneration[screenID] ?? 0,
+            syncedGeneration: syncedVisibleAreaGeneration[key] ?? 0
+        )
+    }
+
+    func markVisibleAreaSynced(spaceID: String, screenID: String) {
+        let key = visibleAreaSyncKey(spaceID: spaceID, screenID: screenID)
+        syncedVisibleAreaGeneration[key] = screenVisibleAreaGeneration[screenID] ?? 0
+    }
+
     /// Slots and snapped windows are kept in points. When a screen's visible area changes
     /// (another resolution, a resized Dock), they are moved to the same place on the new one.
     private func followVisibleAreaChanges() {
-        var changes: [(screenID: String, old: CGRect, new: CGRect)] = []
+        var changes: [(screenID: String, old: CGRect, new: CGRect, capturedSpaceID: String, generation: Int)] = []
         for screen in screenManager.allScreens() {
             let screenID = screenManager.identifier(for: screen)
             let new = screenManager.visibleCGFrame(for: screen)
             if let old = knownVisibleFrames[screenID], old != new {
-                changes.append((screenID, old, new))
+                let nextGen = (screenVisibleAreaGeneration[screenID] ?? 0) + 1
+                screenVisibleAreaGeneration[screenID] = nextGen
+                changes.append((screenID, old, new, spaceID(for: screen), nextGen))
             }
             knownVisibleFrames[screenID] = new
         }
@@ -81,10 +113,20 @@ extension AppState {
             try? await Task.sleep(nanoseconds: 500_000_000)
             guard let self else { return }
             for change in slotScreens {
+                guard let screen = self.screenManager.screen(for: change.screenID),
+                      self.spaceID(for: screen) == change.capturedSpaceID else { continue }
                 self.snapBackService?.moveWindowsToSlots(forScreenID: change.screenID)
+                if self.layoutManager.state(forScreenID: change.screenID).isActive {
+                    self.layoutManager.saveLayoutInfo(forSpaceID: change.capturedSpaceID, screenID: change.screenID)
+                }
             }
             for change in changes {
                 self.dragSnapService?.rescaleSnappedWindows(forScreenID: change.screenID, from: change.old, to: change.new)
+                if let screen = self.screenManager.screen(for: change.screenID),
+                   self.spaceID(for: screen) == change.capturedSpaceID {
+                    let key = self.visibleAreaSyncKey(spaceID: change.capturedSpaceID, screenID: change.screenID)
+                    self.syncedVisibleAreaGeneration[key] = max(self.syncedVisibleAreaGeneration[key] ?? 0, change.generation)
+                }
             }
             self.groupIndicatorManager?.updateIndicators()
         }

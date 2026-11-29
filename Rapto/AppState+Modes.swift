@@ -168,6 +168,53 @@ extension AppState {
         return .applyTemplate
     }
 
+    /// Repositions every restored slot window on `screenID` to its current slot frame in one quiet
+    /// parallel batch (skipping any Focus-mode window) and silently raises each multi-window slot's front window.
+    func repositionRestoredSlots(forScreenID screenID: String) {
+        let screenState = layoutManager.state(forScreenID: screenID)
+        let allSlotWindows = screenState.slots.flatMap(\.windows).filter {
+            focusModeService?.isFocusedWindow($0.windowID) != true
+        }
+        guard !allSlotWindows.isEmpty else { return }
+
+        let axCache = accessibilityService.batchGetAXWindows(for: allSlotWindows)
+        var batchTargets: [AccessibilityService.BatchFrameTarget] = []
+        batchTargets.reserveCapacity(allSlotWindows.count)
+
+        for slot in screenState.slots {
+            for window in slot.windows.reversed() {
+                guard focusModeService?.isFocusedWindow(window.windowID) != true else { continue }
+                batchTargets.append(
+                    AccessibilityService.BatchFrameTarget(
+                        window: window,
+                        axWindow: axCache[window.windowID],
+                        frame: slot.frame
+                    )
+                )
+            }
+        }
+        guard !batchTargets.isEmpty else { return }
+
+        var startedTransition = false
+        _ = accessibilityService.batchSetWindowFrames(batchTargets) { [weak self] in
+            startedTransition = true
+            self?.windowHighlightService?.beginLayoutTransition()
+            self?.groupIndicatorManager?.hideAll()
+        }
+
+        for slot in screenState.slots where slot.windows.count >= 2 {
+            if let front = slot.primaryWindow,
+               focusModeService?.isFocusedWindow(front.windowID) != true,
+               let axWin = axCache[front.windowID] {
+                _ = accessibilityService.raiseWindow(axWindow: axWin)
+            }
+        }
+
+        if startedTransition {
+            windowHighlightService?.endLayoutTransition()
+        }
+    }
+
     private func putWindowsBack(_ snapshot: ManualLayoutSnapshot, template: GridTemplate, screen: NSScreen, screenID: String, spaceID: String) -> Bool {
         let windowsOnScreen = filterWindowsOnScreen(windowManager.enumerateWindows(), screen: screen)
         guard layoutManager.restoreManualLayout(snapshot, template: template, currentWindows: windowsOnScreen, forScreenID: screenID) else {
@@ -318,41 +365,63 @@ extension AppState {
 
             // PRIORITY 2: Returning from None or Drag-to-Snap restores the kept Manual snapshot
             if bringBackManualLayout(for: screen, screenID: screenID, spaceID: currentSpaceID) {
+                markVisibleAreaSynced(spaceID: currentSpaceID, screenID: screenID)
                 logger.info("Manual mode for screen \(screenName): brought back the earlier Manual layout")
                 updateHighlightForCurrentMode()
                 return
             }
             
             // PRIORITY 2: Try to restore saved layout (for Space switches within Manual mode)
-            if let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID),
-               let template = allTemplates.first(where: { $0.id == savedInfo.templateID }) {
+            if let loaded = layoutManager.loadSavedLayout(forSpaceID: currentSpaceID, screenID: screenID),
+               let template = allTemplates.first(where: { $0.id == loaded.info.templateID }) {
+                let savedInfo = loaded.info
+                let needsResync = needsVisibleAreaResync(
+                    spaceID: currentSpaceID,
+                    screenID: screenID,
+                    savedLayoutWasRescaled: loaded.wasRescaled
+                )
+                if needsResync {
+                    accessibilityService.clearAllAXCache()
+                }
                 
                 let currentWindows = windowManager.enumerateWindows()
                 let windowsOnScreen = filterWindowsOnScreen(currentWindows, screen: screen)
                 
-                if layoutManager.restoreLayout(from: savedInfo, template: template, currentWindows: windowsOnScreen, forScreenID: screenID) {
-                    debugLog("AppState", " ✅ Restored saved layout for space '\(currentSpaceID)' screen '\(screenID)' - no repositioning")
+                if layoutManager.restoreLayout(
+                    from: savedInfo,
+                    template: template,
+                    currentWindows: windowsOnScreen,
+                    forScreenID: screenID,
+                    allowIdentityFallbackWithoutOverlap: needsResync
+                ) {
+                    debugLog("AppState", " ✅ Restored saved layout for space '\(currentSpaceID)' screen '\(screenID)' (resync=\(needsResync))")
                     
-                    // Setup services without repositioning
-                    // Use screen-specific state (not default state which is for primary screen)
                     let restoredWindows = layoutManager.state(forScreenID: screenID).allWindows
-                    if !restoredWindows.isEmpty {
-                        windowResizeService?.setManagedLayout(windows: restoredWindows)
-                    }
                     
                     if isGroupingEnabled && autoGroupSameApp {
                         setupManualModeGroupingObservers()
                     }
                     setupSwapHotkeys()
-                    groupIndicatorManager?.updateIndicators()
                     
                     // Process windows that appeared while on another Space
                     // These are windows NOT in the restored layout but visible on this screen
                     processUnassignedWindowsAfterRestore(
                         allWindowsOnScreen: windowsOnScreen,
                         restoredWindows: restoredWindows,
-                        forScreenID: screenID
+                        forScreenID: screenID,
+                        repositionMoved: !needsResync
                     )
+                    if needsResync {
+                        repositionRestoredSlots(forScreenID: screenID)
+                        layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
+                    }
+                    markVisibleAreaSynced(spaceID: currentSpaceID, screenID: screenID)
+                    
+                    let managedWindows = layoutManager.state(forScreenID: screenID).allWindows
+                    if !managedWindows.isEmpty {
+                        windowResizeService?.setManagedLayout(windows: managedWindows)
+                    }
+                    groupIndicatorManager?.updateIndicators()
                     
                     logger.info("Manual mode for screen \(screenName): restored layout, swap=ON, resize=ON, snapBack=\(self.snapBackEnabled)")
                     updateHighlightForCurrentMode()
@@ -362,11 +431,14 @@ extension AppState {
             
             debugLog("AppState", " No saved layout for space '\(currentSpaceID)' screen '\(screenID)' - applying template")
             applyManualModeTemplate(for: screen)
+            markVisibleAreaSynced(spaceID: currentSpaceID, screenID: screenID)
             
             logger.info("Manual mode for screen \(screenName): swap=ON, resize=ON, snapBack=\(self.snapBackEnabled)")
             
         case .dragSnap:
             dragSnapService?.start(forScreenID: screenID)
+            dragSnapService?.applyPendingRescales(forScreenID: screenID)
+            markVisibleAreaSynced(spaceID: spaceID(for: screen), screenID: screenID)
             logger.info("Drag-snap mode started for screen: \(screenName)")
             
         case .autoTiling:
@@ -423,6 +495,7 @@ extension AppState {
                 // Now CGWindowListCopyWindowInfo should return correct window list
                 debugLog("AppState", " Space transition complete, redistributing windows for auto-tiling")
                 self.autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: capturedSpaceID)
+                self.markVisibleAreaSynced(spaceID: capturedSpaceID, screenID: screenID)
             }
             
             Task { @MainActor [weak self] in

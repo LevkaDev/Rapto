@@ -128,17 +128,34 @@ class DragSnapService: ObservableObject {
         /// Frame the window actually took
         var snappedFrame: CGRect
         let sizeBefore: CGSize
-        let axWindow: AXUIElement
+        var axWindow: AXUIElement?
         let pid: pid_t
         /// Frame of the zone it was snapped to: windows with the same zone form a group
         var zoneFrame: CGRect
-        /// Relative zone (0...1, AppKit origin) used to recompute the frame when gaps change;
+        /// Relative zone (0...1, AppKit origin) used to recompute the frame when gaps or resolution change;
         /// cleared after a manual group resize so gap changes do not overwrite custom dimensions
         var relativeFrame: CGRect?
         let screenID: String
     }
-    
+
+    /// Persisted record of a snapped window so Drag to Snap remembers snapped windows across Rapto restarts.
+    nonisolated struct SavedSnappedWindow: Codable, Equatable, Sendable {
+        let windowID: CGWindowID
+        let pid: pid_t
+        let screenID: String
+        let zoneFrame: CGRect
+        let snappedFrame: CGRect
+        let sizeBefore: CGSize
+        let relativeFrame: CGRect?
+        let visibleFrame: CGRect
+    }
+
+    private static let persistedSnappedKey = "dragSnapSnappedWindows_v1"
+
     private var snappedWindows: [CGWindowID: SnappedWindow] = [:]
+    /// Snapped windows on inactive desktops whose zoneFrame was rescaled during a display resolution change
+    /// and that must be moved once the user switches back to their desktop.
+    private var pendingRescaleWindowIDs = Set<CGWindowID>()
     
     private var isResizingWindow = false
     
@@ -195,6 +212,9 @@ class DragSnapService: ObservableObject {
         self.accessibilityService = accessibilityService
         self.screenManager = screenManager
         self.windowManager = windowManager
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            loadPersistedSnappedWindows()
+        }
     }
     
     // MARK: - Public Methods
@@ -226,7 +246,6 @@ class DragSnapService: ObservableObject {
         layoutPicker.hide()
         resetDragState()
         activeScreens.removeAll()
-        snappedWindows.removeAll()
         isActive = false
     }
     
@@ -235,7 +254,6 @@ class DragSnapService: ObservableObject {
         
         logger.info("Stopping DragSnapService for screen \(screenID)")
         activeScreens.remove(screenID)
-        snappedWindows = snappedWindows.filter { $0.value.screenID != screenID }
         
         if activeScreens.isEmpty {
             stop()
@@ -294,27 +312,211 @@ class DragSnapService: ObservableObject {
         snappedWindows[pressed.windowID]?.snappedFrame = newFrame
         snappedWindows[pressed.windowID]?.zoneFrame = newFrame
         snappedWindows[pressed.windowID]?.relativeFrame = nil
+        let liveByID = Dictionary(
+            windowManager.enumerateWindows().map { ($0.windowID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         for (windowID, mate) in mates {
-            setFrame(newFrame, of: mate.axWindow, pid: mate.pid)
-            snappedWindows[windowID]?.snappedFrame = frame(of: mate.axWindow) ?? newFrame
+            guard let axWin = resolveAXWindow(for: windowID, snapped: mate, liveByID: liveByID) else { continue }
+            setFrame(newFrame, of: axWin, pid: mate.pid)
+            snappedWindows[windowID]?.axWindow = axWin
+            snappedWindows[windowID]?.snappedFrame = frame(of: axWin) ?? newFrame
             snappedWindows[windowID]?.zoneFrame = newFrame
             snappedWindows[windowID]?.relativeFrame = nil
         }
+        persistSnappedWindows()
         NotificationCenter.default.post(name: .dragSnapGroupsDidChange, object: nil)
     }
     
-    /// Moves the windows snapped on a screen to the same zones after its visible area changed (CG coordinates)
+    /// Filters persisted snapped-window records down to windows that still exist with the same PID
+    /// (dropping closed windows or records from before a reboot).
+    nonisolated static func livePersistedSnappedWindows(
+        _ saved: [SavedSnappedWindow],
+        liveWindowPIDs: [CGWindowID: pid_t]
+    ) -> [SavedSnappedWindow] {
+        saved.filter { liveWindowPIDs[$0.windowID] == $0.pid }
+    }
+
+    private func resolveAXWindow(
+        for windowID: CGWindowID,
+        snapped: SnappedWindow,
+        liveByID: [CGWindowID: WindowInfo]? = nil
+    ) -> AXUIElement? {
+        if let live = liveByID?[windowID] ?? windowManager.enumerateWindows().first(where: { $0.windowID == windowID }),
+           let fresh = accessibilityService.getAXWindow(for: live) {
+            return fresh
+        }
+        return snapped.axWindow
+    }
+
+    private func recomputedZoneFrame(
+        for snapped: SnappedWindow,
+        onScreenID screenID: String,
+        from old: CGRect,
+        to new: CGRect
+    ) -> CGRect {
+        if let rel = snapped.relativeFrame, let screen = screenManager.screen(for: screenID) {
+            let visible = screenManager.visibleFrame(for: screen)
+            let absolute = screenManager.calculateAbsoluteFrame(relativeFrame: rel, in: visible)
+            return screenManager.convertToCGCoordinates(frame: absolute, for: screen)
+        }
+        return screenManager.rescale(snapped.zoneFrame, from: old, to: new)
+    }
+
+    private func persistSnappedWindows() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        let visibleByScreen: [String: CGRect] = Dictionary(
+            screenManager.allScreens().map { (screenManager.identifier(for: $0), screenManager.visibleCGFrame(for: $0)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let records: [SavedSnappedWindow] = snappedWindows.compactMap { windowID, snapped in
+            guard let visible = visibleByScreen[snapped.screenID] else { return nil }
+            return SavedSnappedWindow(
+                windowID: windowID,
+                pid: snapped.pid,
+                screenID: snapped.screenID,
+                zoneFrame: snapped.zoneFrame,
+                snappedFrame: snapped.snappedFrame,
+                sizeBefore: snapped.sizeBefore,
+                relativeFrame: snapped.relativeFrame,
+                visibleFrame: visible
+            )
+        }
+        if records.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Self.persistedSnappedKey)
+            return
+        }
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: Self.persistedSnappedKey)
+        }
+    }
+
+    private func loadPersistedSnappedWindows() {
+        guard let data = UserDefaults.standard.data(forKey: Self.persistedSnappedKey),
+              let saved = try? JSONDecoder().decode([SavedSnappedWindow].self, from: data),
+              !saved.isEmpty else { return }
+        let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
+        var livePIDs: [CGWindowID: pid_t] = [:]
+        livePIDs.reserveCapacity(rawList.count)
+        for info in rawList {
+            if let num = info[kCGWindowNumber as String] as? CGWindowID,
+               let pid = info[kCGWindowOwnerPID as String] as? pid_t {
+                livePIDs[num] = pid
+            }
+        }
+        let alive = Self.livePersistedSnappedWindows(saved, liveWindowPIDs: livePIDs)
+        let visibleByScreen: [String: CGRect] = Dictionary(
+            screenManager.allScreens().map { (screenManager.identifier(for: $0), screenManager.visibleCGFrame(for: $0)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        for item in alive {
+            var snapped = SnappedWindow(
+                snappedFrame: item.snappedFrame,
+                sizeBefore: item.sizeBefore,
+                axWindow: nil,
+                pid: item.pid,
+                zoneFrame: item.zoneFrame,
+                relativeFrame: item.relativeFrame,
+                screenID: item.screenID
+            )
+            if let currentVisible = visibleByScreen[item.screenID], currentVisible != item.visibleFrame {
+                snapped.zoneFrame = recomputedZoneFrame(
+                    for: snapped,
+                    onScreenID: item.screenID,
+                    from: item.visibleFrame,
+                    to: currentVisible
+                )
+                pendingRescaleWindowIDs.insert(item.windowID)
+            }
+            snappedWindows[item.windowID] = snapped
+        }
+        if alive.count != saved.count {
+            persistSnappedWindows()
+        }
+        debugLog("DragSnapService", "Restored \(alive.count) persisted snapped window(s) (\(pendingRescaleWindowIDs.count) pending rescale)")
+    }
+
+    /// Partitions snapped windows on a screen into currently visible windows (move immediately
+    /// only when the screen's active desktop is in Drag to Snap mode) and hidden-desktop windows
+    /// (defer move until the user switches back to their Drag to Snap desktop).
+    nonisolated static func partitionRescaleTargets(
+        snappedWindowIDs: Set<CGWindowID>,
+        visibleWindowIDs: Set<CGWindowID>,
+        isDragSnapActiveOnScreen: Bool = true
+    ) -> (immediate: Set<CGWindowID>, deferred: Set<CGWindowID>) {
+        let deferred = snappedWindowIDs.subtracting(visibleWindowIDs)
+        let immediate = isDragSnapActiveOnScreen ? snappedWindowIDs.intersection(visibleWindowIDs) : []
+        return (immediate, deferred)
+    }
+
+    func hasPendingRescales(forScreenID screenID: String) -> Bool {
+        pendingRescaleWindowIDs.contains { snappedWindows[$0]?.screenID == screenID }
+    }
+
+    /// Moves the windows snapped on a screen to the same zones after its visible area changed (CG coordinates).
+    /// Windows on inactive desktops have their target zone rescaled now and their frame applied on space return.
     func rescaleSnappedWindows(forScreenID screenID: String, from old: CGRect, to new: CGRect) {
         let onScreen = snappedWindows.filter { $0.value.screenID == screenID }
         guard !onScreen.isEmpty else { return }
+        let liveWindows = windowManager.enumerateWindows()
+        let liveByID = Dictionary(liveWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        let split = Self.partitionRescaleTargets(
+            snappedWindowIDs: Set(onScreen.keys),
+            visibleWindowIDs: Set(liveByID.keys),
+            isDragSnapActiveOnScreen: activeScreens.contains(screenID)
+        )
         for (windowID, snapped) in onScreen {
-            let zone = screenManager.rescale(snapped.zoneFrame, from: old, to: new)
-            setFrame(zone, of: snapped.axWindow, pid: snapped.pid)
+            guard split.immediate.contains(windowID) || split.deferred.contains(windowID) else { continue }
+            let zone = recomputedZoneFrame(for: snapped, onScreenID: screenID, from: old, to: new)
             snappedWindows[windowID]?.zoneFrame = zone
-            snappedWindows[windowID]?.snappedFrame = frame(of: snapped.axWindow) ?? zone
+            if split.immediate.contains(windowID),
+               let axWin = resolveAXWindow(for: windowID, snapped: snapped, liveByID: liveByID) {
+                setFrame(zone, of: axWin, pid: snapped.pid)
+                snappedWindows[windowID]?.axWindow = axWin
+                snappedWindows[windowID]?.snappedFrame = frame(of: axWin) ?? zone
+                pendingRescaleWindowIDs.remove(windowID)
+            } else {
+                pendingRescaleWindowIDs.insert(windowID)
+            }
         }
-        debugLog("DragSnapService", "Moved \(onScreen.count) snapped window(s) on \(screenID) from visible area \(old) to \(new)")
+        persistSnappedWindows()
+        debugLog("DragSnapService", "Rescaled \(onScreen.count) snapped window(s) on \(screenID) (\(split.immediate.count) immediate, \(split.deferred.count) deferred) from \(old) to \(new)")
         NotificationCenter.default.post(name: .dragSnapGroupsDidChange, object: nil)
+    }
+
+    /// Applies deferred resolution rescales to snapped windows that are now visible on `screenID`,
+    /// retrying once after Space transition settles if any windows on `screenID` are still pending.
+    func applyPendingRescales(forScreenID screenID: String, allowDelayedRetry: Bool = true) {
+        guard !pendingRescaleWindowIDs.isEmpty else { return }
+        let liveByID = Dictionary(
+            windowManager.enumerateWindows().map { ($0.windowID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var movedCount = 0
+        for windowID in Array(pendingRescaleWindowIDs) {
+            guard let snapped = snappedWindows[windowID] else {
+                pendingRescaleWindowIDs.remove(windowID)
+                continue
+            }
+            guard snapped.screenID == screenID, let live = liveByID[windowID],
+                  let axWin = resolveAXWindow(for: windowID, snapped: snapped, liveByID: liveByID) else { continue }
+            setFrame(snapped.zoneFrame, of: axWin, pid: live.ownerPID)
+            snappedWindows[windowID]?.axWindow = axWin
+            snappedWindows[windowID]?.snappedFrame = frame(of: axWin) ?? snapped.zoneFrame
+            pendingRescaleWindowIDs.remove(windowID)
+            movedCount += 1
+        }
+        if movedCount > 0 {
+            persistSnappedWindows()
+            debugLog("DragSnapService", "Applied deferred resolution rescale to \(movedCount) snapped window(s) on \(screenID)")
+            NotificationCenter.default.post(name: .dragSnapGroupsDidChange, object: nil)
+        }
+        if allowDelayedRetry && hasPendingRescales(forScreenID: screenID) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self, self.activeScreens.contains(screenID) else { return }
+                self.applyPendingRescales(forScreenID: screenID, allowDelayedRetry: false)
+            }
+        }
     }
 
     nonisolated struct SnappedGapCandidate: Equatable {
@@ -385,16 +587,23 @@ class DragSnapService: ObservableObject {
         }
         guard !updates.isEmpty else { return }
 
+        let liveByID = Dictionary(
+            windowManager.enumerateWindows().map { ($0.windowID, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
         var movedCount = 0
         for update in updates {
             guard let snapped = snappedWindows[update.windowID],
-                  AppResponsiveness.isResponding(snapped.pid) else { continue }
-            setFrame(update.targetFrame, of: snapped.axWindow, pid: snapped.pid)
+                  AppResponsiveness.isResponding(snapped.pid),
+                  let axWin = resolveAXWindow(for: update.windowID, snapped: snapped, liveByID: liveByID) else { continue }
+            setFrame(update.targetFrame, of: axWin, pid: snapped.pid)
+            snappedWindows[update.windowID]?.axWindow = axWin
             snappedWindows[update.windowID]?.zoneFrame = update.targetFrame
-            snappedWindows[update.windowID]?.snappedFrame = frame(of: snapped.axWindow) ?? update.targetFrame
+            snappedWindows[update.windowID]?.snappedFrame = frame(of: axWin) ?? update.targetFrame
             movedCount += 1
         }
         guard movedCount > 0 else { return }
+        persistSnappedWindows()
         debugLog("DragSnapService", "Reapplied gaps to \(movedCount) snapped window(s) on \(screenID)")
         NotificationCenter.default.post(name: .dragSnapGroupsDidChange, object: nil)
     }
@@ -605,14 +814,16 @@ class DragSnapService: ObservableObject {
     /// A snapped window that is dragged away gets back the size it had before the snap.
     /// The point under the cursor stays at the same place in the title bar.
     private func restoreSizeIfSnapped(windowID: CGWindowID, currentFrame: CGRect) {
+        pendingRescaleWindowIDs.remove(windowID)
         guard let snapped = snappedWindows.removeValue(forKey: windowID) else { return }
+        persistSnappedWindows()
         NotificationCenter.default.post(name: .dragSnapGroupsDidChange, object: nil)
         let stillSnapped = abs(currentFrame.width - snapped.snappedFrame.width) <= 2
             && abs(currentFrame.height - snapped.snappedFrame.height) <= 2
         guard stillSnapped,
               let pid = pressedWindow?.pid,
-              let primaryHeight = NSScreen.screens.first?.frame.height else { return }
-        let axWindow = snapped.axWindow
+              let primaryHeight = NSScreen.screens.first?.frame.height,
+              let axWindow = resolveAXWindow(for: windowID, snapped: snapped) else { return }
         
         let mouse = NSEvent.mouseLocation
         let cursor = CGPoint(x: mouse.x, y: primaryHeight - mouse.y)
@@ -836,9 +1047,12 @@ class DragSnapService: ObservableObject {
             pid: window.ownerPID, zoneFrame: cgFrame, relativeFrame: zone.resultFrame, screenID: screenID
         )
         snappedWindows[window.windowID] = snapped
+        pendingRescaleWindowIDs.remove(window.windowID)
         if snappedWindows.count > 200 {
             snappedWindows = snappedWindows.filter { windowManager.frame(of: $0.key) != nil }
+            pendingRescaleWindowIDs.formIntersection(snappedWindows.keys)
         }
+        persistSnappedWindows()
         let sameZone = snappedWindows.values.filter { groupKey(of: $0) == groupKey(of: snapped) }.count
         debugLog("DragSnapService", "Snapped window \(window.windowID) (\(window.ownerName)) to \(zone.displayName) \(cgFrame) on \(screenID), got \(actualFrame); \(sameZone) snapped window(s) in this zone")
         NotificationCenter.default.post(name: .dragSnapDidSnap, object: nil, userInfo: ["fromPicker": isPickerSnap])
