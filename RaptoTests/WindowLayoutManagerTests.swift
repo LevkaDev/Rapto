@@ -493,4 +493,44 @@ struct InactiveDesktopRescaleTests {
         #expect(split.immediate == [20])
         #expect(split.deferred == [10, 30])
     }
+
+    @Test("DragSnapService.livePersistedSnappedWindows keeps alive windows with matching PID and drops closed/stale entries")
+    func dragSnapFiltersPersistedSnappedWindowsByLivePID() {
+        let screen = CGRect(x: 0, y: 30, width: 3840, height: 1590)
+        let alive = DragSnapService.SavedSnappedWindow(
+            windowID: 127,
+            pid: 702,
+            screenID: "display-1",
+            zoneFrame: screen,
+            snappedFrame: screen,
+            sizeBefore: CGSize(width: 1200, height: 800),
+            relativeFrame: CGRect(x: 0, y: 0, width: 1, height: 1),
+            visibleFrame: screen
+        )
+        let closed = DragSnapService.SavedSnappedWindow(
+            windowID: 999,
+            pid: 702,
+            screenID: "display-1",
+            zoneFrame: screen,
+            snappedFrame: screen,
+            sizeBefore: CGSize(width: 1200, height: 800),
+            relativeFrame: nil,
+            visibleFrame: screen
+        )
+        let reusedIDDifferentPID = DragSnapService.SavedSnappedWindow(
+            windowID: 200,
+            pid: 500,
+            screenID: "display-1",
+            zoneFrame: screen,
+            snappedFrame: screen,
+            sizeBefore: CGSize(width: 1200, height: 800),
+            relativeFrame: nil,
+            visibleFrame: screen
+        )
+        let filtered = DragSnapService.livePersistedSnappedWindows(
+            [alive, closed, reusedIDDifferentPID],
+            liveWindowPIDs: [127: 702, 200: 9999]
+        )
+        #expect(filtered == [alive])
+    }
 }
