@@ -484,14 +484,25 @@ struct InactiveDesktopRescaleTests {
         #expect(restoredSlots[1].windows.map(\.windowID) == [2])
     }
 
-    @Test("DragSnapService.partitionRescaleTargets moves visible windows now and defers hidden-desktop windows")
+    @Test("DragSnapService.partitionRescaleTargets moves visible windows only when Drag to Snap is active and defers hidden-desktop windows")
     func dragSnapPartitionsImmediateAndDeferredRescales() {
-        let split = DragSnapService.partitionRescaleTargets(
+        let activeSplit = DragSnapService.partitionRescaleTargets(
             snappedWindowIDs: [10, 20, 30],
-            visibleWindowIDs: [20, 99]
+            visibleWindowIDs: [20, 99],
+            isDragSnapActiveOnScreen: true
         )
-        #expect(split.immediate == [20])
-        #expect(split.deferred == [10, 30])
+        #expect(activeSplit.immediate == [20])
+        #expect(activeSplit.deferred == [10, 30])
+
+        // When the screen's active desktop is in Manual/Auto-tiling, never touch visible windows;
+        // still defer snapped windows waiting on inactive Drag to Snap desktops.
+        let otherModeSplit = DragSnapService.partitionRescaleTargets(
+            snappedWindowIDs: [10, 20, 30],
+            visibleWindowIDs: [20, 99],
+            isDragSnapActiveOnScreen: false
+        )
+        #expect(otherModeSplit.immediate.isEmpty)
+        #expect(otherModeSplit.deferred == [10, 30])
     }
 
     @Test("DragSnapService.livePersistedSnappedWindows keeps alive windows with matching PID and drops closed/stale entries")

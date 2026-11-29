@@ -246,7 +246,6 @@ class DragSnapService: ObservableObject {
         layoutPicker.hide()
         resetDragState()
         activeScreens.removeAll()
-        snappedWindows.removeAll()
         isActive = false
     }
     
@@ -255,7 +254,6 @@ class DragSnapService: ObservableObject {
         
         logger.info("Stopping DragSnapService for screen \(screenID)")
         activeScreens.remove(screenID)
-        snappedWindows = snappedWindows.filter { $0.value.screenID != screenID }
         
         if activeScreens.isEmpty {
             stop()
@@ -438,14 +436,16 @@ class DragSnapService: ObservableObject {
         debugLog("DragSnapService", "Restored \(alive.count) persisted snapped window(s) (\(pendingRescaleWindowIDs.count) pending rescale)")
     }
 
-    /// Partitions snapped windows on a screen into currently visible windows (move immediately)
-    /// and hidden-desktop windows (defer move until the user switches back to their desktop).
+    /// Partitions snapped windows on a screen into currently visible windows (move immediately
+    /// only when the screen's active desktop is in Drag to Snap mode) and hidden-desktop windows
+    /// (defer move until the user switches back to their Drag to Snap desktop).
     nonisolated static func partitionRescaleTargets(
         snappedWindowIDs: Set<CGWindowID>,
-        visibleWindowIDs: Set<CGWindowID>
+        visibleWindowIDs: Set<CGWindowID>,
+        isDragSnapActiveOnScreen: Bool = true
     ) -> (immediate: Set<CGWindowID>, deferred: Set<CGWindowID>) {
-        let immediate = snappedWindowIDs.intersection(visibleWindowIDs)
         let deferred = snappedWindowIDs.subtracting(visibleWindowIDs)
+        let immediate = isDragSnapActiveOnScreen ? snappedWindowIDs.intersection(visibleWindowIDs) : []
         return (immediate, deferred)
     }
 
@@ -462,9 +462,11 @@ class DragSnapService: ObservableObject {
         let liveByID = Dictionary(liveWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
         let split = Self.partitionRescaleTargets(
             snappedWindowIDs: Set(onScreen.keys),
-            visibleWindowIDs: Set(liveByID.keys)
+            visibleWindowIDs: Set(liveByID.keys),
+            isDragSnapActiveOnScreen: activeScreens.contains(screenID)
         )
         for (windowID, snapped) in onScreen {
+            guard split.immediate.contains(windowID) || split.deferred.contains(windowID) else { continue }
             let zone = recomputedZoneFrame(for: snapped, onScreenID: screenID, from: old, to: new)
             snappedWindows[windowID]?.zoneFrame = zone
             if split.immediate.contains(windowID),
