@@ -10,6 +10,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+## [6.6] - 2026-11-29
+
 ### Improved
 - Persisted `DesktopMoveGrabMemory` proven per-app title-bar grab anchors (and frame-relative fallbacks, excluding transient carry rejections) to `UserDefaults` (`desktopMoveGrabMemory_v1`, capped at 200 apps) so desktop moves grab familiar apps on the first try across Rapto restarts, updates, and Mac reboots instead of re-probing across the title bar; also retries a proven cached anchor once after a short 0.15 s wake pause (`DesktopMoveGrabPlanner.actionAfterGrabMiss`) before invalidating it when an app is still waking from sleep / App Nap, and passively learns grab anchors for uncached apps when the user drags a window normally (verified off the main thread via Accessibility so controls such as single-tab drags, resizes, and modifier drags are excluded and existing anchors are never overwritten).
 - Added a non-modal `SpaceBarHint` prompt when a desktop move cannot grab a responsive uncached app (`Couldn't move <App>` / `Drag its window a little once — Rapto will remember it from then on`), temporarily allowing the user's drag to override prior carry rejections (`rememberIfMissing(..., allowOverridingRejections: true)`) and showing a brief `<App> is ready` confirmation once learned.

@@ -1,12 +1,25 @@
 # Release Notes
 
+## Version 6.7
+
+### New
+- 
+
+### Improvements
+- 
+
+### Fixes
+- 
+
+---
+
 ## Version 6.6
 
 ### Improvements
-- Moving windows between desktops now remembers how to grab each app across restarts, updates, and Mac reboots, learns seamlessly as you drag windows normally (and shows a brief hint if an unusual app needs one quick drag to learn), and handles apps waking from sleep more smoothly without repeatedly searching across the title bar.
+- Moving windows between desktops is now faster and more reliable: Rapto remembers each app across restarts and updates, learns automatically as you move windows normally, and shows a brief hint if an unusual app needs one quick drag to learn.
 
 ### Fixes
-- Fixed a phantom active-window border that could stay behind in the center of the screen when slow-starting apps (such as Warp) opened and moved into a slot; the active-window border now waits until new windows settle into their slot.
+- The active-window highlight now waits until newly opened apps settle into their slot, so it no longer lingers in the wrong place for slow-starting apps like Warp.
 
 ---
 
