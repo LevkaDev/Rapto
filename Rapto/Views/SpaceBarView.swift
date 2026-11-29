@@ -427,6 +427,102 @@ private struct SpaceBarSegmentFramesKey: PreferenceKey {
     }
 }
 
+/// Compact menu-bar badge shown on non-notched displays while the Desktops Bar is auto-hidden,
+/// marking the hover target and showing the current desktop number.
+struct SpaceBarIndicatorView: View {
+    let displayID: String
+    @ObservedObject var controller: SpaceBarController
+
+    private var currentSpaceNumber: Int? {
+        controller.displays
+            .first { $0.id == displayID }?
+            .spaces
+            .first(where: \.isCurrent)?
+            .number
+    }
+
+    private var isRevealed: Bool {
+        controller.revealed.contains(displayID)
+    }
+
+    private var belowMenuBar: Bool {
+        controller.indicatorBelowMenuBar.contains(displayID)
+    }
+
+    private var iconSize: CGFloat {
+        controller.iconSize(displayID: displayID)
+    }
+
+    private var isDark: Bool {
+        belowMenuBar || controller.menuBarIsDark
+    }
+
+    private var currentDesktopColor: Color {
+        Color(nsColor: controller.currentDesktopColor.withAlphaComponent(1))
+    }
+
+    private var ink: Color {
+        isDark ? .white : Color(white: 0.08)
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text(currentSpaceNumber.map(String.init) ?? "•")
+                .font(.system(size: iconSize * 0.8, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(ink)
+            Image(systemName: isRevealed ? "chevron.up" : "chevron.down")
+                .font(.system(size: iconSize * 0.56, weight: .bold))
+                .foregroundStyle(ink.opacity(0.78))
+        }
+        .frame(minHeight: iconSize + 2)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+            if belowMenuBar {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay { shape.fill(Color.black.opacity(0.32)) }
+                    .overlay { shape.strokeBorder(currentDesktopColor.opacity(0.88), lineWidth: 1.5) }
+            } else {
+                shape
+                    .fill(isDark ? Color.black.opacity(isRevealed ? 0.55 : 0.36) : Color.white.opacity(isRevealed ? 0.72 : 0.48))
+                    .overlay {
+                        shape.strokeBorder(
+                            currentDesktopColor.opacity(isRevealed ? 1 : 0.85),
+                            lineWidth: 1.5
+                        )
+                    }
+            }
+        }
+        .fixedSize()
+        .contentShape(Rectangle())
+        .onTapGesture {
+            controller.revealFromIndicator(displayID)
+        }
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(key: SpaceBarIndicatorSizeKey.self, value: geo.size)
+            }
+        )
+        .onPreferenceChange(SpaceBarIndicatorSizeKey.self) { size in
+            controller.updateIndicatorSize(size, for: displayID)
+        }
+        .accessibilityLabel(currentSpaceNumber.map { "Desktop \($0), hover to show Desktops Bar" } ?? "Desktops Bar")
+    }
+}
+
+private struct SpaceBarIndicatorSizeKey: PreferenceKey {
+    static let defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 {
+            value = next
+        }
+    }
+}
+
 private struct SpaceBarSizeKey: PreferenceKey {
     static let defaultValue: CGSize = .zero
     static func reduce(value: inout CGSize, nextValue: () -> CGSize) {

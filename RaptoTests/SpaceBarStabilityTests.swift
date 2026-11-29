@@ -208,4 +208,248 @@ struct SpaceBarStabilityTests {
             preferred: splash, isPreferredLive: false, liveWindows: []
         ) == nil)
     }
+
+    // MARK: - Menu bar overlap prevention & narrow hover zone
+
+    @Test("hoverZoneRect stays narrow at the center of the menu bar so wide bars never block status icons")
+    func hoverZoneStaysNarrowAndCentered() {
+        let laptop = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        // Even if the bar itself is 800 pt wide, the trigger strip stays narrow in the center
+        let zone = SpaceBarController.hoverZoneRect(
+            screenFrame: laptop, menuBarHeight: 24, notchWidth: nil
+        )
+        #expect(zone.width <= 200)
+        #expect(zone.midX == laptop.midX)
+        #expect(zone.minY == laptop.maxY - 24)
+        #expect(zone.maxY == laptop.maxY + 1)
+
+        // Notched display uses the notch width (clamped to >= 120 pt)
+        let notched = SpaceBarController.hoverZoneRect(
+            screenFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            menuBarHeight: 37,
+            notchWidth: 184
+        )
+        #expect(notched.width == 184)
+        #expect(notched.midX == 756)
+    }
+
+    @Test("isCrowdedInMenuBar uses real measured left menus and right status icons with hysteresis")
+    func menuBarCrowdingWithMeasuredOccupancy() {
+        // Real setup with many menu bar status icons (1366 pt on right, 395 pt app menus on left):
+        let heavyStatusBar = SpaceBarController.MenuBarOccupancy(leftWidth: 395, rightWidth: 1366)
+
+        // At 3840 pt ultrawide: max inline = (1920 - 1366 - 12) * 2 = 1084 pt -> 722 pt fits comfortably
+        #expect(!SpaceBarController.isCrowdedInMenuBar(
+            panelWidth: 722, screenWidth: 3840, wasCrowded: false, occupancy: heavyStatusBar
+        ))
+        // At 3200 pt scaled: max inline = (1600 - 1366 - 12) * 2 = 444 pt -> 722 pt overlaps icons
+        #expect(SpaceBarController.isCrowdedInMenuBar(
+            panelWidth: 722, screenWidth: 3200, wasCrowded: false, occupancy: heavyStatusBar
+        ))
+        // At 2560 pt scaled Retina: status icons already cross screen center -> any pill is crowded
+        #expect(SpaceBarController.isCrowdedInMenuBar(
+            panelWidth: 722, screenWidth: 2560, wasCrowded: false, occupancy: heavyStatusBar
+        ))
+
+        // Typical 1440 pt MacBook with light icons (200 pt right) and wide app menus (360 pt left):
+        // max inline = (720 - 360 - 12) * 2 = 696 pt
+        let laptop = SpaceBarController.MenuBarOccupancy(leftWidth: 360, rightWidth: 200)
+        #expect(!SpaceBarController.isCrowdedInMenuBar(
+            panelWidth: 680, screenWidth: 1440, wasCrowded: false, occupancy: laptop
+        ))
+        #expect(SpaceBarController.isCrowdedInMenuBar(
+            panelWidth: 710, screenWidth: 1440, wasCrowded: false, occupancy: laptop
+        ))
+        // Hysteresis (32 pt): stays crowded at 680 pt until shrinking to <= 664 pt
+        #expect(SpaceBarController.isCrowdedInMenuBar(
+            panelWidth: 680, screenWidth: 1440, wasCrowded: true, occupancy: laptop
+        ))
+        #expect(!SpaceBarController.isCrowdedInMenuBar(
+            panelWidth: 660, screenWidth: 1440, wasCrowded: true, occupancy: laptop
+        ))
+    }
+
+    @Test("menuBarOccupancy filters out menu-bar manager spacers and off-screen hidden icons")
+    func menuBarOccupancyFiltersSpacersAndHiddenItems() {
+        let primary = CGRect(x: 0, y: 0, width: 2560, height: 1080)
+        let secondary = CGRect(x: 2560, y: 0, width: 1920, height: 1080)
+
+        let leftMenus = [
+            CGRect(x: 0, y: 0, width: 36, height: 24),   // Apple menu
+            CGRect(x: 36, y: 0, width: 90, height: 24),  // App menu
+            CGRect(x: 126, y: 0, width: 296, height: 24) // Last menu ends at 422
+        ]
+        let rightExtras = [
+            CGRect(x: -500, y: 3, width: 24, height: 24),    // Hidden off-screen by Ice/Hidden Bar
+            CGRect(x: 10, y: 3, width: 24, height: 24),      // Inside Apple-menu region (artifact)
+            CGRect(x: 600, y: 3, width: 1000, height: 24),   // Wide spacer used by Hidden Bar/Ice
+            CGRect(x: 1800, y: 3, width: 0, height: 24),     // Zero-width appearance probe
+            CGRect(x: 1194, y: 3, width: 24, height: 24),    // Real leftmost status icon (1366 pt from right)
+            CGRect(x: 2480, y: 3, width: 60, height: 24),    // Clock
+            CGRect(x: 1200, y: 400, width: 30, height: 30)   // Not in menu bar (Y = 400)
+        ]
+
+        let measured = SpaceBarController.menuBarOccupancy(
+            leftMenuFrames: leftMenus,
+            rightExtraFrames: rightExtras,
+            screenCGFrames: [primary, secondary],
+            ownRightWidth: 900
+        )
+        #expect(measured == SpaceBarController.MenuBarOccupancy(leftWidth: 422, rightWidth: 1366))
+
+        // Multi-monitor: items on secondary display measure relative to secondary display bounds
+        let secondaryMeasured = SpaceBarController.menuBarOccupancy(
+            leftMenuFrames: [CGRect(x: 2560, y: 0, width: 320, height: 24)],
+            rightExtraFrames: [CGRect(x: 4180, y: 3, width: 28, height: 24)], // 4480 - 4180 = 300 pt
+            screenCGFrames: [primary, secondary]
+        )
+        #expect(secondaryMeasured == SpaceBarController.MenuBarOccupancy(leftWidth: 320, rightWidth: 300))
+
+        // Empty Accessibility results return nil so the geometric fallback applies
+        #expect(SpaceBarController.menuBarOccupancy(
+            leftMenuFrames: [],
+            rightExtraFrames: [],
+            screenCGFrames: [primary]
+        ) == nil)
+    }
+
+    @Test("isCrowdedInMenuBar detects overflow on laptop/Retina screens with hysteresis and leaves ultrawides inline")
+    func menuBarCrowdingWithHysteresis() {
+        // 1440 pt Retina MacBook: max inline width = min(1440 - 880, 720) = 560 pt
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 500, screenWidth: 1440, wasCrowded: false))
+        #expect(SpaceBarController.isCrowdedInMenuBar(panelWidth: 580, screenWidth: 1440, wasCrowded: false))
+
+        // Hysteresis (32 pt): 545 pt stays crowded until it shrinks to <= 528 pt
+        #expect(SpaceBarController.isCrowdedInMenuBar(panelWidth: 545, screenWidth: 1440, wasCrowded: true))
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 520, screenWidth: 1440, wasCrowded: true))
+
+        // 1920 pt scaled Retina: max inline width = min(1040, 960) = 960 pt
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 900, screenWidth: 1920, wasCrowded: false))
+        #expect(SpaceBarController.isCrowdedInMenuBar(panelWidth: 980, screenWidth: 1920, wasCrowded: false))
+
+        // 3840 pt ultrawide: stays inline even with a wide bar
+        #expect(!SpaceBarController.isCrowdedInMenuBar(panelWidth: 1400, screenWidth: 3840, wasCrowded: false))
+    }
+
+    @Test("Auto-Hide and crowded Automatic bars hover below the menu bar while roomy Automatic bars stay inline")
+    func presentationHoverAndPlacementRules() {
+        // Auto-Hide (.onHover) on a non-notched screen hovers and sits below the menu bar
+        #expect(SpaceBarController.shouldHoverOnly(presentation: .onHover, hasNotch: false, isFullscreen: false, isCrowded: false))
+        #expect(SpaceBarController.shouldPlaceBelowMenuBar(presentation: .onHover, hasNotch: false, isFullscreen: false, isCrowded: false))
+
+        // Automatic on a roomy non-notched screen stays inline and always visible
+        #expect(!SpaceBarController.shouldHoverOnly(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: false))
+        #expect(!SpaceBarController.shouldPlaceBelowMenuBar(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: false))
+
+        // Automatic on a crowded non-notched screen auto-hides below the menu bar
+        #expect(SpaceBarController.shouldHoverOnly(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: true))
+        #expect(SpaceBarController.shouldPlaceBelowMenuBar(presentation: .automatic, hasNotch: false, isFullscreen: false, isCrowded: true))
+
+        // Notched display always places below the menu bar
+        #expect(SpaceBarController.shouldPlaceBelowMenuBar(presentation: .always, hasNotch: true, isFullscreen: false, isCrowded: false))
+        #expect(!SpaceBarController.shouldHoverOnly(presentation: .always, hasNotch: true, isFullscreen: false, isCrowded: false))
+
+        // Always On on a non-notched display honors the user's explicit inline choice
+        #expect(!SpaceBarController.shouldHoverOnly(presentation: .always, hasNotch: false, isFullscreen: false, isCrowded: true))
+        #expect(!SpaceBarController.shouldPlaceBelowMenuBar(presentation: .always, hasNotch: false, isFullscreen: false, isCrowded: true))
+
+        // Fullscreen spaces hover without dropping below the hidden menu bar
+        #expect(SpaceBarController.shouldHoverOnly(presentation: .always, hasNotch: false, isFullscreen: true, isCrowded: false))
+        #expect(!SpaceBarController.shouldPlaceBelowMenuBar(presentation: .onHover, hasNotch: false, isFullscreen: true, isCrowded: false))
+    }
+
+    @Test("panelFrame places below the menu bar on non-notched displays when belowMenuBar is true")
+    func panelFramePlacesBelowMenuBarWhenRequested() {
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 876) // 24 pt menu bar, no notch
+
+        let below = SpaceBarController.panelFrame(
+            size: CGSize(width: 680, height: 26),
+            screenFrame: screen,
+            visibleFrame: visible,
+            safeAreaTop: 0,
+            belowMenuBar: true
+        )
+        #expect(below == CGRect(x: 380, y: 848, width: 680, height: 26))
+        #expect(below.maxY <= visible.maxY)
+
+        // Anchoring below an off-center menu-bar indicator centers the bar under the indicator
+        // and clamps inside the screen edges.
+        let anchored = SpaceBarController.panelFrame(
+            size: CGSize(width: 400, height: 26),
+            screenFrame: CGRect(x: 0, y: 0, width: 2560, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 2560, height: 1050),
+            safeAreaTop: 0,
+            belowMenuBar: true,
+            anchorMidX: 1162
+        )
+        #expect(anchored == CGRect(x: 962, y: 1022, width: 400, height: 26))
+    }
+
+    @Test("indicatorPlacement embeds the badge in the menu bar and shifts into the free gap when status icons cross center")
+    func indicatorPlacementFitsMenuBarAndAvoidsStatusIcons() {
+        let size = CGSize(width: 40, height: 20)
+
+        // 3200 pt screen with heavy right icons (1366 pt): center 1600 is free -> sits dead center in menu bar
+        let centered = SpaceBarController.indicatorPlacement(
+            size: size,
+            screenFrame: CGRect(x: 0, y: 0, width: 3200, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 3200, height: 1050),
+            occupancy: SpaceBarController.MenuBarOccupancy(leftWidth: 395, rightWidth: 1366)
+        )
+        #expect(!centered.belowMenuBar)
+        #expect(centered.frame == CGRect(x: 1580, y: 1055, width: 40, height: 20))
+
+        // 2560 pt screen where right status icons reach 1194 (past center 1280):
+        // badge clamps cleanly left of 1194 - 12 = 1182 -> x = 1142, still inside the menu bar
+        let shifted = SpaceBarController.indicatorPlacement(
+            size: size,
+            screenFrame: CGRect(x: 0, y: 0, width: 2560, height: 1080),
+            visibleFrame: CGRect(x: 0, y: 0, width: 2560, height: 1050),
+            occupancy: SpaceBarController.MenuBarOccupancy(leftWidth: 395, rightWidth: 1366)
+        )
+        #expect(!shifted.belowMenuBar)
+        #expect(shifted.frame == CGRect(x: 1142, y: 1055, width: 40, height: 20))
+
+        // Hover zone spans the full measured empty menu-bar gap [395 + 12, 1194 - 12] = [407, 1182],
+        // staying completely clear of both left app menus (<= 395) and right status icons (>= 1194).
+        let occupancy = SpaceBarController.MenuBarOccupancy(leftWidth: 395, rightWidth: 1366)
+        let hover = SpaceBarController.indicatorHoverZone(
+            indicatorFrame: shifted.frame,
+            screenFrame: CGRect(x: 0, y: 0, width: 2560, height: 1080),
+            menuBarHeight: 30,
+            belowMenuBar: shifted.belowMenuBar,
+            occupancy: occupancy
+        )
+        #expect(hover.minX == 407)
+        #expect(hover.maxX == 1182)
+        #expect(hover.minX > 395)
+        #expect(hover.maxX < 1194)
+
+        // Packed edge-to-edge menu bar (no 40 pt gap left): falls back below the menu bar
+        let fallback = SpaceBarController.indicatorPlacement(
+            size: size,
+            screenFrame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1280, height: 776),
+            occupancy: SpaceBarController.MenuBarOccupancy(leftWidth: 620, rightWidth: 650)
+        )
+        #expect(fallback.belowMenuBar)
+        #expect(fallback.frame.maxY <= 776)
+
+        // Below-menu-bar fallback keeps a tight hover zone around the badge so no menu-bar icons trigger it
+        let fallbackHover = SpaceBarController.indicatorHoverZone(
+            indicatorFrame: fallback.frame,
+            screenFrame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            menuBarHeight: 24,
+            belowMenuBar: true,
+            occupancy: SpaceBarController.MenuBarOccupancy(leftWidth: 620, rightWidth: 650)
+        )
+        #expect(fallbackHover.width == fallback.frame.width + 16)
+
+        // Indicator shows only on non-notched, non-fullscreen hover-only displays
+        #expect(SpaceBarController.shouldShowIndicator(isHoverOnly: true, hasNotch: false, isFullscreen: false))
+        #expect(!SpaceBarController.shouldShowIndicator(isHoverOnly: true, hasNotch: true, isFullscreen: false))
+        #expect(!SpaceBarController.shouldShowIndicator(isHoverOnly: true, hasNotch: false, isFullscreen: true))
+        #expect(!SpaceBarController.shouldShowIndicator(isHoverOnly: false, hasNotch: false, isFullscreen: false))
+    }
 }
