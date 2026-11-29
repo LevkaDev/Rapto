@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Improved
+- Persisted `DesktopMoveGrabMemory` proven per-app title-bar grab anchors (and frame-relative fallbacks, excluding transient carry rejections) to `UserDefaults` (`desktopMoveGrabMemory_v1`, capped at 200 apps) so desktop moves grab familiar apps on the first try across Rapto restarts, updates, and Mac reboots instead of re-probing across the title bar; also retries a proven cached anchor once after a short 0.15 s wake pause (`DesktopMoveGrabPlanner.actionAfterGrabMiss`) before invalidating it when an app is still waking from sleep / App Nap.
+
 ## [6.5] - 2026-11-29
 
 ### Fixed

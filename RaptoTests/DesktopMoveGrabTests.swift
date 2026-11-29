@@ -691,4 +691,81 @@ struct DesktopMoveGrabTests {
         #expect(DesktopMoveGrabPlanner.nextRaiseNudgeIndex(elapsed: 2.30, completedNudges: 3) == 3)
         #expect(DesktopMoveGrabPlanner.nextRaiseNudgeIndex(elapsed: 2.80, completedNudges: 4) == nil)
     }
+
+    // MARK: - Persistent grab-spot memory & post-sleep retry
+
+    @Test("DesktopMoveGrabMemory persists proven anchors and frame fallbacks across restarts without saving rejections")
+    func persistedGrabMemoryRoundTripsProvenAnchorsAndSkipsRejections() {
+        let suiteName = "app.rapto.tests.grabmemory.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var memory = DesktopMoveGrabMemory()
+        let frame = CGRect(x: 100, y: 34, width: 1200, height: 700)
+        let buttons = CGRect(x: 158, y: 43, width: 14, height: 14) // maxX = 172, midY = 50
+
+        // Cover all four anchor encodings: fromButtons, fromLeft, fromRight, proportional
+        memory.remember(point: CGPoint(x: 190, y: 50), in: frame, buttonFrame: buttons, for: "com.spotify.client")
+        memory.remember(point: CGPoint(x: 200, y: 50), in: frame, buttonFrame: nil, for: "app.example.left")
+        memory.remember(point: CGPoint(x: 1240, y: 50), in: frame, buttonFrame: buttons, for: "app.example.right")
+        memory.remember(point: CGPoint(x: 700, y: 50), in: frame, buttonFrame: buttons, for: "app.example.center")
+
+        // Transient rejection for a failed carry must not survive a restart
+        memory.rememberFailedCarry(point: CGPoint(x: 190, y: 50), in: frame, buttonFrame: buttons, for: "app.example.rejected")
+
+        memory.save(to: defaults)
+
+        let reloaded = DesktopMoveGrabMemory.load(from: defaults)
+        #expect(reloaded.resolve(for: "com.spotify.client", in: frame, buttonFrame: buttons) == CGPoint(x: 190, y: 50))
+        // Frame fallback also persisted so App-Napped CG fallback resolves without AX buttons
+        #expect(reloaded.resolve(for: "com.spotify.client", in: frame, buttonFrame: nil) == CGPoint(x: 190, y: 50))
+        #expect(reloaded.resolve(for: "app.example.left", in: frame, buttonFrame: nil) == CGPoint(x: 200, y: 50))
+        #expect(reloaded.resolve(for: "app.example.right", in: frame, buttonFrame: buttons) == CGPoint(x: 1240, y: 50))
+        #expect(reloaded.resolve(for: "app.example.center", in: frame, buttonFrame: buttons) == CGPoint(x: 700, y: 50))
+        #expect(reloaded.resolve(for: "app.example.rejected", in: frame, buttonFrame: buttons) == nil)
+        #expect(reloaded.rejectedPoints(for: "app.example.rejected", in: frame, buttonFrame: buttons).isEmpty)
+
+        // Invalidating and saving removes the app from persisted storage
+        var updated = reloaded
+        updated.invalidate(for: "com.spotify.client")
+        updated.save(to: defaults)
+        let afterInvalidate = DesktopMoveGrabMemory.load(from: defaults)
+        #expect(afterInvalidate.resolve(for: "com.spotify.client", in: frame, buttonFrame: buttons) == nil)
+        #expect(afterInvalidate.resolve(for: "app.example.center", in: frame, buttonFrame: buttons) == CGPoint(x: 700, y: 50))
+
+        // Corrupted data degrades safely to an empty memory
+        defaults.set(Data("not-json".utf8), forKey: DesktopMoveGrabMemory.storageKey)
+        let corrupted = DesktopMoveGrabMemory.load(from: defaults)
+        #expect(corrupted.persistedSnapshot().isEmpty)
+    }
+
+    @Test("DesktopMoveGrabMemory caps persisted entries to prevent unbounded storage growth")
+    func persistedGrabMemoryCapsEntryCount() {
+        var memory = DesktopMoveGrabMemory()
+        let frame = CGRect(x: 0, y: 34, width: 1000, height: 600)
+        for index in 0..<(DesktopMoveGrabMemory.maxPersistedApps + 25) {
+            memory.remember(point: CGPoint(x: 500, y: 50), in: frame, buttonFrame: nil, for: "app.example.\(index)")
+        }
+        #expect(memory.persistedSnapshot().count <= DesktopMoveGrabMemory.maxPersistedApps)
+    }
+
+    @Test("actionAfterGrabMiss retries a cached spot once after wake before invalidating and probing fallbacks")
+    func actionAfterGrabMissRetriesCachedSpotOnce() {
+        #expect(
+            DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: true, alreadyRetriedCache: false)
+                == .retryCachedSpot
+        )
+        #expect(
+            DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: true, alreadyRetriedCache: true)
+                == .invalidateAndProbeFallbacks
+        )
+        #expect(
+            DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: false, alreadyRetriedCache: false)
+                == .probeFallbacks
+        )
+        #expect(
+            DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: false, alreadyRetriedCache: true)
+                == .probeFallbacks
+        )
+    }
 }

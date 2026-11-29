@@ -21,8 +21,8 @@ nonisolated enum DesktopMoveAXProbeOutcome: Equatable, Sendable {
 }
 
 /// How a title-bar spot that successfully dragged an app's window is remembered
-/// relative to the window frame so it keeps working after resizes and moves.
-nonisolated enum DesktopMoveGrabAnchor: Equatable, Sendable {
+/// relative to the window frame so it keeps working after resizes, moves, and restarts.
+nonisolated enum DesktopMoveGrabAnchor: Equatable, Sendable, Codable {
     /// Offset from the rightmost window button (`maxX`, `midY`).
     case fromButtons(dx: CGFloat, dy: CGFloat)
     /// Offset from the window's top-left corner (`minX`, `minY`).
@@ -86,22 +86,85 @@ nonisolated enum DesktopMoveGrabAnchor: Equatable, Sendable {
     }
 }
 
-/// Session memory of proven and carry-rejected title-bar grab anchors keyed by app identifier.
+/// Persistent per-app memory of proven title-bar grab anchors (plus transient session-only carry rejections).
 nonisolated struct DesktopMoveGrabMemory: Sendable {
+    nonisolated struct PersistedEntry: Codable, Equatable, Sendable {
+        let anchor: DesktopMoveGrabAnchor
+        let frameFallback: DesktopMoveGrabAnchor?
+    }
+
+    static let storageKey = "desktopMoveGrabMemory_v1"
+    static let maxPersistedApps = 200
+
     private var anchors: [String: DesktopMoveGrabAnchor] = [:]
     /// Frame-relative backup recorded alongside button-relative anchors so a cached spot still
     /// resolves when an App-Napped app hasn't reported traffic-light buttons via Accessibility yet.
     private var frameFallbacks: [String: DesktopMoveGrabAnchor] = [:]
+    /// Insertion/update order so persisted storage stays bounded to the most recently used apps.
+    private var recentKeys: [String] = []
     /// Anchors where a probe drag moved the window (e.g. an Electron JS tab drag) yet WindowServer
     /// did not carry it across desktops; excluded on subsequent moves until a carry succeeds.
     private var rejectedAnchors: [String: [DesktopMoveGrabAnchor]] = [:]
     private static let maxRejectedPerApp = 6
     private static let rejectionRadius: CGFloat = 24
 
+    init() {}
+
+    init(persisted: [String: PersistedEntry]) {
+        for (appKey, entry) in persisted where !appKey.isEmpty {
+            anchors[appKey] = entry.anchor
+            if let fallback = entry.frameFallback {
+                frameFallbacks[appKey] = fallback
+            }
+            recentKeys.append(appKey)
+        }
+    }
+
+    static func load(from defaults: UserDefaults = .standard, key: String = storageKey) -> DesktopMoveGrabMemory {
+        guard let data = defaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([String: PersistedEntry].self, from: data) else {
+            return DesktopMoveGrabMemory()
+        }
+        return DesktopMoveGrabMemory(persisted: decoded)
+    }
+
+    func persistedSnapshot() -> [String: PersistedEntry] {
+        var result: [String: PersistedEntry] = [:]
+        result.reserveCapacity(min(anchors.count, Self.maxPersistedApps))
+        // Keep the most recently updated apps first if the map grew past maxPersistedApps.
+        let ordered = recentKeys.reversed()
+        for appKey in ordered {
+            guard result.count < Self.maxPersistedApps,
+                  result[appKey] == nil,
+                  let anchor = anchors[appKey] else { continue }
+            result[appKey] = PersistedEntry(anchor: anchor, frameFallback: frameFallbacks[appKey])
+        }
+        if result.count < Self.maxPersistedApps {
+            for (appKey, anchor) in anchors where result[appKey] == nil {
+                guard result.count < Self.maxPersistedApps else { break }
+                result[appKey] = PersistedEntry(anchor: anchor, frameFallback: frameFallbacks[appKey])
+            }
+        }
+        return result
+    }
+
+    func save(to defaults: UserDefaults = .standard, key: String = storageKey) {
+        let snapshot = persistedSnapshot()
+        if snapshot.isEmpty {
+            defaults.removeObject(forKey: key)
+            return
+        }
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
     mutating func remember(point: CGPoint, in frame: CGRect, buttonFrame: CGRect?, for appKey: String) {
         guard !appKey.isEmpty else { return }
         anchors[appKey] = DesktopMoveGrabAnchor.record(point: point, in: frame, buttonFrame: buttonFrame)
         frameFallbacks[appKey] = DesktopMoveGrabAnchor.record(point: point, in: frame, buttonFrame: nil)
+        recentKeys.removeAll { $0 == appKey }
+        recentKeys.append(appKey)
     }
 
     func resolve(for appKey: String, in frame: CGRect, buttonFrame: CGRect?) -> CGPoint? {
@@ -117,6 +180,7 @@ nonisolated struct DesktopMoveGrabMemory: Sendable {
     mutating func invalidate(for appKey: String) {
         anchors.removeValue(forKey: appKey)
         frameFallbacks.removeValue(forKey: appKey)
+        recentKeys.removeAll { $0 == appKey }
     }
 
     /// Invalidates the cached spot and records `point` as rejected after a desktop carry fails,
@@ -666,5 +730,23 @@ nonisolated enum DesktopMoveGrabPlanner {
     ) -> Bool {
         guard beforeDeadline else { return false }
         return !isOnTop || waitingForWake
+    }
+
+    /// Next action when a primary or cached title-bar grab spot did not move the window within the probe wait.
+    enum CachedGrabMissAction: Equatable, Sendable {
+        /// Retry the same proven spot once after a brief wake pause (app may be waking from App Nap / sleep).
+        case retryCachedSpot
+        /// The cached spot genuinely stopped working; evict it from memory and probe fallback spots.
+        case invalidateAndProbeFallbacks
+        /// The spot was not from cache; probe fallback spots without touching cached memory.
+        case probeFallbacks
+    }
+
+    static func actionAfterGrabMiss(
+        usedCache: Bool,
+        alreadyRetriedCache: Bool
+    ) -> CachedGrabMissAction {
+        guard usedCache else { return .probeFallbacks }
+        return alreadyRetriedCache ? .invalidateAndProbeFallbacks : .retryCachedSpot
     }
 }

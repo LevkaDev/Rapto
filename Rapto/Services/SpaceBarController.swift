@@ -385,11 +385,17 @@ final class SpaceBarController: ObservableObject {
 
     private func finishStart() {
         started = true
+        grabMemory = DesktopMoveGrabMemory.load()
         applyStyle()
         observe()
         refresh()
         scheduleMenuBarScan(fullDiscovery: true, delay: 0.2)
         askForSwitchPermissionIfNeeded()
+    }
+
+    private func persistGrabMemory() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        grabMemory.save()
     }
 
     /// The style drawn on this display. Whenever the pill hangs below the menu bar (notched screens,
@@ -1292,7 +1298,7 @@ final class SpaceBarController: ObservableObject {
     private struct Grab {
         let window: SpaceBarWindowRef
         let appKey: String
-        let axWindow: AXUIElement?
+        var axWindow: AXUIElement?
         let frame: CGRect
         let buttonFrame: CGRect?
         let screenBounds: CGRect?
@@ -1303,8 +1309,10 @@ final class SpaceBarController: ObservableObject {
         /// Where the pointer was before the move, to put it back
         let cursor: CGPoint
         let source: CGEventSource?
-        /// Whether the initial spot came from per-app session memory
+        /// Whether the initial spot came from per-app anchor memory
         var usedCache: Bool = false
+        /// Whether a cached spot has already been retried once after a post-sleep wake miss
+        var retriedCachedSpot: Bool = false
         /// Whether a non-moving primary/cached spot may lazily discover and probe fallback spots
         var canDiscoverFallbacks: Bool = false
         /// The confirmed spot the fallbacks stand in for; used when none of them drags either
@@ -1362,6 +1370,8 @@ final class SpaceBarController: ObservableObject {
     private static let followWaitWithFallbacks: TimeInterval = 0.36
     private static let followWait: TimeInterval = 0.45
     private static let followPoll: TimeInterval = 0.03
+    /// Brief pause before retrying a proven cached spot once when an app is still waking from sleep/App Nap.
+    private static let cachedWakeRetryDelay: TimeInterval = 0.15
 
     private func pressAndCarry(from point: CGPoint, grab: Grab) {
         let before = originSnapshot(for: grab)
@@ -1439,9 +1449,27 @@ final class SpaceBarController: ObservableObject {
                     self.pressAndCarry(from: point, grab: next)
                     return
                 }
-                if grab.usedCache {
+                switch DesktopMoveGrabPlanner.actionAfterGrabMiss(
+                    usedCache: grab.usedCache,
+                    alreadyRetriedCache: grab.retriedCachedSpot
+                ) {
+                case .retryCachedSpot:
+                    logger.notice("Move: cached grab spot missed for \(grab.appKey, privacy: .public), retrying once after wake pause")
+                    var retry = grab
+                    retry.retriedCachedSpot = true
+                    if retry.axWindow == nil {
+                        retry.axWindow = self.quickAXWindow(pid: grab.window.pid, windowID: grab.window.windowID, timeout: 0.05)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.cachedWakeRetryDelay) { [weak self] in
+                        self?.pressAndCarry(from: point, grab: retry)
+                    }
+                    return
+                case .invalidateAndProbeFallbacks:
                     logger.notice("Move: invalidating cached grab spot for \(grab.appKey, privacy: .public)")
                     self.grabMemory.invalidate(for: grab.appKey)
+                    self.persistGrabMemory()
+                case .probeFallbacks:
+                    break
                 }
                 let resolvedAX = grab.axWindow
                     ?? self.quickAXWindow(pid: grab.window.pid, windowID: grab.window.windowID, timeout: 0.05)
@@ -1749,6 +1777,7 @@ final class SpaceBarController: ObservableObject {
             if done {
                 self.grabMemory.remember(point: move.grab, in: move.frame, buttonFrame: move.buttonFrame, for: move.appKey)
                 self.grabMemory.clearRejections(for: move.appKey)
+                self.persistGrabMemory()
                 self.undoProbeShift(move)
                 if let targetKey = move.targetKey {
                     self.onDidMoveWindow?(window.windowID, targetKey, move.displayID)
@@ -1760,6 +1789,7 @@ final class SpaceBarController: ObservableObject {
                 self.grabMemory.rememberFailedCarry(
                     point: move.grab, in: move.frame, buttonFrame: move.buttonFrame, for: move.appKey
                 )
+                self.persistGrabMemory()
                 NSSound.beep()
             }
             self.refresh()
