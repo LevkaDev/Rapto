@@ -901,4 +901,54 @@ nonisolated enum DesktopMoveGrabPlanner {
     }
 
     static let learnedConfirmationDetail = "You can now move it between desktops"
+
+    // MARK: - Frozen Decoy Cursor Masking
+
+    /// Computes the AppKit screen frame for a click-through decoy cursor panel so the cursor's
+    /// top-left `hotSpot` aligns pixel-for-pixel with `appKitMouseLocation` (bottom-left origin),
+    /// scaled by macOS Accessibility's `mouseDriverCursorSize` (`1.0...4.0`).
+    static func decoyCursorPanelFrame(
+        appKitMouseLocation: CGPoint,
+        imageSize: CGSize,
+        hotSpot: CGPoint,
+        scale: CGFloat
+    ) -> CGRect? {
+        guard imageSize.width > 0, imageSize.height > 0 else { return nil }
+        let clampedScale = min(max(scale, 1.0), 4.0)
+        let width = imageSize.width * clampedScale
+        let height = imageSize.height * clampedScale
+        let scaledHotSpotX = hotSpot.x * clampedScale
+        let scaledHotSpotY = hotSpot.y * clampedScale
+        return CGRect(
+            x: appKitMouseLocation.x - scaledHotSpotX,
+            y: appKitMouseLocation.y + scaledHotSpotY - height,
+            width: width,
+            height: height
+        )
+    }
+}
+
+/// Pure balanced state machine ensuring `CGDisplayHideCursor` and `CGDisplayShowCursor` calls
+/// remain strictly 1-to-1 and degrade to a safe no-op when background cursor control is unavailable.
+nonisolated struct DesktopMoveCursorMaskState: Sendable {
+    private(set) var isSystemCursorHidden = false
+
+    mutating func beginFreeze(canHideInBackground: Bool) -> Bool {
+        guard canHideInBackground, !isSystemCursorHidden else { return false }
+        isSystemCursorHidden = true
+        return true
+    }
+
+    mutating func endFreeze() -> Bool {
+        guard isSystemCursorHidden else { return false }
+        isSystemCursorHidden = false
+        return true
+    }
+
+    /// Whether WindowServer stole cursor ownership (e.g. during a Space transition or app activation)
+    /// while our mask is still active and we should re-assert our hidden cursor with a balanced
+    /// show+hide pair.
+    func shouldReassertHidden(systemCursorVisible: Bool) -> Bool {
+        isSystemCursorHidden && systemCursorVisible
+    }
 }

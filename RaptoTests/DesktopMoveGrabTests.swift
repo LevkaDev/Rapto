@@ -990,4 +990,74 @@ struct DesktopMoveGrabTests {
         #expect(memory.resolve(for: "com.custom.app", in: frame, buttonFrame: buttons) == CGPoint(x: 405, y: 59))
         #expect(memory.rejectedPoints(for: "com.custom.app", in: frame, buttonFrame: buttons).isEmpty)
     }
+
+    // MARK: - Frozen decoy cursor masking during desktop moves
+
+    @Test("decoyCursorPanelFrame aligns top-left cursor hotSpot with AppKit mouse location across pointer scales")
+    func decoyCursorPanelFrameAlignsHotSpotWithAppKitLocation() {
+        let mouse = CGPoint(x: 1000, y: 1600)
+        let size = CGSize(width: 28, height: 40)
+        let hotSpot = CGPoint(x: 5, y: 5)
+
+        // 1x standard pointer: left = 1000 - 5 = 995, top = 1600 + 5 = 1605 -> bottom = 1565
+        let normal = DesktopMoveGrabPlanner.decoyCursorPanelFrame(
+            appKitMouseLocation: mouse, imageSize: size, hotSpot: hotSpot, scale: 1.0
+        )
+        #expect(normal == CGRect(x: 995, y: 1565, width: 28, height: 40))
+
+        // 2x Accessibility pointer scale: scaled size 56x80, scaled hotSpot (10, 10)
+        let scaled = DesktopMoveGrabPlanner.decoyCursorPanelFrame(
+            appKitMouseLocation: mouse, imageSize: size, hotSpot: hotSpot, scale: 2.0
+        )
+        #expect(scaled == CGRect(x: 990, y: 1530, width: 56, height: 80))
+
+        // Out-of-range scales clamp to 1.0...4.0
+        let clampedLow = DesktopMoveGrabPlanner.decoyCursorPanelFrame(
+            appKitMouseLocation: mouse, imageSize: size, hotSpot: hotSpot, scale: 0.25
+        )
+        #expect(clampedLow == normal)
+
+        let clampedHigh = DesktopMoveGrabPlanner.decoyCursorPanelFrame(
+            appKitMouseLocation: mouse, imageSize: size, hotSpot: hotSpot, scale: 8.0
+        )
+        #expect(clampedHigh == CGRect(x: 980, y: 1460, width: 112, height: 160))
+
+        // Empty cursor image safely returns nil
+        #expect(DesktopMoveGrabPlanner.decoyCursorPanelFrame(
+            appKitMouseLocation: mouse, imageSize: .zero, hotSpot: hotSpot, scale: 1.0
+        ) == nil)
+    }
+
+    @Test("DesktopMoveCursorMaskState guarantees balanced 1-to-1 hide/show transitions and graceful fallback")
+    func cursorMaskStateMaintainsStrictHideShowBalance() {
+        var state = DesktopMoveCursorMaskState()
+        #expect(!state.isSystemCursorHidden)
+
+        // When background cursor control is unavailable, never hide or show
+        let unavailableHide = state.beginFreeze(canHideInBackground: false)
+        #expect(!unavailableHide)
+        #expect(!state.isSystemCursorHidden)
+        let unavailableShow = state.endFreeze()
+        #expect(!unavailableShow)
+
+        // Normal balanced freeze / unfreeze cycle (idempotent on duplicate calls)
+        let firstHide = state.beginFreeze(canHideInBackground: true)
+        #expect(firstHide)
+        #expect(state.isSystemCursorHidden)
+
+        let duplicateHide = state.beginFreeze(canHideInBackground: true)
+        #expect(!duplicateHide)
+        #expect(state.isSystemCursorHidden)
+        #expect(!state.shouldReassertHidden(systemCursorVisible: false))
+        #expect(state.shouldReassertHidden(systemCursorVisible: true))
+
+        let firstShow = state.endFreeze()
+        #expect(firstShow)
+        #expect(!state.isSystemCursorHidden)
+        #expect(!state.shouldReassertHidden(systemCursorVisible: true))
+
+        let duplicateShow = state.endFreeze()
+        #expect(!duplicateShow)
+        #expect(!state.isSystemCursorHidden)
+    }
 }

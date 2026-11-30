@@ -42,6 +42,10 @@ private typealias SpaceBarCopySpaceWindowsFn = @convention(c) (
 private typealias SpaceBarFrontProcess = @convention(c) (
     UnsafeMutablePointer<ProcessSerialNumber>, UInt32, UInt32
 ) -> OSStatus
+private typealias SpaceBarSetConnectionPropertyFn = @convention(c) (
+    SpaceBarConnectionID, SpaceBarConnectionID, CFString, CFTypeRef
+) -> Int32
+private typealias SpaceBarCursorIsVisibleFn = @convention(c) () -> UInt32
 
 // MARK: - Private CGS
 
@@ -1025,6 +1029,7 @@ final class SpaceBarController: ObservableObject {
     private var wakeProbeCancel: WakeProbeCancelToken?
     private var wakingAXWindow: AXUIElement?
     private var isWaitingForAXWake = false
+    private let cursorMask = DesktopMoveCursorMask()
 
     private func cancelBackgroundAXWakeProbe() {
         moveWakeGeneration += 1
@@ -1178,6 +1183,7 @@ final class SpaceBarController: ObservableObject {
 
     private func endDrivingMouse() {
         cancelBackgroundAXWakeProbe()
+        cursorMask.unfreeze()
         isMovingWindow = false
         Self.isDrivingMouse = false
         Self.movingWindowID = nil
@@ -1272,11 +1278,14 @@ final class SpaceBarController: ObservableObject {
         case .ready(let plan):
             let source = CGEventSource(stateID: .hidSystemState)
             let screenBounds = screen(forDisplayID: displayID).map { axRect(of: $0.frame) }
+            let cursor = CGEvent(source: nil)?.location ?? plan.points[0]
+            let appKitCursor = NSEvent.mouseLocation
+            cursorMask.freeze(atAppKitLocation: appKitCursor)
             let grab = Grab(
                 window: window, appKey: appKey, axWindow: resolvedAX, frame: liveFrame,
                 buttonFrame: button, screenBounds: screenBounds, targetID: targetID,
                 targetKey: targetKey, displayID: displayID, home: home,
-                cursor: CGEvent(source: nil)?.location ?? plan.points[0], source: source,
+                cursor: cursor, source: source,
                 usedCache: plan.usedCache, canDiscoverFallbacks: !plan.isGuess
             )
             if plan.isGuess {
@@ -1791,6 +1800,7 @@ final class SpaceBarController: ObservableObject {
         postMouse(.leftMouseUp, at: move.grab, source: move.source)
         CGWarpMouseCursorPosition(move.cursor)
         CGAssociateMouseAndMouseCursorPosition(1)
+        cursorMask.unfreeze()
         move.restoreHotKey?()
         isMovingWindow = false
         // The release above reaches the watchers a moment later
@@ -4538,6 +4548,211 @@ final class SpaceBarController: ObservableObject {
 private final class SpaceBarPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+}
+
+// MARK: - Workaround: Hiding synthetic cursor travel during desktop moves
+// Cause: Moving another app's window across desktops on macOS 15+ requires driving the real
+//        mouse cursor over the target window's title bar while that app is frontmost. By default,
+//        macOS ignores `CGDisplayHideCursor` from a non-frontmost process, leaving the user
+//        watching the pointer jump across the screen and back.
+// Context: Setting SkyLight's `SetsCursorInBackground` connection property (loaded dynamically via
+//          `dlsym` so a future OS change degrades gracefully to a no-op) lets us hide the real
+//          cursor during the drag while pinning a click-through `.cursorWindow`-level decoy panel
+//          at the user's original pointer position, so the cursor looks completely stationary.
+@MainActor
+private final class DesktopMoveCursorMask {
+    private static let safetyTimeout: TimeInterval = 15.0
+    private static let reassertInterval: TimeInterval = 0.016
+
+    private var state = DesktopMoveCursorMaskState()
+    private var panel: SpaceBarPanel?
+    private var imageView: NSImageView?
+    private var safetyTimer: DispatchWorkItem?
+    private var reassertTimer: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    /// Mirrors `state.isSystemCursorHidden` behind a lock so `deinit` can restore cursor visibility
+    /// without touching MainActor-isolated state.
+    private nonisolated final class HiddenFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hidden = false
+
+        func set(_ value: Bool) {
+            lock.lock()
+            hidden = value
+            lock.unlock()
+        }
+
+        func takeIfHidden() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard hidden else { return false }
+            hidden = false
+            return true
+        }
+    }
+
+    private nonisolated let hiddenFlag = HiddenFlag()
+
+    deinit {
+        if hiddenFlag.takeIfHidden() {
+            CGDisplayShowCursor(CGMainDisplayID())
+        }
+    }
+
+    func freeze(atAppKitLocation location: CGPoint) {
+        let canHide = enableBackgroundCursorControl()
+        guard state.beginFreeze(canHideInBackground: canHide) else { return }
+
+        showDecoy(atAppKitLocation: location)
+
+        let hideError = CGDisplayHideCursor(CGMainDisplayID())
+        guard hideError == .success else {
+            _ = state.endFreeze()
+            panel?.orderOut(nil)
+            return
+        }
+        hiddenFlag.set(true)
+        startReassertMonitoring()
+
+        safetyTimer?.cancel()
+        let watchdog = DispatchWorkItem { [weak self] in
+            self?.unfreeze()
+        }
+        safetyTimer = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.safetyTimeout, execute: watchdog)
+    }
+
+    func unfreeze() {
+        safetyTimer?.cancel()
+        safetyTimer = nil
+        stopReassertMonitoring()
+        if state.endFreeze() {
+            hiddenFlag.set(false)
+            CGDisplayShowCursor(CGMainDisplayID())
+        }
+        panel?.orderOut(nil)
+    }
+
+    /// Reclaims hidden cursor ownership when WindowServer resets cursor visibility on a Space
+    /// transition or frontmost app change ("Taking cursor environment"), using a strictly balanced
+    /// show+hide pair so our net hide count stays at 1.
+    private func reassertHiddenIfNeeded() {
+        guard state.shouldReassertHidden(systemCursorVisible: isSystemCursorVisible()) else { return }
+        guard enableBackgroundCursorControl() else { return }
+        _ = CGDisplayShowCursor(CGMainDisplayID())
+        _ = CGDisplayHideCursor(CGMainDisplayID())
+        panel?.orderFrontRegardless()
+    }
+
+    private func startReassertMonitoring() {
+        stopReassertMonitoring()
+        let center = NSWorkspace.shared.notificationCenter
+        let names: [NSNotification.Name] = [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didActivateApplicationNotification
+        ]
+        workspaceObservers = names.map { name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.reassertHiddenIfNeeded()
+                }
+            }
+        }
+        let timer = Timer(timeInterval: Self.reassertInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reassertHiddenIfNeeded()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        reassertTimer = timer
+    }
+
+    private func stopReassertMonitoring() {
+        reassertTimer?.invalidate()
+        reassertTimer = nil
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private static let setConnectionPropertyFn: SpaceBarSetConnectionPropertyFn? = {
+        guard let sym = dlsym(spaceBarSkyLight, "CGSSetConnectionProperty") else { return nil }
+        return unsafeBitCast(sym, to: SpaceBarSetConnectionPropertyFn.self)
+    }()
+
+    private static let cursorIsVisibleFn: SpaceBarCursorIsVisibleFn? = {
+        let sym = dlsym(spaceBarSkyLight, "CGCursorIsVisible")
+            ?? dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY)
+                .flatMap { dlsym($0, "CGCursorIsVisible") }
+        guard let sym else { return nil }
+        return unsafeBitCast(sym, to: SpaceBarCursorIsVisibleFn.self)
+    }()
+
+    private func isSystemCursorVisible() -> Bool {
+        guard let fn = Self.cursorIsVisibleFn else { return false }
+        return fn() != 0
+    }
+
+    private func enableBackgroundCursorControl() -> Bool {
+        guard let setProperty = Self.setConnectionPropertyFn else { return false }
+        let connection = SpaceBarMainConnectionID()
+        let status = setProperty(connection, connection, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+        return status == 0
+    }
+
+    private func showDecoy(atAppKitLocation location: CGPoint) {
+        let systemCursor = NSCursor.currentSystem.flatMap {
+            $0.image.size.width > 0 && $0.image.size.height > 0 ? $0 : nil
+        }
+        let cursor = systemCursor ?? NSCursor.arrow
+        let rawScale = (UserDefaults(suiteName: "com.apple.universalaccess")?
+            .object(forKey: "mouseDriverCursorSize") as? NSNumber)?.doubleValue ?? 1.0
+        guard let frame = DesktopMoveGrabPlanner.decoyCursorPanelFrame(
+            appKitMouseLocation: location,
+            imageSize: cursor.image.size,
+            hotSpot: cursor.hotSpot,
+            scale: CGFloat(rawScale)
+        ) else { return }
+
+        let decoy = ensurePanel()
+        imageView?.image = cursor.image
+        imageView?.frame = NSRect(origin: .zero, size: frame.size)
+        decoy.setFrame(frame, display: true)
+        decoy.orderFrontRegardless()
+    }
+
+    private func ensurePanel() -> SpaceBarPanel {
+        if let panel { return panel }
+        let decoy = SpaceBarPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 28, height: 40),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        decoy.isFloatingPanel = true
+        decoy.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.cursorWindow)))
+        decoy.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        decoy.isOpaque = false
+        decoy.backgroundColor = .clear
+        decoy.hasShadow = false
+        decoy.ignoresMouseEvents = true
+        decoy.hidesOnDeactivate = false
+        decoy.becomesKeyOnlyIfNeeded = false
+        decoy.animationBehavior = .none
+        decoy.isMovable = false
+
+        let view = NSImageView(frame: NSRect(x: 0, y: 0, width: 28, height: 40))
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.autoresizingMask = [.width, .height]
+        decoy.contentView = view
+
+        panel = decoy
+        imageView = view
+        return decoy
+    }
 }
 
 /// SwiftUI has no right-click gesture, so the pill catches it here.
