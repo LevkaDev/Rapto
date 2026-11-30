@@ -758,12 +758,35 @@ nonisolated enum DesktopMoveGrabPlanner {
         return !isOnTop || waitingForWake
     }
 
+    /// Offsets (points) and elapsed times (seconds) for the follow-detection drag stages used by
+    /// `pressAndCarry` / `waitForFollow`:
+    /// - Stage 0 (`0.00 s`, `5 pt`): small nudge that native macOS windows follow immediately.
+    /// - Stage 1 (`0.12 s`, `14 pt`): wider drag past the ~8–12 pt threshold of Catalyst/Electron apps.
+    /// - Stage 2 (`0.24 s`, `8 pt`): gentle 6 pt return nudge so an app that finishes waking from
+    ///   App Nap and registers its WindowServer drag after stage 1 still receives >= 4 pt of drag
+    ///   motion relative to both the grab origin and stage 1 while staying inside the 18 pt restore cap.
+    static let followStageOffsets: [CGFloat] = [5, 14, 8]
+    static let followStageDelays: [TimeInterval] = [0, 0.12, 0.24]
+
+    /// Next follow-drag stage index due at `elapsed`, or `nil` when no escalation is due yet.
+    static func nextFollowStage(elapsed: TimeInterval, currentStage: Int) -> Int? {
+        let next = currentStage + 1
+        guard next < followStageDelays.count,
+              next < followStageOffsets.count,
+              elapsed >= followStageDelays[next] else {
+            return nil
+        }
+        return next
+    }
+
     /// Next action when a primary or cached title-bar grab spot did not move the window within the probe wait.
     enum CachedGrabMissAction: Equatable, Sendable {
         /// Retry the same proven spot once after a brief wake pause (app may be waking from App Nap / sleep).
         case retryCachedSpot
-        /// The cached spot genuinely stopped working; evict it from memory and probe fallback spots.
-        case invalidateAndProbeFallbacks
+        /// After the wake retry, trust the proven cached spot and try carrying directly without
+        /// releasing the drag or visibly jumping across fallback spots; if the carry itself fails,
+        /// `rememberFailedCarry` will invalidate and reject the spot.
+        case carryCachedSpot
         /// The spot was not from cache; probe fallback spots without touching cached memory.
         case probeFallbacks
     }
@@ -773,7 +796,7 @@ nonisolated enum DesktopMoveGrabPlanner {
         alreadyRetriedCache: Bool
     ) -> CachedGrabMissAction {
         guard usedCache else { return .probeFallbacks }
-        return alreadyRetriedCache ? .invalidateAndProbeFallbacks : .retryCachedSpot
+        return alreadyRetriedCache ? .carryCachedSpot : .retryCachedSpot
     }
 
     // MARK: - Passive Learning From User Window Drags

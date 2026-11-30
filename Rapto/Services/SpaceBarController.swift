@@ -1384,12 +1384,13 @@ final class SpaceBarController: ObservableObject {
 
     // MARK: - Workaround: A window that starts following the mouse late or needs a longer drag
     // Cause: macOS carries a window to the next desktop only once its drag has begun. Some
-    //        apps (Hark) begin a few hundred milliseconds after the press, while Catalyst and
-    //        Electron apps (WhatsApp) ignore a 5 pt drag until the pointer moves ~10–14 pt.
-    // Context: After the press we drag 5 pt, escalate to 14 pt if the window has not moved
-    //          within `escalateWait`, and wait up to `followWaitWithFallbacks` (or `followWait`
-    //          on last resort) checking both Core Graphics and Accessibility positions.
-    private static let escalateWait: TimeInterval = 0.12
+    //        apps wake from App Nap and register their drag ~200–250 ms after the press, while
+    //        Catalyst and Electron apps (WhatsApp) ignore a 5 pt drag until the pointer moves ~10–14 pt.
+    // Context: After the press we follow `DesktopMoveGrabPlanner.followStageOffsets` (`5 pt` at 0 s,
+    //          `14 pt` at 0.12 s, then a `6 pt` return nudge to `8 pt` at 0.24 s so late-waking apps
+    //          still see drag motion after registering with WindowServer) and wait up to
+    //          `followWaitWithFallbacks` (or `followWait` on last resort) checking both Core Graphics
+    //          and Accessibility positions.
     private static let followWaitWithFallbacks: TimeInterval = 0.36
     private static let followWait: TimeInterval = 0.45
     private static let followPoll: TimeInterval = 0.03
@@ -1399,7 +1400,9 @@ final class SpaceBarController: ObservableObject {
     private func pressAndCarry(from point: CGPoint, grab: Grab) {
         let before = originSnapshot(for: grab)
         press(at: point, grab: grab)
-        let target = DesktopMoveGrabPlanner.probeDragTarget(from: point, windowFrame: grab.frame, offset: Self.probeOffsets[0])
+        let target = DesktopMoveGrabPlanner.probeDragTarget(
+            from: point, windowFrame: grab.frame, offset: DesktopMoveGrabPlanner.followStageOffsets[0]
+        )
         postMouse(.leftMouseDragged, at: target, source: grab.source)
         waitForFollow(from: point, grab: grab, before: before, started: Date(), stage: 0)
     }
@@ -1409,10 +1412,11 @@ final class SpaceBarController: ObservableObject {
             guard let self else { return }
             let waited = Date().timeIntervalSince(started)
             let now = self.originSnapshot(for: grab)
+            let stageOffset = DesktopMoveGrabPlanner.followStageOffsets[stage]
             let followed = DesktopMoveGrabPlanner.didWindowFollow(
                 beforeAX: before.ax, nowAX: now.ax,
                 beforeCG: before.cg, nowCG: now.cg,
-                dragOffset: Self.probeOffsets[stage]
+                dragOffset: stageOffset
             )
             if followed {
                 logger.notice("Move: window follows after \(String(format: "%.2f", waited), privacy: .public)s (stage \(stage))")
@@ -1422,16 +1426,27 @@ final class SpaceBarController: ObservableObject {
                 self.carry(from: point, grab: confirmed)
                 return
             }
-            if stage == 0, waited >= Self.escalateWait, Self.probeOffsets.count > 1 {
-                let target = DesktopMoveGrabPlanner.probeDragTarget(from: point, windowFrame: grab.frame, offset: Self.probeOffsets[1])
+            if let nextStage = DesktopMoveGrabPlanner.nextFollowStage(elapsed: waited, currentStage: stage) {
+                let target = DesktopMoveGrabPlanner.probeDragTarget(
+                    from: point, windowFrame: grab.frame, offset: DesktopMoveGrabPlanner.followStageOffsets[nextStage]
+                )
                 self.postMouse(.leftMouseDragged, at: target, source: grab.source)
-                self.waitForFollow(from: point, grab: grab, before: before, started: started, stage: 1)
+                self.waitForFollow(from: point, grab: grab, before: before, started: started, stage: nextStage)
                 return
             }
             let maxWait = grab.canDiscoverFallbacks ? Self.followWaitWithFallbacks : Self.followWait
             if waited >= maxWait {
                 logger.notice("Move: no move seen after \(String(format: "%.2f", waited), privacy: .public)s")
                 if grab.canDiscoverFallbacks {
+                    let action = DesktopMoveGrabPlanner.actionAfterGrabMiss(
+                        usedCache: grab.usedCache,
+                        alreadyRetriedCache: grab.retriedCachedSpot
+                    )
+                    if action == .carryCachedSpot {
+                        logger.notice("Move: trusting cached grab spot for \(grab.appKey, privacy: .public), carrying directly")
+                        self.carry(from: point, grab: grab)
+                        return
+                    }
                     self.tryFallbacks(after: point, before: before, grab: grab)
                     return
                 }
@@ -1487,10 +1502,12 @@ final class SpaceBarController: ObservableObject {
                         self?.pressAndCarry(from: point, grab: retry)
                     }
                     return
-                case .invalidateAndProbeFallbacks:
-                    logger.notice("Move: invalidating cached grab spot for \(grab.appKey, privacy: .public)")
-                    self.grabMemory.invalidate(for: grab.appKey)
-                    self.persistGrabMemory()
+                case .carryCachedSpot:
+                    logger.notice("Move: trusting cached grab spot for \(grab.appKey, privacy: .public), carrying directly")
+                    var next = grab
+                    next.canDiscoverFallbacks = false
+                    self.pressAndCarry(from: point, grab: next)
+                    return
                 case .probeFallbacks:
                     break
                 }
