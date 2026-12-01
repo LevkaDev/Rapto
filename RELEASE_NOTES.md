@@ -9,7 +9,7 @@
 - 
 
 ### Fixes
-- 
+- Moving a window between desktops after the app has been idle in the background is now smoother and more reliable.
 
 ---
 

@@ -749,7 +749,7 @@ struct DesktopMoveGrabTests {
         #expect(memory.persistedSnapshot().count <= DesktopMoveGrabMemory.maxPersistedApps)
     }
 
-    @Test("actionAfterGrabMiss retries a cached spot once after wake before invalidating and probing fallbacks")
+    @Test("actionAfterGrabMiss retries a cached spot once after wake, then carries directly instead of probing fallbacks")
     func actionAfterGrabMissRetriesCachedSpotOnce() {
         #expect(
             DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: true, alreadyRetriedCache: false)
@@ -757,7 +757,7 @@ struct DesktopMoveGrabTests {
         )
         #expect(
             DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: true, alreadyRetriedCache: true)
-                == .invalidateAndProbeFallbacks
+                == .carryCachedSpot
         )
         #expect(
             DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: false, alreadyRetriedCache: false)
@@ -767,6 +767,45 @@ struct DesktopMoveGrabTests {
             DesktopMoveGrabPlanner.actionAfterGrabMiss(usedCache: false, alreadyRetriedCache: true)
                 == .probeFallbacks
         )
+    }
+
+    @Test("follow-stage schedule adds a late wake nudge at 0.24 s within the probe-shift restore cap")
+    func followStagesIncludeLateWakeNudgeWithinProbeShiftBudget() {
+        let offsets = DesktopMoveGrabPlanner.followStageOffsets
+        let delays = DesktopMoveGrabPlanner.followStageDelays
+        #expect(offsets.count == 3)
+        #expect(delays.count == 3)
+        #expect(offsets[0] == 5)
+        #expect(offsets[1] == 14)
+        #expect(offsets[2] == 8)
+
+        #expect(DesktopMoveGrabPlanner.nextFollowStage(elapsed: 0.06, currentStage: 0) == nil)
+        #expect(DesktopMoveGrabPlanner.nextFollowStage(elapsed: 0.12, currentStage: 0) == 1)
+        #expect(DesktopMoveGrabPlanner.nextFollowStage(elapsed: 0.18, currentStage: 1) == nil)
+        #expect(DesktopMoveGrabPlanner.nextFollowStage(elapsed: 0.24, currentStage: 1) == 2)
+        #expect(DesktopMoveGrabPlanner.nextFollowStage(elapsed: 0.30, currentStage: 2) == nil)
+
+        // Stage 2 must move >= 4 pt from both the grab origin and stage 1 so late-waking apps
+        // pass didWindowFollow regardless of whether they anchored at mouseDown or at wake time.
+        let origin = CGPoint(x: 100, y: 34)
+        let fromOriginDelta = abs(offsets[2])
+        let fromStageOneDelta = abs(offsets[2] - offsets[1])
+        #expect(fromOriginDelta >= 4)
+        #expect(fromStageOneDelta >= 4)
+        #expect(DesktopMoveGrabPlanner.didWindowFollow(
+            beforeAX: origin, nowAX: CGPoint(x: origin.x + fromOriginDelta, y: origin.y + fromOriginDelta),
+            beforeCG: nil, nowCG: nil,
+            dragOffset: offsets[2]
+        ))
+        #expect(DesktopMoveGrabPlanner.didWindowFollow(
+            beforeAX: origin, nowAX: CGPoint(x: origin.x - fromStageOneDelta, y: origin.y - fromStageOneDelta),
+            beforeCG: nil, nowCG: nil,
+            dragOffset: offsets[2]
+        ))
+        // Every stage offset stays safely inside the undoProbeShift cap
+        for offset in offsets {
+            #expect(SpaceBarController.isProbeShift(from: origin, to: CGPoint(x: origin.x + offset, y: origin.y + offset)))
+        }
     }
 
     @Test("isEligibleUserDragStart accepts interior title-bar clicks and excludes resize borders and content")
