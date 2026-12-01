@@ -670,6 +670,7 @@ final class SpaceBarController: ObservableObject {
     private let dragHint = SpaceBarHint()
 
     private struct ActiveGlyphDrag: Equatable {
+        let pid: pid_t
         let sourceSpaceID: UInt64
         var targetSpaceID: UInt64?
         let displayID: String
@@ -715,12 +716,29 @@ final class SpaceBarController: ObservableObject {
 
     // MARK: - Live Glyph Drag Hint
 
-    func updateGlyphDrag(sourceSpaceID: UInt64, targetSpaceID: UInt64?, displayID: String) {
+    func updateGlyphDrag(
+        pid: pid_t = 0,
+        sourceSpaceID: UInt64,
+        targetSpaceID: UInt64?,
+        displayID: String
+    ) {
+        let shouldPreWake = DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: activeGlyphDrag?.pid,
+            draggedPID: pid,
+            ownPID: ProcessInfo.processInfo.processIdentifier,
+            isNotResponding: AppResponsiveness.shared.notRespondingPIDs.contains(pid)
+        )
         activeGlyphDrag = ActiveGlyphDrag(
+            pid: pid,
             sourceSpaceID: sourceSpaceID,
             targetSpaceID: targetSpaceID,
             displayID: displayID
         )
+        if shouldPreWake {
+            // Wake an App-Napped app once at drag start (while the hand travels across the bar),
+            // including windows buried in a group on the current desktop where no Space switch runs.
+            preWakeApp(pid: pid)
+        }
         installDragHintMonitorsIfNeeded()
         refreshDragHint()
     }
@@ -1107,9 +1125,13 @@ final class SpaceBarController: ObservableObject {
     }
 
     /// Sends a lightweight off-main-thread Accessibility ping to wake an App-Napped process while
-    /// macOS switches to its desktop, adding zero latency to already-awake apps.
+    /// the user drags its glyph in the Desktops Bar or macOS switches to its desktop, adding zero
+    /// latency to already-awake apps.
     private func preWakeApp(pid: pid_t) {
-        guard !AppResponsiveness.shared.notRespondingPIDs.contains(pid) else { return }
+        guard pid > 0,
+              pid != ProcessInfo.processInfo.processIdentifier,
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+              !AppResponsiveness.shared.notRespondingPIDs.contains(pid) else { return }
         let timeout = Self.wakeAXTimeout
         DispatchQueue.global(qos: .userInitiated).async {
             let application = AXUIElementCreateApplication(pid)

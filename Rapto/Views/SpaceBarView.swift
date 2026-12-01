@@ -328,6 +328,7 @@ struct SpaceBarView: View {
                             targetID: targetID
                         )
                         controller.updateGlyphDrag(
+                            pid: glyph.pid,
                             sourceSpaceID: space.id,
                             targetSpaceID: targetID,
                             displayID: displayID

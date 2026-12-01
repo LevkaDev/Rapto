@@ -991,6 +991,45 @@ struct DesktopMoveGrabTests {
         #expect(memory.rejectedPoints(for: "com.custom.app", in: frame, buttonFrame: buttons).isEmpty)
     }
 
+    // MARK: - Drag-start app pre-wake
+
+    @Test("shouldPreWakeDraggedApp fires once per drag and skips invalid, own, and unresponsive PIDs")
+    func preWakeDraggedAppFiresOncePerDragAndSkipsInvalidTargets() {
+        let ownPID: pid_t = 4242
+
+        // First drag frame wakes the target app
+        #expect(DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: nil, draggedPID: 501, ownPID: ownPID, isNotResponding: false
+        ))
+
+        // Subsequent drag frames for the same app do not spam Accessibility pings
+        #expect(!DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: 501, draggedPID: 501, ownPID: ownPID, isNotResponding: false
+        ))
+
+        // Dragging a different app (or starting a fresh drag after previousDraggedPID resets to nil) wakes again
+        #expect(DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: 501, draggedPID: 502, ownPID: ownPID, isNotResponding: false
+        ))
+        #expect(DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: nil, draggedPID: 501, ownPID: ownPID, isNotResponding: false
+        ))
+
+        // Invalid PIDs, Rapto's own PID, and confirmed unresponsive apps are always skipped
+        #expect(!DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: nil, draggedPID: 0, ownPID: ownPID, isNotResponding: false
+        ))
+        #expect(!DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: nil, draggedPID: -1, ownPID: ownPID, isNotResponding: false
+        ))
+        #expect(!DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: nil, draggedPID: ownPID, ownPID: ownPID, isNotResponding: false
+        ))
+        #expect(!DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
+            previousDraggedPID: nil, draggedPID: 501, ownPID: ownPID, isNotResponding: true
+        ))
+    }
+
     // MARK: - Frozen decoy cursor masking during desktop moves
 
     @Test("decoyCursorPanelFrame aligns top-left cursor hotSpot with AppKit mouse location across pointer scales")
