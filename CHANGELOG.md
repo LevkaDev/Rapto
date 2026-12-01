@@ -11,6 +11,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ## [Unreleased]
 
 ### Improved
+- Pre-woke the dragged app once off the main thread as soon as a Desktops Bar glyph drag begins (`SpaceBarView` → `SpaceBarController.updateGlyphDrag` gated by `DesktopMoveGrabPlanner.shouldPreWakeDraggedApp`, skipping invalid, own, and unresponsive PIDs), giving App-Napped apps — including windows buried in a slot group on the current desktop — the full bar-drag duration to wake before drop.
 - Masked synthetic pointer movement during desktop moves with `DesktopMoveCursorMask`: loads SkyLight's `CGSSetConnectionProperty` (`SetsCursorInBackground`) dynamically via `dlsym` (degrading gracefully if unavailable), pairs balanced `CGDisplayHideCursor` / `CGDisplayShowCursor` transitions (`DesktopMoveCursorMaskState`) with a click-through `.cursorWindow`-level decoy `SpaceBarPanel` aligned to `NSEvent.mouseLocation` via `DesktopMoveGrabPlanner.decoyCursorPanelFrame` (honoring Accessibility `mouseDriverCursorSize`), re-asserts the hidden cursor with a balanced show+hide pair if WindowServer reclaims cursor ownership during a Space switch, and guarantees restoration on release, abort, deinit, and a 15 s safety watchdog.
 
 ### Fixed

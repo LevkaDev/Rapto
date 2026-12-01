@@ -902,6 +902,22 @@ nonisolated enum DesktopMoveGrabPlanner {
 
     static let learnedConfirmationDetail = "You can now move it between desktops"
 
+    // MARK: - Drag-Start App Pre-Wake
+
+    /// Whether starting or updating a Desktops Bar glyph drag should fire a single off-main-thread
+    /// Accessibility wake ping for `draggedPID`. Fires once per drag (when the dragged PID changes
+    /// from `nil` or a different app), giving an App-Napped process — including one buried in a
+    /// slot group on the current desktop — the full bar-drag duration to wake before drop.
+    static func shouldPreWakeDraggedApp(
+        previousDraggedPID: pid_t?,
+        draggedPID: pid_t,
+        ownPID: pid_t,
+        isNotResponding: Bool
+    ) -> Bool {
+        guard draggedPID > 0, draggedPID != ownPID, !isNotResponding else { return false }
+        return previousDraggedPID != draggedPID
+    }
+
     // MARK: - Frozen Decoy Cursor Masking
 
     /// Computes the AppKit screen frame for a click-through decoy cursor panel so the cursor's
