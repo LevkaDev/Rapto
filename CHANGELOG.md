@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Improved
+- Masked synthetic pointer movement during desktop moves with `DesktopMoveCursorMask`: loads SkyLight's `CGSSetConnectionProperty` (`SetsCursorInBackground`) dynamically via `dlsym` (degrading gracefully if unavailable), pairs balanced `CGDisplayHideCursor` / `CGDisplayShowCursor` transitions (`DesktopMoveCursorMaskState`) with a click-through `.cursorWindow`-level decoy `SpaceBarPanel` aligned to `NSEvent.mouseLocation` via `DesktopMoveGrabPlanner.decoyCursorPanelFrame` (honoring Accessibility `mouseDriverCursorSize`), re-asserts the hidden cursor with a balanced show+hide pair if WindowServer reclaims cursor ownership during a Space switch, and guarantees restoration on release, abort, deinit, and a 15 s safety watchdog.
+
 ### Fixed
 - Prevented unnecessary fallback title-bar probing when moving an already-cached app that wakes slowly from App Nap (such as Spotify): `DesktopMoveGrabPlanner.followStageOffsets` / `followStageDelays` / `nextFollowStage` adds a third 0.24 s return nudge (`8 pt`, a 6 pt delta from the 14 pt stage 1 within the 18 pt `isProbeShift` restore cap) so apps that register their WindowServer drag after 0.12 s still receive drag motion during `waitForFollow`, and `DesktopMoveGrabPlanner.actionAfterGrabMiss` now returns `.carryCachedSpot` after the wake retry so `SpaceBarController.waitForFollow` attempts `carry` directly from the proven cached anchor instead of invalidating it and visibly probing 8 fallback spots (with `rememberFailedCarry` still invalidating and rejecting the anchor if the carry fails).
 

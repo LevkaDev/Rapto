@@ -6,7 +6,7 @@
 - 
 
 ### Improvements
-- 
+- The mouse pointer now stays calmly in place while Rapto moves a window to another desktop.
 
 ### Fixes
 - Moving a window between desktops after the app has been idle in the background is now smoother and more reliable.
