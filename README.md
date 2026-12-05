@@ -21,8 +21,17 @@
 </p>
 
 Rapto is free and open source, with no trial, subscription or license key. Most people should simply
-[download the app](https://rapto.app/download); this repository is for those who want to
-read the code, build it themselves or contribute.
+[download the app](https://rapto.app/download) or install it with Homebrew; this repository is for
+those who want to read the code, build it themselves or contribute.
+
+## Install
+
+- **Direct download:** [rapto.app/download](https://rapto.app/download) or [GitHub Releases](https://github.com/LevkaDev/Rapto/releases/latest).
+- **Homebrew:**
+
+```bash
+brew install --cask levkadev/tap/rapto
+```
 
 ## Features
 
