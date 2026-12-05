@@ -203,7 +203,9 @@ Releases are made from `main` on the maintainer's Mac and only when the maintain
    `CHANGELOG.md` heading `## [Unreleased]` renamed to `## [X.Y] - YYYY-MM-DD` with a fresh
    `[Unreleased]` above it) as `Release X.Y`, tag it `vX.Y` and push `main` with the tag.
    The source of every published build must be on GitHub; the release is not finished
-   before this push.
+   before this push. Then run `./release.sh --publish-public` to publish the DMG release
+   on `LevkaDev/Rapto` (attached to tag `vX.Y`) and update & push `Casks/rapto.rb` in
+   `../homebrew-tap` (`LevkaDev/homebrew-tap`).
 4. Check that the website (`../rapto-landing`) still matches the app: pages that describe
    changed behaviour, settings or shortcuts, and new features without docs. Change nothing;
    show the maintainer what is out of date with the exact proposed text. Edit, commit and

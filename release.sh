@@ -21,6 +21,7 @@ APP_PATH="$BUILD_DIR/$APP_NAME.app"
 DMG_PATH="$BUILD_DIR/$APP_NAME.dmg"
 RELEASE_NOTES_FILE="$PROJECT_DIR/RELEASE_NOTES.md"
 LANDING_REPO="${LANDING_REPO:-$PROJECT_DIR/../rapto-landing}"
+HOMEBREW_TAP_REPO="${HOMEBREW_TAP_REPO:-$PROJECT_DIR/../homebrew-tap}"
 
 # Sparkle
 SPARKLE_BIN=""
@@ -28,6 +29,7 @@ SPARKLE_PRIVATE_KEY_PATH="${SPARKLE_PRIVATE_KEY_PATH:-}"
 
 # GitHub
 GITHUB_REPO="${GITHUB_REPO:-LevkaDev/rapto-releases}"
+SOURCE_GITHUB_REPO="${SOURCE_GITHUB_REPO:-LevkaDev/Rapto}"
 DMG_BASE_URL="https://github.com/$GITHUB_REPO/releases/download"
 APPCAST_URL="https://raw.githubusercontent.com/$GITHUB_REPO/main/appcast.xml"
 
@@ -194,8 +196,12 @@ extract_release_notes() {
   local notes=""
   
   if [ -f "$RELEASE_NOTES_FILE" ]; then
-    # Extract first version block (between "## Version" and "---")
-    notes="$(awk '/^## Version/{if(found)exit; found=1; next} found && /^(## |---)/{exit} found{print}' "$RELEASE_NOTES_FILE")"
+    # Match the requested version block first so --publish-public still finds it after
+    # release.sh has already added an empty block for the next version at the top.
+    notes="$(awk -v ver="$version" '$0 == "## Version " ver {found=1; next} found && /^(## |---)/{exit} found{print}' "$RELEASE_NOTES_FILE")"
+    if [ -z "$notes" ]; then
+      notes="$(awk '/^## Version/{if(found)exit; found=1; next} found && /^(## |---)/{exit} found{print}' "$RELEASE_NOTES_FILE")"
+    fi
   fi
   
   # Drop empty bullets and the sections left without items, so an unfilled part of the
@@ -408,14 +414,80 @@ push_to_github() {
   git push origin main
 }
 
+publish_source_release() {
+  local version="$1"
+  local release_notes="$2"
+  local tag="v$version"
+
+  # Ensure the tag already exists on the source repo so GitHub never tags an older commit
+  if ! git -C "$PROJECT_DIR" ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+    die "Tag $tag is not pushed to $SOURCE_GITHUB_REPO yet. Commit Release $version, tag $tag, and push main + $tag first."
+  fi
+
+  info "🚀 Publishing GitHub Release $tag on $SOURCE_GITHUB_REPO..."
+  local notes_file="/tmp/release_notes_source_$version.md"
+  echo "$release_notes" > "$notes_file"
+
+  if gh release view "$tag" --repo "$SOURCE_GITHUB_REPO" >/dev/null 2>&1; then
+    info "⚠️  Release $tag already exists on $SOURCE_GITHUB_REPO - replacing DMG and notes..."
+    gh release upload "$tag" --repo "$SOURCE_GITHUB_REPO" --clobber "$DMG_PATH#Rapto.dmg"
+    gh release edit "$tag" --repo "$SOURCE_GITHUB_REPO" --notes-file "$notes_file"
+  else
+    gh release create "$tag" \
+      --repo "$SOURCE_GITHUB_REPO" \
+      --title "Rapto $version" \
+      --notes-file "$notes_file" \
+      "$DMG_PATH#Rapto.dmg"
+  fi
+
+  rm -f "$notes_file"
+  success "Source GitHub Release ready: https://github.com/$SOURCE_GITHUB_REPO/releases/tag/$tag"
+}
+
+update_homebrew_cask() {
+  local version="$1"
+  local cask_path="$HOMEBREW_TAP_REPO/Casks/rapto.rb"
+
+  if [ ! -f "$cask_path" ]; then
+    die "Homebrew cask not found: $cask_path (set HOMEBREW_TAP_REPO in release.local.env)"
+  fi
+
+  local sha256
+  sha256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+  [ -n "$sha256" ] || die "Could not compute sha256 for $DMG_PATH"
+
+  info "🍺 Updating Homebrew cask ($version, sha256 ${sha256:0:12}...)..."
+  /usr/bin/python3 - "$cask_path" "$version" "$sha256" << 'PYSCRIPT'
+import re, sys
+path, version, sha256 = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r") as f:
+    content = f.read()
+updated, n_ver = re.subn(r'^(\s*version\s+)"[^"]+"', rf'\1"{version}"', content, count=1, flags=re.MULTILINE)
+updated, n_sha = re.subn(r'^(\s*sha256\s+)"[^"]+"', rf'\1"{sha256}"', updated, count=1, flags=re.MULTILINE)
+if n_ver != 1 or n_sha != 1:
+    sys.exit(f"Failed to update version/sha256 in {path}")
+with open(path, "w") as f:
+    f.write(updated)
+PYSCRIPT
+
+  cd "$HOMEBREW_TAP_REPO"
+  git add Casks/rapto.rb
+  git commit -m "Update Rapto to $version" || true
+  git pull --rebase origin main
+  git push origin main
+  success "Homebrew tap updated: $HOMEBREW_TAP_REPO"
+}
+
 show_help() {
   cat << EOF
 Usage: $0 [options]
 
 Options:
-  --notes "TEXT"    Specify release notes manually
-  --dry-run         Show what will be done
-  -h, --help        Help
+  --notes "TEXT"      Specify release notes manually
+  --publish-public    Publish the DMG release to $SOURCE_GITHUB_REPO and update Homebrew tap
+                      (run after pushing Release X.Y and tag vX.Y)
+  --dry-run           Show what will be done
+  -h, --help          Help
 
 Before running, execute: ./build.sh
 
@@ -423,18 +495,21 @@ The script will:
   1. Staple the notarization to the DMG
   2. Sign with EdDSA for Sparkle
   3. Update appcast.xml
-  4. Push to GitHub releases
+  4. Push to GitHub releases ($GITHUB_REPO)
+  5. With --publish-public: publish $SOURCE_GITHUB_REPO release and push Homebrew tap
 EOF
 }
 
 # === MAIN ===
 
 DRY_RUN=false
+PUBLISH_PUBLIC=false
 MANUAL_NOTES=""
 
 while [[ $# -gt 0 ]]; do
   case $1 in
     --notes) MANUAL_NOTES="$2"; shift 2 ;;
+    --publish-public) PUBLISH_PUBLIC=true; shift ;;
     --dry-run) DRY_RUN=true; shift ;;
     -h|--help) show_help; exit 0 ;;
     *) die "Unknown argument: $1" ;;
@@ -450,7 +525,9 @@ gh auth status >/dev/null 2>&1 || die "GitHub CLI is not authenticated. Run: gh 
 [ -f "$DMG_PATH" ] || die "DMG not found: $DMG_PATH. Run build.sh first"
 [ -d "$APP_PATH" ] || die "App not found: $APP_PATH. Run build.sh first"
 
-find_sparkle_tools
+if [ "$PUBLISH_PUBLIC" = false ]; then
+  find_sparkle_tools
+fi
 
 VERSION="$(get_app_version)"
 BUILD="$(get_app_build)"
@@ -459,8 +536,11 @@ MIN_OS="$(get_min_system_version)"
 info "Version: $VERSION (build $BUILD)"
 info "Minimum macOS: $MIN_OS"
 
-# Sync the version in RELEASE_NOTES.md with the app version
-sync_release_notes_version "$VERSION"
+# Sync the version in RELEASE_NOTES.md with the app version (skipped on --publish-public,
+# which runs after release.sh has already added the empty block for the next version).
+if [ "$PUBLISH_PUBLIC" = false ]; then
+  sync_release_notes_version "$VERSION"
+fi
 
 # Release notes
 if [ -n "$MANUAL_NOTES" ]; then
@@ -505,6 +585,16 @@ if check_empty_notes "$RELEASE_NOTES"; then
   echo ""
 fi
 
+if [ "$PUBLISH_PUBLIC" = true ]; then
+  if [ "$DRY_RUN" = true ]; then
+    info "[DRY RUN] Will publish v$VERSION to $SOURCE_GITHUB_REPO and update $HOMEBREW_TAP_REPO/Casks/rapto.rb"
+    exit 0
+  fi
+  publish_source_release "$VERSION" "$RELEASE_NOTES"
+  update_homebrew_cask "$VERSION"
+  exit 0
+fi
+
 if [ "$DRY_RUN" = true ]; then
   info "[DRY RUN] Will do: staple → Sparkle signature → appcast → GitHub"
   exit 0
@@ -537,3 +627,6 @@ echo "  DMG: $DMG_BASE_URL/v$VERSION/Rapto.dmg"
 echo "  Latest: https://github.com/$GITHUB_REPO/releases/latest/download/Rapto.dmg"
 echo "  Appcast: $APPCAST_URL"
 echo "  GitHub: https://github.com/$GITHUB_REPO/releases/tag/v$VERSION"
+echo ""
+echo "Next step (after committing Release $VERSION and pushing tag v$VERSION):"
+echo "  ./release.sh --publish-public"
