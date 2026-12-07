@@ -315,6 +315,8 @@ extension AppState {
         defaults.removeObject(forKey: "hintKeyUses")
         showsHints = true
         oneTimeHints.reset()
+        autoRearrangeSpacesDetector.resetPopupCount()
+        separateSpacesNoticePolicy.resetPopupCount()
         NotificationCenter.default.post(name: .raptoHintsDidReset, object: nil)
         debugLog("AppState", " Reset shown hints and key usage counters")
     }

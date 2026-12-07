@@ -52,6 +52,8 @@ final class MissionControlWatcher {
     static let shared = MissionControlWatcher()
 
     private(set) var isOpen = false
+    /// When Mission Control most recently closed, used to ignore manual desktop reordering right after exit.
+    private(set) var lastClosedAt: Date?
     private var sentinel: NSPanel?
     private var occlusionObserver: NSObjectProtocol?
 
@@ -96,6 +98,9 @@ final class MissionControlWatcher {
         let hidden = !sentinel.occlusionState.contains(.visible)
         guard hidden != isOpen else { return }
         isOpen = hidden
+        if !hidden {
+            lastClosedAt = Date()
+        }
         debugLog("MissionControl", hidden ? "Mission Control opened" : "Mission Control closed")
         NotificationCenter.default.post(name: hidden ? .missionControlDidOpen : .missionControlDidClose, object: nil)
     }

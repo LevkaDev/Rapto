@@ -758,6 +758,12 @@ class AppState: ObservableObject {
 
     /// Menu-bar pill listing macOS desktops and the apps open on each one
     let spaceBarController: SpaceBarController
+    /// Detects when macOS itself reorders desktops while "Automatically rearrange Spaces" is enabled.
+    let autoRearrangeSpacesDetector = MacOSAutoRearrangeSpacesDetector()
+    /// Throttles the multi-display warning when "Displays have separate Spaces" is turned off.
+    let separateSpacesNoticePolicy = MacOSSeparateSpacesNoticePolicy()
+    /// Interactive floating notice for conflicting macOS Spaces settings.
+    let spacesNotice = MacOSSpacesNotice()
     /// Tracks window focus frequency/recency so Window Flow puts frequent windows first
     let windowUsageTracker: WindowUsageTracker
     lazy var windowSwitcher = WindowSwitcherController(spaceBar: spaceBarController)
@@ -1203,6 +1209,24 @@ class AppState: ObservableObject {
         spaceBarController.onWindowFlowClicked = { [weak self] displayID in
             self?.windowFlow.toggle(onDisplayID: displayID)
         }
+        spaceBarController.onDesktopOrderChanged = { [weak self] _ in
+            self?.spaceManager.refresh()
+        }
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.autoRearrangeSpacesDetector.noteSuppressionEvent()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    self?.checkSeparateSpacesWarningIfNeeded()
+                }
+            }
+            .store(in: &cancellables)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.autoRearrangeSpacesDetector.noteSuppressionEvent()
+            }
+            .store(in: &cancellables)
         spaceBarController.windowFlowShortcut = activeWindowFlowBinding?.displayString
         NotificationCenter.default.publisher(for: .dragSnapDidSnap)
             .receive(on: RunLoop.main)
@@ -1226,6 +1250,9 @@ class AppState: ObservableObject {
         if hasCompletedOnboarding {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.showNotchDesktopsBarHintIfNeeded()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.checkSeparateSpacesWarningIfNeeded()
             }
         }
         UpdaterManager.shared.appState = self

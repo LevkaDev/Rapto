@@ -538,6 +538,129 @@ private struct MacTilingWarning: View {
     }
 }
 
+/// Shown while macOS's "Automatically rearrange Spaces based on most recent use" is on, unless dismissed.
+struct AutoRearrangeSpacesWarning: View {
+    @State private var isVisible = MacOSAutoRearrangeSpaces.shouldShowSettingsBanner()
+
+    var body: some View {
+        // A VStack stays in the view tree when empty, so the observers keep working
+        VStack(spacing: 0) {
+            if isVisible {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.neuWarning)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(MacOSAutoRearrangeSpaces.bannerHeadline)
+                                .font(.body.weight(.semibold))
+                            Text(MacOSAutoRearrangeSpaces.bannerDetail)
+                                .font(.caption)
+                                .foregroundStyle(.neuTextSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("Open Settings…") {
+                                MacOSAutoRearrangeSpaces.openSettings()
+                            }
+                            .buttonStyle(.neu)
+
+                            Button("Dismiss") {
+                                withAnimation(.appQuick) {
+                                    MacOSAutoRearrangeSpaces.setDismissed(true)
+                                    isVisible = false
+                                }
+                            }
+                            .buttonStyle(.neu)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .neuRaised(cornerRadius: AppRadius.xl)
+                .padding(.bottom, 24)
+            }
+        }
+        .onAppear { isVisible = MacOSAutoRearrangeSpaces.shouldShowSettingsBanner() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            isVisible = MacOSAutoRearrangeSpaces.shouldShowSettingsBanner()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: MacOSAutoRearrangeSpaces.didChangeNotification)) { _ in
+            isVisible = MacOSAutoRearrangeSpaces.shouldShowSettingsBanner()
+        }
+    }
+}
+
+/// Shown strictly when 2+ displays are connected and macOS's "Displays have separate Spaces" is off, unless dismissed.
+struct SeparateSpacesWarning: View {
+    @State private var isVisible = MacOSSeparateSpaces.shouldShowSettingsBanner()
+    @State private var needsRelogin = MacOSSeparateSpaces.needsReloginToApply()
+
+    var body: some View {
+        // A VStack stays in the view tree when empty, so the observers keep working
+        VStack(spacing: 0) {
+            if isVisible {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.neuWarning)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(MacOSSeparateSpaces.headline)
+                                .font(.body.weight(.semibold))
+                            Text(MacOSSeparateSpaces.detail(needsRelogin: needsRelogin))
+                                .font(.caption)
+                                .foregroundStyle(.neuTextSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button("Open Settings…") {
+                                MacOSSeparateSpaces.openSettings()
+                            }
+                            .buttonStyle(.neu)
+
+                            Button("Dismiss") {
+                                withAnimation(.appQuick) {
+                                    MacOSSeparateSpaces.setDismissed(true)
+                                    isVisible = false
+                                }
+                            }
+                            .buttonStyle(.neu)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .neuRaised(cornerRadius: AppRadius.xl)
+                .padding(.bottom, 24)
+            }
+        }
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: MacOSSeparateSpaces.didChangeNotification)) { _ in
+            refresh()
+        }
+    }
+
+    private func refresh() {
+        isVisible = MacOSSeparateSpaces.shouldShowSettingsBanner()
+        needsRelogin = MacOSSeparateSpaces.needsReloginToApply()
+    }
+}
+
 // MARK: - General Settings
 
 struct GeneralSettingsView: View {
@@ -561,6 +684,8 @@ struct GeneralSettingsView: View {
                 .padding(.bottom, 24)
 
             MacTilingWarning()
+            AutoRearrangeSpacesWarning()
+            SeparateSpacesWarning()
 
             SettingsSection("Startup", icon: "power") {
                 SettingsRow("Launch at Login", subtitle: "Start Rapto when you log in") {

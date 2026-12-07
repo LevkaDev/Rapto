@@ -70,6 +70,9 @@ class SpaceManager: ObservableObject {
     
     /// Called when Space changes on any display (passes displayID and new spaceID)
     var onDisplaySpaceChanged: ((String, String) -> Void)?
+
+    /// Called after each refresh with the ordered regular (non-fullscreen) desktop IDs per display.
+    var onRegularSpacesOrderUpdated: ((String, [String]) -> Void)?
     
     private var workspaceObserver: NSObjectProtocol?
     
@@ -321,6 +324,10 @@ class SpaceManager: ObservableObject {
             .map { $0.element["Display Identifier"] as? String ?? "display-\($0.offset)" }
             .filter { newDisplaySpaces[$0] != nil }
         displaySpaces = newDisplaySpaces
+
+        for (displayID, info) in newDisplaySpaces {
+            onRegularSpacesOrderUpdated?(displayID, info.spaceIDs)
+        }
         
         if !primaryDisplayProcessed {
             setFallbackSpaceInfo()
