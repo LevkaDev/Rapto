@@ -22,6 +22,9 @@ extension AppState {
             if let spaceID = spaceManager.currentSpaceID(forDisplayID: displayID) {
                 previousDisplaySpaceIDs[displayID] = spaceID
             }
+            if let info = spaceManager.displaySpaces[displayID] {
+                autoRearrangeSpacesDetector.seedBaseline(displayID: displayID, regularSpaceIDs: info.spaceIDs)
+            }
         }
         
         spaceManager.onSpaceChanged = { [weak self] newSpaceID in
@@ -35,6 +38,69 @@ extension AppState {
                 self?.handleDisplaySpaceChanged(displayID: displayID, to: newSpaceID)
             }
         }
+
+        spaceManager.onRegularSpacesOrderUpdated = { [weak self] displayID, regularSpaceIDs in
+            Task { @MainActor in
+                self?.handleRegularSpacesOrderUpdated(displayID: displayID, regularSpaceIDs: regularSpaceIDs)
+            }
+        }
+    }
+
+    func handleRegularSpacesOrderUpdated(displayID: String, regularSpaceIDs: [String]) {
+        let reordered = autoRearrangeSpacesDetector.observeReorder(
+            displayID: displayID,
+            regularSpaceIDs: regularSpaceIDs,
+            isAutoRearrangeEnabled: MacOSAutoRearrangeSpaces.isEnabled(),
+            isMissionControlOpen: MissionControlWatcher.shared.isOpen,
+            lastMissionControlClosedAt: MissionControlWatcher.shared.lastClosedAt,
+            isUserSessionActive: UserSession.isActive
+        )
+        guard reordered, !isPaused, autoRearrangeSpacesDetector.canPresentPopup() else { return }
+        guard let screen = screenManager.screen(forDisplayID: displayID) ?? NSScreen.main ?? NSScreen.screens.first else {
+            return
+        }
+
+        debugLog("AppState", "Detected macOS auto-rearrange Spaces reorder on display \(displayID); showing notice")
+        autoRearrangeSpacesDetector.recordPopupShown()
+        spacesNotice.show(
+            title: MacOSAutoRearrangeSpaces.popupTitle,
+            detail: MacOSAutoRearrangeSpaces.popupDetail,
+            below: spaceBarController.barAnchor(on: screen),
+            on: screen,
+            onOpenSettings: {
+                MacOSAutoRearrangeSpaces.openSettings()
+            },
+            onDontShowAgain: {
+                MacOSAutoRearrangeSpaces.setDismissed(true)
+            }
+        )
+    }
+
+    func checkSeparateSpacesWarningIfNeeded() {
+        guard !isPaused, hasCompletedOnboarding else { return }
+        guard separateSpacesNoticePolicy.canPresentPopup(
+            displayCount: NSScreen.screens.count,
+            screensHaveSeparateSpaces: NSScreen.screensHaveSeparateSpaces,
+            isUserSessionActive: UserSession.isActive
+        ) else {
+            return
+        }
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+
+        debugLog("AppState", "Detected 2+ displays with 'Displays have separate Spaces' turned off; showing notice")
+        separateSpacesNoticePolicy.recordPopupShown()
+        spacesNotice.show(
+            title: MacOSSeparateSpaces.headline,
+            detail: MacOSSeparateSpaces.detail(needsRelogin: MacOSSeparateSpaces.needsReloginToApply()),
+            below: spaceBarController.barAnchor(on: screen),
+            on: screen,
+            onOpenSettings: {
+                MacOSSeparateSpaces.openSettings()
+            },
+            onDontShowAgain: {
+                MacOSSeparateSpaces.setDismissed(true)
+            }
+        )
     }
     
     /// Handle when user switches to a different Space on the PRIMARY display

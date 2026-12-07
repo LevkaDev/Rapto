@@ -27,7 +27,8 @@ enum SettingsBackup {
     /// remembered per desktop, onboarding and What's New marks, update checks, logging.
     static let settingKeys: [String] = [
         // General
-        "showsMenuBarIcon", "showsHints", "windowGap", "screenEdgeGap", "redirectNewWindowsToAppMonitor",
+        "showsMenuBarIcon", "showsHints", "dismissedAutoRearrangeSpacesWarning", "dismissedSeparateSpacesWarning",
+        "windowGap", "screenEdgeGap", "redirectNewWindowsToAppMonitor",
         "defaultModeForNewSpaces", "defaultTemplateForNewSpaces",
         "isGroupingEnabled", "enableScrollToSwitch", "autoGroupSameApp",
         "groupIndicatorSize", "groupIndicatorPosition", "groupIndicatorsHidden",

@@ -7,6 +7,7 @@
 
 ### Improvements
 - Drag to Snap, Move, and Swap previews now glide smoothly into place and keep the windows underneath crisp and readable, with clear color distinction between snapping, moving, and swapping.
+- Rapto now lets you know when macOS desktop settings interfere with your layouts — if macOS automatically rearranges your desktops, or on multiple displays when "Displays have separate Spaces" is turned off — with a quick link to System Settings and an option to dismiss.
 
 ---
 

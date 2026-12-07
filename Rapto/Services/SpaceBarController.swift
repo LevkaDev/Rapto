@@ -199,6 +199,9 @@ final class SpaceBarController: ObservableObject {
     @Published var windowFlowShortcut: String?
     /// Fired when the user clicks the Window Flow button on a display's bar.
     var onWindowFlowClicked: ((String) -> Void)?
+    /// Fired when the bar sees regular desktops on a display change order without adding or removing any.
+    var onDesktopOrderChanged: ((String) -> Void)?
+    private var lastRegularSpaceOrderByDisplay: [String: [UInt64]] = [:]
     /// Outline of the current desktop, the same color as the active window border
     @Published var currentDesktopColor: NSColor = .systemBlue
     @Published var style: SpaceBarStyle = .dark {
@@ -3596,6 +3599,7 @@ final class SpaceBarController: ObservableObject {
         }
         readMenuBarAppearance()
         let snapshot = makeSnapshot()
+        detectDesktopOrderChanges(in: snapshot)
         let nextFingerprint = fingerprint(of: snapshot)
         if nextFingerprint != fingerprint {
             fingerprint = nextFingerprint
@@ -3605,6 +3609,24 @@ final class SpaceBarController: ObservableObject {
         layoutPanels()
         if presentation != .always, Date().timeIntervalSince(lastFullMenuBarDiscovery) > 30 {
             scheduleMenuBarScan(fullDiscovery: true, delay: 0)
+        }
+    }
+
+    private func detectDesktopOrderChanges(in snapshot: [SpaceBarDisplay]) {
+        for display in snapshot {
+            let regularIDs = display.spaces.filter { !$0.isFullScreen }.map(\.id)
+            let previous = lastRegularSpaceOrderByDisplay[display.id]
+            if !regularIDs.isEmpty {
+                lastRegularSpaceOrderByDisplay[display.id] = regularIDs
+            }
+            guard let previous,
+                  previous.count >= 2,
+                  previous.count == regularIDs.count,
+                  previous != regularIDs,
+                  Set(previous) == Set(regularIDs) else {
+                continue
+            }
+            onDesktopOrderChanged?(display.id)
         }
     }
 

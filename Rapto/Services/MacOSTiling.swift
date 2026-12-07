@@ -20,16 +20,16 @@ enum MacOSTiling {
         /// The switch's label in System Settings, in the language System Settings shows it
         var title: String {
             switch self {
-            case .edgeDrag: return localized("Drag windows to left or right edge of screen to tile")
-            case .menuBarDrag: return localized("Drag windows to menu bar to fill screen")
-            case .optionKeyDrag: return localized("Hold ⌥ key while dragging windows to tile")
-            case .stageManager: return localized("Stage Manager")
+            case .edgeDrag: return localizedDesktopSetting("Drag windows to left or right edge of screen to tile")
+            case .menuBarDrag: return localizedDesktopSetting("Drag windows to menu bar to fill screen")
+            case .optionKeyDrag: return localizedDesktopSetting("Hold ⌥ key while dragging windows to tile")
+            case .stageManager: return localizedDesktopSetting("Stage Manager")
             }
         }
 
         /// The section of Desktop & Dock the switch is in
         var section: String {
-            self == .stageManager ? localized("Desktop & Stage Manager") : localized("Windows")
+            self == .stageManager ? localizedDesktopSetting("Desktop & Stage Manager") : localizedDesktopSetting("Windows")
         }
 
         /// On a new Mac tiling is on and Stage Manager is off
@@ -38,7 +38,7 @@ enum MacOSTiling {
 
     private static let domain = "com.apple.WindowManager" as CFString
 
-    static var paneName: String { localized("CFBundleDisplayName", table: "InfoPlist", english: "Desktop & Dock") }
+    static var paneName: String { localizedDesktopSetting("CFBundleDisplayName", table: "InfoPlist", english: "Desktop & Dock") }
 
     /// The sections holding these switches, in System Settings order
     static func sections(of options: [Option]) -> [String] {
@@ -82,7 +82,7 @@ enum MacOSTiling {
         return tables
     }()
 
-    private static func localized(_ key: String, table: String = "Localizable", english: String? = nil) -> String {
+    static func localizedDesktopSetting(_ key: String, table: String = "Localizable", english: String? = nil) -> String {
         let fallback = english ?? key
         guard let languages = tables[table],
               let language = Bundle.preferredLocalizations(from: Array(languages.keys), forPreferences: Locale.preferredLanguages).first

@@ -64,6 +64,8 @@ struct GuideSettingsView: View {
                 .padding(.bottom, 24)
 
             MacTilingWarningInline()
+            AutoRearrangeSpacesWarning()
+            SeparateSpacesWarning()
 
             starterProfilesSection
 
