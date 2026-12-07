@@ -908,7 +908,6 @@ class DragSnapService: ObservableObject {
         
         let zonesWindow = self.zonesWindow ?? DragSnapZonesWindow()
         self.zonesWindow = zonesWindow
-        zonesWindow.show(zones: frames, on: screen.frame)
         
         let containing = frames.indices.filter { frames[$0].contains(mousePosition) }
         let index = containing.min { frames[$0].width * frames[$0].height < frames[$1].width * frames[$1].height }
@@ -916,6 +915,7 @@ class DragSnapService: ObservableObject {
                 hypot(frames[$0].midX - mousePosition.x, frames[$0].midY - mousePosition.y)
                     < hypot(frames[$1].midX - mousePosition.x, frames[$1].midY - mousePosition.y)
             }
+        zonesWindow.show(zones: frames, on: screen.frame, activeIndex: index)
         guard let index else { return nil }
         return SnapZone(edge: .layoutZone(index), resultFrame: zones[index])
     }
@@ -979,6 +979,7 @@ class DragSnapService: ObservableObject {
         let hint = DragHint.dragSnap(showsHints: showsHints, learnedKeys: HintKeyStore.learnedKeys())
         preview.showPreview(
             frame: absoluteFrame,
+            on: screen.frame,
             growingFrom: preview.isShowing ? nil : draggedWindowFrameAppKit(),
             hint: hint
         )

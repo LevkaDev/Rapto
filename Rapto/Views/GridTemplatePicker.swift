@@ -38,6 +38,7 @@ struct GridTemplatePicker<TrailingContent: View>: View {
     /// Standard layouts removed from the list. Shown dimmed after the "Hidden" tile is clicked.
     var hiddenTemplates: [GridTemplate] = []
     
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var showsUltrawide = false
     @State private var isUltrawideHovered = false
     @State private var showsHidden = false
@@ -100,10 +101,9 @@ struct GridTemplatePicker<TrailingContent: View>: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 16)
         }
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(.ultraThinMaterial)
-                .shadow(color: Color.black.opacity(0.2), radius: 20, x: 0, y: 10)
+        .raptoGlass(
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+            reduceTransparency: reduceTransparency
         )
         .padding(.horizontal, 40)
         .sheet(item: $renamingTemplate) { template in
@@ -208,10 +208,9 @@ struct GridTemplatePicker<TrailingContent: View>: View {
             Label(title, systemImage: systemImage)
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundColor(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.black.opacity(0.75)))
-                .overlay(Capsule().strokeBorder(Color.white.opacity(0.25), lineWidth: 0.5))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .raptoGlass(in: Capsule(), interactive: true, reduceTransparency: reduceTransparency)
         }
         .buttonStyle(.plain)
         .offset(x: 6, y: -6)
@@ -229,34 +228,38 @@ struct GridTemplatePicker<TrailingContent: View>: View {
         }
     }
     
-    /// Dashed tile at the end of the list, the size of a layout preview
+    /// Action tile at the end of the list, the size of a layout preview
     private func tileButton(title: String, systemImage: String, isHovered: Binding<Bool>, action: @escaping () -> Void) -> some View {
         let isCustomHovered = isHovered.wrappedValue
+        let tileShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return Button(action: action) {
             VStack(spacing: 6) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8)
+                    tileShape
                         .fill(
                             LinearGradient(
-                                colors: [Color.white.opacity(0.1), Color.white.opacity(0.05)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
+                                colors: [
+                                    Color.white.opacity(isCustomHovered ? 0.16 : 0.10),
+                                    Color.white.opacity(isCustomHovered ? 0.08 : 0.04)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
                             )
                         )
                         .frame(width: 100, height: 62)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
+                            tileShape
                                 .strokeBorder(
-                                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                                    Color.white.opacity(isCustomHovered ? 0.42 : 0.20),
+                                    lineWidth: 1
                                 )
-                                .foregroundColor(isCustomHovered ? Color.white.opacity(0.5) : Color.white.opacity(0.25))
                         )
                     
                     Image(systemName: systemImage)
-                        .font(.system(size: 24, weight: .light))
-                        .foregroundColor(isCustomHovered ? .white : .white.opacity(0.6))
+                        .font(.system(size: 22, weight: .light))
+                        .foregroundColor(isCustomHovered ? .white : .white.opacity(0.7))
                 }
-                .scaleEffect(isCustomHovered ? 1.05 : 1.0)
+                .scaleEffect(isCustomHovered ? 1.03 : 1.0)
                 .animation(.easeOut(duration: 0.15), value: isCustomHovered)
                 
                 Text(title)
@@ -279,6 +282,7 @@ struct RenameTemplateSheet: View {
     let onSave: (String) -> Void
     let onCancel: () -> Void
     
+    @ObservedObject private var themeManager = ThemeManager.shared
     @State private var name: String = ""
     @FocusState private var isNameFocused: Bool
     
@@ -297,18 +301,25 @@ struct RenameTemplateSheet: View {
                     }
                 }
             
-            HStack(spacing: 16) {
-                Button("Cancel") {
-                    onCancel()
+            HStack(spacing: 12) {
+                switch themeManager.current.surfaceStyle {
+                case .neumorphism:
+                    Button("Cancel") { onCancel() }
+                        .buttonStyle(.neu)
+                        .keyboardShortcut(.escape)
+                    Button("Save") { onSave(name) }
+                        .buttonStyle(.neuPrimary)
+                        .keyboardShortcut(.return)
+                        .disabled(name.isEmpty)
+                case .liquidGlass:
+                    Button("Cancel") { onCancel() }
+                        .buttonStyle(.glass)
+                        .keyboardShortcut(.escape)
+                    Button("Save") { onSave(name) }
+                        .keyboardShortcut(.return)
+                        .disabled(name.isEmpty)
+                        .buttonStyle(.glassProminent)
                 }
-                .keyboardShortcut(.escape)
-                
-                Button("Save") {
-                    onSave(name)
-                }
-                .keyboardShortcut(.return)
-                .disabled(name.isEmpty)
-                .buttonStyle(.borderedProminent)
             }
         }
         .padding(30)

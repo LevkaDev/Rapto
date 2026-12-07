@@ -9,6 +9,8 @@ import SwiftUI
 
 struct OverlayView: View {
     @EnvironmentObject var appState: AppState
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     
     @State private var customTemplateName: String = ""
     @FocusState private var isLayoutNameFocused: Bool
@@ -18,7 +20,9 @@ struct OverlayView: View {
     
     var body: some View {
         ZStack {
-            VisualEffectView(material: .hudWindow, blendingMode: .behindWindow)
+            VisualEffectView(material: .hudWindow, blendingMode: .behindWindow, appearance: .vibrantDark)
+                .ignoresSafeArea()
+            Color.black.opacity(0.16)
                 .ignoresSafeArea()
             
             if appState.isCreatingCustomGrid {
@@ -29,6 +33,8 @@ struct OverlayView: View {
                 normalModeView
             }
         }
+        .environment(\.colorScheme, .dark)
+        .tint(themeManager.current.palette.accentColor)
         .onAppear {
             debugLog("OverlayView", "onAppear called - overlay opened")
             // Screen recording permission is only requested during onboarding
@@ -106,23 +112,7 @@ struct OverlayView: View {
             
             VStack(spacing: 12) {
                 if appState.selectedTemplate != nil && !appState.assignedWindows.isEmpty {
-                    Button(action: {
-                        appState.applyLayout()
-                    }) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 16))
-                            Text("Apply Layout")
-                                .fontWeight(.semibold)
-                            Text("(\(appState.assignedWindows.count)/\(appState.selectedTemplate?.zones.count ?? 0))")
-                                .foregroundColor(.white.opacity(0.8))
-                        }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 12)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .keyboardShortcut(.return, modifiers: [])
+                    applyLayoutButton
                 }
                 
                 Text("Press ESC to cancel • Enter to apply")
@@ -130,6 +120,38 @@ struct OverlayView: View {
                     .foregroundColor(.white.opacity(0.5))
             }
             .padding(.bottom, 24)
+        }
+    }
+
+    @ViewBuilder
+    private var applyLayoutButton: some View {
+        let label = HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 16))
+            Text("Apply Layout")
+                .fontWeight(.semibold)
+            Text("(\(appState.assignedWindows.count)/\(appState.selectedTemplate?.zones.count ?? 0))")
+                .opacity(0.8)
+        }
+
+        switch themeManager.current.surfaceStyle {
+        case .neumorphism:
+            Button(action: { appState.applyLayout() }) {
+                label
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+            }
+            .buttonStyle(.neuPrimary)
+            .keyboardShortcut(.return, modifiers: [])
+        case .liquidGlass:
+            Button(action: { appState.applyLayout() }) {
+                label
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 12)
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
+            .keyboardShortcut(.return, modifiers: [])
         }
     }
     
@@ -164,17 +186,17 @@ struct OverlayView: View {
                     .fill(Color.clear)
                     .frame(width: visibleFrame.width, height: visibleFrame.height)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 4)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color(hue: 0.58, saturation: 0.7, brightness: 0.9).opacity(0.6),
-                                        Color(hue: 0.65, saturation: 0.5, brightness: 0.8).opacity(0.4)
+                                        Color(hue: 0.58, saturation: 0.7, brightness: 0.9).opacity(0.5),
+                                        Color(hue: 0.65, saturation: 0.5, brightness: 0.8).opacity(0.3)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 2
+                                lineWidth: 1.5
                             )
                     )
                     .position(
@@ -283,11 +305,11 @@ struct OverlayView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.white.opacity(0.15))
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.white.opacity(0.14))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 0.5)
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
                             )
                     )
                 Text("Cancel")
@@ -297,21 +319,9 @@ struct OverlayView: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 14)
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.2), Color.white.opacity(0.05)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.3), radius: 20, y: 10)
+        .raptoGlass(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            reduceTransparency: reduceTransparency
         )
     }
     
@@ -357,15 +367,15 @@ struct OverlayView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color.white.opacity(highlightMissingLayoutName ? 0.16 : 0.1))
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(highlightMissingLayoutName ? 0.16 : 0.10))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8)
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .strokeBorder(
                                         highlightMissingLayoutName
                                             ? Color.orange.opacity(0.95)
-                                            : Color.white.opacity(0.2),
-                                        lineWidth: highlightMissingLayoutName ? 1.5 : 1
+                                            : Color.white.opacity(0.20),
+                                        lineWidth: highlightMissingLayoutName ? 1.5 : 0.75
                                     )
                             )
                     )
@@ -413,19 +423,19 @@ struct OverlayView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .background(
-                    RoundedRectangle(cornerRadius: 8)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(
                             isShowingCustomDraft
                                 ? Color.white.opacity(0.06)
-                                : Color(hue: 0.58, saturation: 0.75, brightness: 0.92).opacity(0.32)
+                                : Color.accentColor.opacity(0.28)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(
                                     isShowingCustomDraft
                                         ? Color.white.opacity(0.12)
-                                        : Color(hue: 0.58, saturation: 0.75, brightness: 0.95).opacity(0.65),
-                                    lineWidth: 1
+                                        : Color.accentColor.opacity(0.55),
+                                    lineWidth: 0.75
                                 )
                         )
                 )
@@ -457,11 +467,11 @@ struct OverlayView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                     .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color.white.opacity(0.1))
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(0.11))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
                             )
                     )
                 }
@@ -518,11 +528,11 @@ struct OverlayView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(
-                        RoundedRectangle(cornerRadius: 8)
-                            .fill(Color.white.opacity(appState.tempZones.isEmpty ? 0.05 : 0.1))
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.white.opacity(appState.tempZones.isEmpty ? 0.05 : 0.11))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
                             )
                     )
                 }
@@ -541,11 +551,11 @@ struct OverlayView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(Color.white.opacity(0.1))
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.white.opacity(0.11))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
                                 )
                         )
                 }
@@ -574,32 +584,20 @@ struct OverlayView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 8)
                     .background(
-                        RoundedRectangle(cornerRadius: 8)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(
                                 !isSaveReady
-                                    ? AnyShapeStyle(Color.white.opacity(saveReq == .needsName ? 0.14 : 0.08))
-                                    : AnyShapeStyle(LinearGradient(
-                                        colors: [
-                                            Color(hue: 0.35, saturation: 0.7, brightness: 0.85),
-                                            Color(hue: 0.38, saturation: 0.8, brightness: 0.7)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ))
+                                    ? Color.white.opacity(saveReq == .needsName ? 0.14 : 0.08)
+                                    : Color.green.opacity(0.85)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 8)
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
                                     .strokeBorder(
-                                        saveReq == .needsName ? Color.orange.opacity(0.45) : Color.clear,
-                                        lineWidth: 1
+                                        saveReq == .needsName
+                                            ? Color.orange.opacity(0.55)
+                                            : (isSaveReady ? Color.white.opacity(0.28) : Color.clear),
+                                        lineWidth: 0.75
                                     )
-                            )
-                            .shadow(
-                                color: !isSaveReady
-                                    ? Color.clear
-                                    : Color(hue: 0.35, saturation: 0.7, brightness: 0.85).opacity(0.4),
-                                radius: 8,
-                                y: 4
                             )
                     )
                 }
@@ -610,21 +608,9 @@ struct OverlayView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.25), Color.white.opacity(0.08)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.3), radius: 20, y: 10)
+        .raptoGlass(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            reduceTransparency: reduceTransparency
         )
     }
     
@@ -667,21 +653,21 @@ struct OverlayView: View {
                 }
                 
                 ZStack {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(Color.black.opacity(0.4))
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
                         .frame(width: 120, height: 75)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .strokeBorder(Color.white.opacity(0.2), lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
                         )
                     
                     if let zone = appState.focusModeZone {
-                        RoundedRectangle(cornerRadius: 3)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
                             .fill(
                                 LinearGradient(
-                                    colors: [Color.orange, Color.orange.opacity(0.6)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
+                                    colors: [Color.orange.opacity(0.85), Color.orange.opacity(0.55)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
                                 )
                             )
                             .frame(
@@ -689,26 +675,26 @@ struct OverlayView: View {
                                 height: 67 * zone.height
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 3)
-                                    .strokeBorder(Color.white, lineWidth: 2)
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.5)
                             )
                             .offset(
                                 x: 112 * (zone.origin.x - 0.5 + zone.width / 2),
                                 y: 67 * (zone.origin.y - 0.5 + zone.height / 2)
                             )
                     } else {
-                        RoundedRectangle(cornerRadius: 3)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
                             .fill(
                                 LinearGradient(
-                                    colors: [Color.purple.opacity(0.6), Color.purple.opacity(0.3)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
+                                    colors: [Color.purple.opacity(0.55), Color.purple.opacity(0.28)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
                                 )
                             )
                             .frame(width: 112, height: 67)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 3)
-                                    .strokeBorder(Color.white.opacity(0.5), lineWidth: 1.5)
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.45), lineWidth: 1)
                             )
                         
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
@@ -730,23 +716,17 @@ struct OverlayView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 12)
             .frame(width: 150)
-            .background(
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(.ultraThinMaterial)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: appState.focusModeZone != nil 
-                                        ? [Color.orange.opacity(0.6), Color.orange.opacity(0.2)]
-                                        : [Color.purple.opacity(0.5), Color.purple.opacity(0.2)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 2
-                            )
+            .raptoGlass(
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                interactive: true,
+                reduceTransparency: reduceTransparency
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(
+                        (appState.focusModeZone != nil ? Color.orange : Color.purple).opacity(0.38),
+                        lineWidth: 1
                     )
-                    .shadow(color: (appState.focusModeZone != nil ? Color.orange : Color.purple).opacity(0.3), radius: 8, x: 0, y: 4)
             )
         }
         .menuStyle(.borderlessButton)
@@ -777,17 +757,17 @@ struct OverlayView: View {
                     .fill(Color.clear)
                     .frame(width: visibleFrame.width, height: visibleFrame.height)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 4)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.orange.opacity(0.6),
-                                        Color(hue: 0.08, saturation: 0.8, brightness: 0.9).opacity(0.4)
+                                        Color.orange.opacity(0.55),
+                                        Color(hue: 0.08, saturation: 0.8, brightness: 0.9).opacity(0.32)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 2
+                                lineWidth: 1.5
                             )
                     )
                     .position(
@@ -883,11 +863,11 @@ struct OverlayView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
                     .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.white.opacity(0.15))
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color.white.opacity(0.14))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 4)
-                                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 0.5)
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
                             )
                     )
                 Text("Cancel")
@@ -897,21 +877,9 @@ struct OverlayView: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 14)
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.2), Color.white.opacity(0.05)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.3), radius: 20, y: 10)
+        .raptoGlass(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            reduceTransparency: reduceTransparency
         )
     }
     
@@ -971,11 +939,11 @@ struct OverlayView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(Color.white.opacity(0.1))
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.white.opacity(0.11))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 8)
-                                        .strokeBorder(Color.white.opacity(0.15), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
                                 )
                         )
                 }
@@ -994,25 +962,18 @@ struct OverlayView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 8)
                     .background(
-                        RoundedRectangle(cornerRadius: 8)
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(
                                 appState.tempZones.isEmpty
-                                    ? AnyShapeStyle(Color.gray.opacity(0.3))
-                                    : AnyShapeStyle(LinearGradient(
-                                        colors: [
-                                            Color.orange,
-                                            Color(hue: 0.08, saturation: 0.8, brightness: 0.8)
-                                        ],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ))
+                                    ? Color.white.opacity(0.08)
+                                    : Color.orange.opacity(0.88)
                             )
-                            .shadow(
-                                color: appState.tempZones.isEmpty
-                                    ? Color.clear
-                                    : Color.orange.opacity(0.4),
-                                radius: 8,
-                                y: 4
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(
+                                        appState.tempZones.isEmpty ? Color.clear : Color.white.opacity(0.28),
+                                        lineWidth: 0.75
+                                    )
                             )
                     )
                 }
@@ -1022,21 +983,9 @@ struct OverlayView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.25), Color.white.opacity(0.08)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 1
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.3), radius: 20, y: 10)
+        .raptoGlass(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            reduceTransparency: reduceTransparency
         )
     }
     
@@ -1058,22 +1007,17 @@ struct OverlayView: View {
 /// Round close button for the overlay, the same as pressing ESC
 private struct OverlayCloseButton: View {
     let action: () -> Void
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHovered = false
     
     var body: some View {
         Button(action: action) {
             Image(systemName: "xmark")
-                .font(.system(size: 14, weight: .bold))
-                .foregroundColor(.white)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.white.opacity(isHovered ? 1 : 0.85))
                 .frame(width: 36, height: 36)
-                .background(
-                    Circle()
-                        .fill(Color.accentColor)
-                        .overlay(Circle().fill(Color.white.opacity(isHovered ? 0.2 : 0)))
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
-                        .shadow(color: Color.accentColor.opacity(0.5), radius: isHovered ? 12 : 8, y: 3)
-                )
-                .scaleEffect(isHovered ? 1.08 : 1)
+                .raptoGlass(in: Circle(), interactive: true, reduceTransparency: reduceTransparency)
+                .scaleEffect(isHovered ? 1.06 : 1)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)

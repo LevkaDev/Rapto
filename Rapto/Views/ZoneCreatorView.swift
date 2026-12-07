@@ -747,6 +747,7 @@ struct ResizableZoneWindow: View {
     @State private var hoveredSplitAxis: ZoneSplitAxis? = nil
     
     /// Drives the pulsing border glow
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var pulseAnimation = false
     
     nonisolated enum Edge: Hashable, Sendable { case top, bottom, left, right }
@@ -809,24 +810,25 @@ struct ResizableZoneWindow: View {
     var body: some View {
         ZStack {
             ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(ZoneDesign.activeGradient.opacity(0.25))
+                let zoneShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+                zoneShape
+                    .fill(ZoneDesign.activeGradient.opacity(0.22))
                     .background(
-                        RoundedRectangle(cornerRadius: 12)
+                        zoneShape
                             .fill(.ultraThinMaterial)
                     )
                 
-                RoundedRectangle(cornerRadius: 12)
+                zoneShape
                     .strokeBorder(
                         ZoneDesign.activeBorderGradient,
-                        lineWidth: 2.5
+                        lineWidth: 2
                     )
-                    .shadow(color: Color(hue: 0.58, saturation: 0.8, brightness: 0.95).opacity(0.5), radius: pulseAnimation ? 12 : 8)
+                    .shadow(color: Color(hue: 0.58, saturation: 0.8, brightness: 0.95).opacity(0.42), radius: pulseAnimation ? 10 : 6)
                 
-                RoundedRectangle(cornerRadius: 11)
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [Color.white.opacity(0.3), Color.clear],
+                            colors: [Color.white.opacity(0.32), Color.clear],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
@@ -835,8 +837,8 @@ struct ResizableZoneWindow: View {
                     .padding(1)
                 
                 ZoneGridPatternView()
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .opacity(0.15)
+                    .clipShape(zoneShape)
+                    .opacity(0.14)
             }
             .frame(width: frame.width, height: frame.height)
             .position(x: frame.midX, y: frame.midY)
@@ -858,17 +860,10 @@ struct ResizableZoneWindow: View {
             VStack(spacing: 2) {
                 Text("\(Int(frame.width)) × \(Int(frame.height))")
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.8))
-                    .padding(.horizontal, 8)
+                    .foregroundColor(.white.opacity(0.88))
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 4)
-                    .background(
-                        Capsule()
-                            .fill(Color.black.opacity(0.5))
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.2), lineWidth: 0.5)
-                            )
-                    )
+                    .raptoGlass(in: Capsule(), reduceTransparency: reduceTransparency)
             }
             .allowsHitTesting(false)
             .position(x: frame.midX, y: frame.maxY - 20)
@@ -911,26 +906,16 @@ struct ResizableZoneWindow: View {
             Text("Zone \(zoneNumber)")
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .foregroundColor(.white)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(
-                    Capsule()
-                        .fill(Color.black.opacity(0.45))
-                )
+                .raptoGlass(in: Capsule(), reduceTransparency: reduceTransparency)
         } else if showsFirstZonePrompt, frame.width >= 210, frame.height >= 200 {
             Text("Click ✓ to place Zone 1")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(.white.opacity(0.92))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule()
-                        .fill(Color.black.opacity(0.55))
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color.white.opacity(0.22), lineWidth: 0.5)
-                        )
-                )
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .raptoGlass(in: Capsule(), reduceTransparency: reduceTransparency)
         }
     }
 
@@ -1030,14 +1015,7 @@ struct ResizableZoneWindow: View {
                 }
                 .padding(.horizontal, 4)
                 .padding(.vertical, 3)
-                .background(
-                    Capsule()
-                        .fill(Color.black.opacity(0.62))
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75)
-                        )
-                )
+                .raptoGlass(in: Capsule(), reduceTransparency: reduceTransparency)
             }
 
             if let onDelete {
@@ -1058,8 +1036,7 @@ struct ResizableZoneWindow: View {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.white.opacity(0.9))
                         .frame(width: 28, height: 28)
-                        .background(Circle().fill(Color.black.opacity(0.62)))
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.75))
+                        .raptoGlass(in: Circle(), interactive: true, reduceTransparency: reduceTransparency)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Cancel new zone")
@@ -1111,7 +1088,7 @@ struct ResizableZoneWindow: View {
                 ? CGPoint(x: frame.minX + frame.width / 4, y: frame.midY)
                 : CGPoint(x: frame.midX, y: frame.minY + frame.height / 4)
 
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Color.white.opacity(0.08))
                 .frame(width: max(0, highlightWidth - 6), height: max(0, highlightHeight - 6))
                 .position(highlightCenter)
@@ -1186,7 +1163,7 @@ struct ResizableZoneWindow: View {
                 .frame(width: ZoneDesign.handleSize + 8, height: ZoneDesign.handleSize + 8)
                 .blur(radius: 4)
             
-            RoundedRectangle(cornerRadius: 4)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(
                     LinearGradient(
                         colors: [Color.white, Color(hue: 0.58, saturation: 0.2, brightness: 0.95)],
@@ -1448,26 +1425,28 @@ struct ExistingZoneView: View {
     let index: Int
     let totalZones: Int
     
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHovered = false
     @State private var appeared = false
     
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(ZoneDesign.zoneGradient(for: index).opacity(0.35))
+            let zoneShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            zoneShape
+                .fill(ZoneDesign.zoneGradient(for: index).opacity(0.32))
                 .background(
-                    RoundedRectangle(cornerRadius: 10)
+                    zoneShape
                         .fill(.ultraThinMaterial.opacity(0.5))
                 )
             
-            RoundedRectangle(cornerRadius: 10)
+            zoneShape
                 .strokeBorder(
                     ZoneDesign.zoneGradient(for: index),
-                    lineWidth: 2.5
+                    lineWidth: 2
                 )
             
             if isHovered {
-                RoundedRectangle(cornerRadius: 10)
+                zoneShape
                     .fill(Color.white.opacity(0.1))
             }
             
@@ -1505,12 +1484,12 @@ struct ExistingZoneView: View {
                             Text("Double-click to delete")
                         }
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(.white.opacity(0.9))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.black.opacity(0.55))
+                        .foregroundColor(.white.opacity(0.92))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .raptoGlass(
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous),
+                            reduceTransparency: reduceTransparency
                         )
                         .padding(8)
                     }
@@ -1571,12 +1550,12 @@ struct ZoneCreatorToolbar: View {
             Button("Save", action: {
                 onSave()
             })
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.glassProminent)
             .disabled(zoneCount == 0 || templateName.isEmpty)
         }
         .padding()
         .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onAppear {
             isNameFieldFocused = true
         }

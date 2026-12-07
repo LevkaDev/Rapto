@@ -34,7 +34,7 @@ enum SettingsBackup {
         "swapRequiresOption", "moveRequiresShift", "minimizeOthersOnApply",
         "autoTilingPreferences", "SUEnableAutomaticChecks",
         // Appearance
-        "settingsTheme", "showsSpaceBar", "spaceBarPresentation", "spaceBarStyle", "spaceBarMoveFollowsWindow",
+        "appTheme", "settingsTheme", "showsSpaceBar", "spaceBarPresentation", "spaceBarStyle", "spaceBarMoveFollowsWindow",
         "highlightActiveWindow", "highlightColor", "highlightBorderWidth", "disableHighlightInDragSnapMode",
         "focusModeEnabled", "focusModeZone", "focusModeDoubleTapEnabled", "focusModeDoubleTapModifier",
         "floatingDoubleTapEnabled", "floatingDoubleTapModifier",

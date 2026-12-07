@@ -15,6 +15,11 @@ struct ZoneIndicator: View {
     
     let assignedCount: Int
     
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    
+    private var accent: Color { themeManager.current.palette.accentColor }
+    
     private let previewWidth: CGFloat = 120
     private let previewHeight: CGFloat = 75
     
@@ -29,18 +34,18 @@ struct ZoneIndicator: View {
                 
                 Text("\(assignedCount) of \(template.zones.count) zones filled")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(.white.opacity(0.72))
                 
                 ProgressView(value: Double(assignedCount), total: Double(template.zones.count))
-                    .progressViewStyle(LinearProgressViewStyle(tint: .accentColor))
+                    .progressViewStyle(LinearProgressViewStyle(tint: accent))
                     .frame(width: 150)
             }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
-        .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color.black.opacity(0.3))
+        .raptoGlass(
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+            reduceTransparency: reduceTransparency
         )
     }
     
@@ -48,8 +53,8 @@ struct ZoneIndicator: View {
     
     private var zonePreview: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color.gray.opacity(0.3))
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.white.opacity(0.08))
                 .frame(width: previewWidth, height: previewHeight)
             
             GeometryReader { geo in
@@ -61,13 +66,13 @@ struct ZoneIndicator: View {
                     let flippedY = 1.0 - zone.relativeFrame.origin.y - zone.relativeFrame.height
                     let flippedMidY = flippedY + zone.relativeFrame.height / 2
                     
-                    RoundedRectangle(cornerRadius: 3)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(zoneColor(isCurrentZone: isCurrentZone, isFilled: isFilled))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 3)
-                                .stroke(
-                                    isCurrentZone ? Color.accentColor : Color.white.opacity(0.5),
-                                    lineWidth: isCurrentZone ? 2 : 1
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .strokeBorder(
+                                    isCurrentZone ? accent : Color.white.opacity(0.38),
+                                    lineWidth: isCurrentZone ? 1.5 : 0.75
                                 )
                         )
                         .frame(
@@ -95,7 +100,7 @@ struct ZoneIndicator: View {
     
     private func zoneColor(isCurrentZone: Bool, isFilled: Bool) -> Color {
         if isCurrentZone {
-            return Color.accentColor.opacity(0.4)
+            return accent.opacity(0.35)
         } else if isFilled {
             return Color.green.opacity(0.3)
         } else {

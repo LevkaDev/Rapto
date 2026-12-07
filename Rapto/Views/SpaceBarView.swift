@@ -11,6 +11,8 @@ struct SpaceBarView: View {
     let displayID: String
     @ObservedObject var controller: SpaceBarController
     @ObservedObject private var responsiveness = AppResponsiveness.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var drag: GlyphDrag?
     @State private var isHoveringFlowButton = false
 
@@ -100,24 +102,7 @@ struct SpaceBarView: View {
         }
         .padding(.horizontal, isPlain ? 0 : 5)
         .padding(.vertical, 3)
-        .background {
-            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-            switch look {
-            case .dark:
-                shape
-                    .fill(.ultraThinMaterial)
-                    .overlay { shape.fill(Color.black.opacity(0.28)) }
-                    .overlay { shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5) }
-            case .glass:
-                shape
-                    .fill(Color.white.opacity(isDark ? 0.10 : 0.38))
-                    .overlay {
-                        shape.strokeBorder(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08), lineWidth: 0.5)
-                    }
-            case .plain:
-                Color.clear
-            }
-        }
+        .modifier(SpaceBarChromeModifier(look: look, isDark: isDark, reduceTransparency: reduceTransparency))
         .environment(\.colorScheme, isDark ? .dark : .light)
     }
 
@@ -193,7 +178,11 @@ struct SpaceBarView: View {
         HStack(spacing: 5) {
             Text("\(space.number)")
                 .font(.system(size: iconSize * 0.75, weight: .semibold, design: .rounded))
-                .foregroundStyle(space.isCurrent ? ink : ink.opacity(followsMenuBar ? 0.6 : 0.5))
+                .foregroundStyle(
+                    space.isCurrent
+                        ? ((look == .glass && themeManager.current.isNeumorphic) ? themeManager.current.palette.accentColor : ink)
+                        : ink.opacity(followsMenuBar ? 0.6 : 0.5)
+                )
                 .frame(minWidth: iconSize - 2, minHeight: iconSize)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -215,17 +204,22 @@ struct SpaceBarView: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 1)
         .background {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(
-                    space.isCurrent ? currentDesktopColor : Color.clear,
-                    lineWidth: 1.5
-                )
+            let segmentShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+            if look == .glass && themeManager.current.isNeumorphic && space.isCurrent {
+                NeuSurface(shape: segmentShape, level: .inset(.small))
+            } else {
+                segmentShape
+                    .strokeBorder(
+                        space.isCurrent ? currentDesktopColor : Color.clear,
+                        lineWidth: 1.5
+                    )
+            }
         }
         .background {
             if isDropTarget(space) {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(ink.opacity(0.22))
-            } else if space.isCurrent && followsMenuBar {
+            } else if space.isCurrent && followsMenuBar && !(look == .glass && themeManager.current.isNeumorphic) {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     // Plain: the plate macOS draws behind an open menu bar item
                     .fill(ink.opacity(isPlain ? (isDark ? 0.22 : 0.12) : (isDark ? 0.16 : 0.10)))
@@ -433,6 +427,7 @@ private struct SpaceBarSegmentFramesKey: PreferenceKey {
 struct SpaceBarIndicatorView: View {
     let displayID: String
     @ObservedObject var controller: SpaceBarController
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var currentSpaceNumber: Int? {
         controller.displays
@@ -450,12 +445,21 @@ struct SpaceBarIndicatorView: View {
         controller.indicatorBelowMenuBar.contains(displayID)
     }
 
+    private var look: SpaceBarStyle {
+        controller.look(displayID: displayID)
+    }
+
     private var iconSize: CGFloat {
         controller.iconSize(displayID: displayID)
     }
 
+    private var usesNativeGlass: Bool {
+        look == .glass || (belowMenuBar && look != .dark)
+    }
+
     private var isDark: Bool {
-        belowMenuBar || controller.menuBarIsDark
+        if look == .dark { return true }
+        return controller.menuBarIsDark
     }
 
     private var currentDesktopColor: Color {
@@ -467,36 +471,28 @@ struct SpaceBarIndicatorView: View {
     }
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         HStack(spacing: 4) {
             Text(currentSpaceNumber.map(String.init) ?? "•")
                 .font(.system(size: iconSize * 0.8, weight: .bold, design: .rounded))
                 .monospacedDigit()
-                .foregroundStyle(ink)
+                .foregroundStyle(usesNativeGlass ? AnyShapeStyle(.primary) : AnyShapeStyle(ink))
             Image(systemName: isRevealed ? "chevron.up" : "chevron.down")
                 .font(.system(size: iconSize * 0.56, weight: .bold))
-                .foregroundStyle(ink.opacity(0.78))
+                .foregroundStyle(usesNativeGlass ? AnyShapeStyle(.secondary) : AnyShapeStyle(ink.opacity(0.78)))
         }
         .frame(minHeight: iconSize + 2)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background {
-            let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-            if belowMenuBar {
-                shape
-                    .fill(.ultraThinMaterial)
-                    .overlay { shape.fill(Color.black.opacity(0.32)) }
-                    .overlay { shape.strokeBorder(currentDesktopColor.opacity(0.88), lineWidth: 1.5) }
-            } else {
-                shape
-                    .fill(isDark ? Color.black.opacity(isRevealed ? 0.55 : 0.36) : Color.white.opacity(isRevealed ? 0.72 : 0.48))
-                    .overlay {
-                        shape.strokeBorder(
-                            currentDesktopColor.opacity(isRevealed ? 1 : 0.85),
-                            lineWidth: 1.5
-                        )
-                    }
-            }
-        }
+        .modifier(SpaceBarIndicatorChromeModifier(
+            shape: shape,
+            usesNativeGlass: usesNativeGlass,
+            belowMenuBar: belowMenuBar,
+            isDark: isDark,
+            isRevealed: isRevealed,
+            currentDesktopColor: currentDesktopColor,
+            reduceTransparency: reduceTransparency
+        ))
         .fixedSize()
         .contentShape(Rectangle())
         .onTapGesture {
@@ -514,12 +510,76 @@ struct SpaceBarIndicatorView: View {
     }
 }
 
+private struct SpaceBarIndicatorChromeModifier: ViewModifier {
+    let shape: RoundedRectangle
+    let usesNativeGlass: Bool
+    let belowMenuBar: Bool
+    let isDark: Bool
+    let isRevealed: Bool
+    let currentDesktopColor: Color
+    let reduceTransparency: Bool
+
+    func body(content: Content) -> some View {
+        if usesNativeGlass {
+            content
+                .raptoGlass(in: shape, interactive: true, reduceTransparency: reduceTransparency)
+                .overlay {
+                    shape.strokeBorder(
+                        currentDesktopColor.opacity(isRevealed ? 0.95 : 0.78),
+                        lineWidth: 1.25
+                    )
+                }
+        } else if belowMenuBar {
+            content.background {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay { shape.fill(Color.black.opacity(0.32)) }
+                    .overlay { shape.strokeBorder(currentDesktopColor.opacity(0.88), lineWidth: 1.5) }
+            }
+        } else {
+            content.background {
+                shape
+                    .fill(isDark ? Color.black.opacity(isRevealed ? 0.55 : 0.36) : Color.white.opacity(isRevealed ? 0.72 : 0.48))
+                    .overlay {
+                        shape.strokeBorder(
+                            currentDesktopColor.opacity(isRevealed ? 1 : 0.85),
+                            lineWidth: 1.5
+                        )
+                    }
+            }
+        }
+    }
+}
+
 private struct SpaceBarIndicatorSizeKey: PreferenceKey {
     static let defaultValue: CGSize = .zero
     static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
         let next = nextValue()
         if next.width > 0 && next.height > 0 {
             value = next
+        }
+    }
+}
+
+private struct SpaceBarChromeModifier: ViewModifier {
+    let look: SpaceBarStyle
+    let isDark: Bool
+    let reduceTransparency: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        switch look {
+        case .dark:
+            content.background {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay { shape.fill(Color.black.opacity(0.28)) }
+                    .overlay { shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5) }
+            }
+        case .glass:
+            content.raptoGlass(in: shape, reduceTransparency: reduceTransparency)
+        case .plain:
+            content
         }
     }
 }

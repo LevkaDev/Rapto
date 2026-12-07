@@ -188,7 +188,19 @@ final class DragSnapLayoutPicker {
         // Above the dragged window and the snap preview
         window.level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 2)
         window.collectionBehavior = [.stationary, .fullScreenAuxiliary, .ignoresCycle, .canJoinAllSpaces]
-        window.contentView = pickerView
+
+        pickerView.removeFromSuperview()
+        let theme = ThemeManager.shared.current
+        if theme.isLiquidGlass {
+            let glassView = NSGlassEffectView()
+            glassView.style = .regular
+            glassView.cornerRadius = theme.metrics.panelRadius
+            glassView.tintColor = nil
+            glassView.contentView = pickerView
+            window.contentView = glassView
+        } else {
+            window.contentView = pickerView
+        }
         return window
     }
 
@@ -232,17 +244,20 @@ final class DragSnapLayoutPicker {
             // A window that is still fading out is on screen, so it can be used again
             let window = self.window ?? makeWindow()
             self.window = window
-            window.setFrame(frame.offsetBy(dx: 0, dy: 8), display: false)
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            window.setFrame(reduceMotion ? frame : frame.offsetBy(dx: 0, dy: 10), display: false)
             window.alphaValue = 0
             window.orderFront(nil)
+            window.invalidateShadow()
             NSAnimationContext.runAnimationGroup { context in
-                context.duration = 0.15
-                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                context.duration = reduceMotion ? 0.1 : 0.18
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 window.animator().alphaValue = 1
                 window.animator().setFrame(frame, display: true)
             }
         } else {
             window?.setFrame(frame, display: true)
+            window?.invalidateShadow()
         }
     }
 
@@ -261,6 +276,9 @@ final class DragSnapLayoutPicker {
             MainActor.assumeIsolated {
                 guard let self, !self.isShowing, self.window === window else { return }
                 window.orderOut(nil)
+                if let glassView = window.contentView as? NSGlassEffectView {
+                    glassView.contentView = nil
+                }
                 window.contentView = nil
                 self.window = nil
             }
@@ -324,6 +342,8 @@ final class DragSnapLayoutPicker {
 }
 
 private final class PickerView: NSView {
+    static let panelCornerRadius: CGFloat = 18
+
     var layouts: [[CGRect]] = DragSnapLayoutPicker.layouts
     var thumbnails: [CGRect] = []
     var hovered: DragSnapLayoutPicker.Pick?
@@ -346,20 +366,134 @@ private final class PickerView: NSView {
         }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let background = NSBezierPath(roundedRect: bounds, xRadius: 14, yRadius: 14)
-        NSColor(white: 0.12, alpha: 0.88).setFill()
-        background.fill()
-        NSColor.white.withAlphaComponent(0.12).setStroke()
-        background.lineWidth = 1
-        background.stroke()
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
 
+    override func draw(_ dirtyRect: NSRect) {
+        let theme = ThemeManager.shared.current
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        switch theme.surfaceStyle {
+        case .neumorphism:
+            drawNeumorphic(theme: theme, isDark: isDark)
+            return
+        case .liquidGlass:
+            break
+        }
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            let background = NSBezierPath(
+                roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                xRadius: theme.metrics.panelRadius,
+                yRadius: theme.metrics.panelRadius
+            )
+            NSColor.windowBackgroundColor.withAlphaComponent(0.96).setFill()
+            background.fill()
+            NSColor.separatorColor.setStroke()
+            background.lineWidth = 1
+            background.stroke()
+        }
+
+        drawCaptionAndDividers(
+            captionColor: NSColor.labelColor.withAlphaComponent(0.76),
+            dividerColor: NSColor.labelColor.withAlphaComponent(0.16)
+        )
+
+        let baseTileFill = isDark
+            ? NSColor.white.withAlphaComponent(0.22)
+            : NSColor.black.withAlphaComponent(0.14)
+        let groupHoveredTileFill = isDark
+            ? NSColor.white.withAlphaComponent(0.32)
+            : NSColor.black.withAlphaComponent(0.22)
+        let activeTileFill = isDark
+            ? NSColor.white.withAlphaComponent(0.94)
+            : NSColor.black.withAlphaComponent(0.82)
+        let tileBorder = isDark
+            ? NSColor.white.withAlphaComponent(0.20)
+            : NSColor.black.withAlphaComponent(0.10)
+
+        for layout in thumbnails.indices {
+            let isHoveredLayout = hovered?.layout == layout
+            for (zone, tile) in tiles(of: layout).enumerated() {
+                let isHovered = isHoveredLayout && hovered?.zone == zone
+                let path = NSBezierPath(roundedRect: tile, xRadius: 5, yRadius: 5)
+                let fillColor = isHovered
+                    ? activeTileFill
+                    : (isHoveredLayout ? groupHoveredTileFill : baseTileFill)
+                fillColor.setFill()
+                path.fill()
+
+                if !isHovered {
+                    let strokeRect = tile.insetBy(dx: 0.25, dy: 0.25)
+                    let strokePath = NSBezierPath(roundedRect: strokeRect, xRadius: 4.75, yRadius: 4.75)
+                    tileBorder.setStroke()
+                    strokePath.lineWidth = 0.5
+                    strokePath.stroke()
+                }
+            }
+        }
+    }
+
+    private func drawNeumorphic(theme: RaptoTheme, isDark: Bool) {
+        let base = theme.palette.resolvedBaseNSColor(isDark: isDark)
+        let darkShadow = theme.palette.shadowDark.nsColor(isDark: isDark)
+        let lightShadow = theme.palette.shadowLight.nsColor(isDark: isDark)
+        let accent = theme.palette.resolvedAccentNSColor(isDark: isDark)
+        let radius = theme.metrics.panelRadius
+
+        let panelRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let panelPath = NSBezierPath(roundedRect: panelRect, xRadius: radius, yRadius: radius)
+        base.setFill()
+        panelPath.fill()
+
+        // Crisp bevel border matching Rapto's matte Settings surfaces
+        lightShadow.withAlphaComponent(isDark ? 0.45 : 0.90).setStroke()
+        panelPath.lineWidth = 1
+        panelPath.stroke()
+
+        drawCaptionAndDividers(
+            captionColor: theme.palette.resolvedSecondaryTextNSColor(isDark: isDark),
+            dividerColor: darkShadow.withAlphaComponent(isDark ? 0.75 : 0.55)
+        )
+
+        let insetTileBase = isDark
+            ? darkShadow.blended(withFraction: 0.45, of: base) ?? darkShadow
+            : darkShadow.blended(withFraction: 0.55, of: base) ?? darkShadow
+        let groupTileBase = isDark
+            ? lightShadow.blended(withFraction: 0.55, of: base) ?? base
+            : lightShadow.blended(withFraction: 0.35, of: base) ?? base
+
+        for layout in thumbnails.indices {
+            let isHoveredLayout = hovered?.layout == layout
+            for (zone, tile) in tiles(of: layout).enumerated() {
+                let isHovered = isHoveredLayout && hovered?.zone == zone
+                let path = NSBezierPath(roundedRect: tile, xRadius: 5, yRadius: 5)
+                if isHovered {
+                    accent.setFill()
+                    path.fill()
+                } else {
+                    (isHoveredLayout ? groupTileBase : insetTileBase).setFill()
+                    path.fill()
+                    // Subtle carved inset rim
+                    let strokeRect = tile.insetBy(dx: 0.35, dy: 0.35)
+                    let strokePath = NSBezierPath(roundedRect: strokeRect, xRadius: 4.65, yRadius: 4.65)
+                    (isHoveredLayout ? lightShadow : darkShadow).withAlphaComponent(isDark ? 0.55 : 0.45).setStroke()
+                    strokePath.lineWidth = 0.75
+                    strokePath.stroke()
+                }
+            }
+        }
+    }
+
+    private func drawCaptionAndDividers(captionColor: NSColor, dividerColor: NSColor) {
         if let caption, let topOfThumbnails = thumbnails.map(\.maxY).max() {
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center
             let attributes: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.82),
+                .foregroundColor: captionColor,
                 .paragraphStyle: paragraph
             ]
             let attrString = NSAttributedString(string: caption, attributes: attributes)
@@ -377,8 +511,9 @@ private final class PickerView: NSView {
             let line = NSBezierPath()
             line.move(to: CGPoint(x: dividerX, y: first.minY + 4))
             line.line(to: CGPoint(x: dividerX, y: first.maxY - 4))
-            NSColor.white.withAlphaComponent(0.18).setStroke()
+            dividerColor.setStroke()
             line.lineWidth = 1
+            line.lineCapStyle = .round
             line.stroke()
         }
 
@@ -386,18 +521,10 @@ private final class PickerView: NSView {
             let line = NSBezierPath()
             line.move(to: CGPoint(x: DragSnapLayoutPicker.padding + 6, y: dividerY))
             line.line(to: CGPoint(x: bounds.width - DragSnapLayoutPicker.padding - 6, y: dividerY))
-            NSColor.white.withAlphaComponent(0.18).setStroke()
+            dividerColor.setStroke()
             line.lineWidth = 1
+            line.lineCapStyle = .round
             line.stroke()
-        }
-
-        for layout in thumbnails.indices {
-            for (zone, tile) in tiles(of: layout).enumerated() {
-                let path = NSBezierPath(roundedRect: tile, xRadius: 4, yRadius: 4)
-                let isHovered = hovered?.layout == layout && hovered?.zone == zone
-                (isHovered ? NSColor.systemBlue : NSColor.white.withAlphaComponent(0.18)).setFill()
-                path.fill()
-            }
         }
     }
 }

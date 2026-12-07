@@ -88,6 +88,8 @@ final class SettingsNavigation: ObservableObject {
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
     @ObservedObject private var navigation = SettingsNavigation.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @FocusState private var isSearchFocused: Bool
     @State private var findKeyMonitor: Any?
 
@@ -95,6 +97,7 @@ struct SettingsView: View {
     private var isSearching: Bool {
         !navigation.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
+    private var isLiquidGlass: Bool { themeManager.current.isLiquidGlass }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -102,7 +105,7 @@ struct SettingsView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.neuTextSecondary)
+                        .foregroundStyle(themeManager.current.palette.textSecondaryColor)
 
                     TextField("Search…", text: $navigation.searchQuery)
                         .textFieldStyle(.plain)
@@ -123,7 +126,7 @@ struct SettingsView: View {
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 12))
-                                .foregroundStyle(.neuTextSecondary)
+                                .foregroundStyle(themeManager.current.palette.textSecondaryColor)
                         }
                         .buttonStyle(.plain)
                         .help("Clear search")
@@ -152,7 +155,7 @@ struct SettingsView: View {
             }
             .padding(AppSpacing.md)
             .frame(width: 205)
-            .neuRaised(cornerRadius: AppRadius.xxl)
+            .modifier(SettingsSidebarChromeModifier(isLiquidGlass: isLiquidGlass, reduceTransparency: reduceTransparency))
             .padding(.leading, AppSpacing.lg)
             .padding(.bottom, AppSpacing.lg)
             .padding(.top, AppSpacing.sm)
@@ -198,13 +201,16 @@ struct SettingsView: View {
                 .padding(24)
             }
             .defaultScrollAnchor(.top)
-            .id(isSearching ? "search" : selectedTab.rawValue)
+            .id("\(themeManager.current.id)-\(isSearching ? "search" : selectedTab.rawValue)")
             .frame(minWidth: 500)
         }
         .frame(minWidth: 720, minHeight: 520)
-        .background(Color.neuBase.ignoresSafeArea())
-        .tint(.neuAccent)
+        .background(themeManager.current.palette.baseColor.ignoresSafeArea())
+        .tint(themeManager.current.palette.accentColor)
         .environmentObject(appState)
+        .onChange(of: themeManager.current.id) { _, _ in
+            SettingsWindowController.shared.applyTheme()
+        }
         .onAppear {
             installFindMonitor()
         }
@@ -312,29 +318,52 @@ private struct SettingsSearchResultsView: View {
     }
 }
 
+/// Floating Liquid Glass sidebar in macOS 26 theme; carved matte panel in Neumorphism.
+private struct SettingsSidebarChromeModifier: ViewModifier {
+    let isLiquidGlass: Bool
+    let reduceTransparency: Bool
+
+    func body(content: Content) -> some View {
+        if isLiquidGlass {
+            content.raptoGlass(
+                in: RoundedRectangle(cornerRadius: AppRadius.xl + 2, style: .continuous),
+                reduceTransparency: reduceTransparency
+            )
+        } else {
+            content.neuRaised(cornerRadius: AppRadius.xxl)
+        }
+    }
+}
+
 // MARK: - Sidebar Row
 
-/// Navigation row: flat at rest, pressed into the panel when selected.
+/// Navigation row: crisp Liquid Glass selection pill in macOS 26 theme, carved inset in Neumorphism.
 private struct SettingsSidebarRow: View {
     let tab: SettingsTab
     var badgeText: String? = nil
     let isSelected: Bool
     let action: () -> Void
 
+    @ObservedObject private var themeManager = ThemeManager.shared
     @State private var isHovered = false
 
     var body: some View {
+        let isLiquidGlass = themeManager.current.isLiquidGlass
+        let accent = themeManager.current.palette.accentColor
+        let secondary = themeManager.current.palette.textSecondaryColor
+        let rowShape = RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous)
+
         Button(action: action) {
             HStack(spacing: AppSpacing.md) {
                 Image(systemName: tab.icon)
                     .font(.system(size: 13, weight: .medium))
                     .frame(width: 20)
-                    .foregroundStyle(isSelected ? .neuAccent : .neuTextSecondary)
+                    .foregroundStyle(isSelected ? accent : secondary)
 
                 Text(tab.rawValue)
                     .font(.subheadline)
                     .fontWeight(isSelected ? .semibold : .regular)
-                    .foregroundStyle(isSelected ? Color.neuAccent : Color.primary)
+                    .foregroundStyle(isSelected ? accent : Color.primary)
                     .lineLimit(1)
 
                 Spacer(minLength: 0)
@@ -342,7 +371,7 @@ private struct SettingsSidebarRow: View {
                 if let badgeText {
                     Text(badgeText)
                         .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(isSelected ? Color.neuAccent : Color.neuTextSecondary)
+                        .foregroundStyle(isSelected ? accent : secondary)
                         .monospacedDigit()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1.5)
@@ -352,10 +381,20 @@ private struct SettingsSidebarRow: View {
             .padding(.horizontal, AppSpacing.md)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .neuSurface(
-                RoundedRectangle(cornerRadius: AppRadius.md, style: .continuous),
-                level: isSelected ? .inset(.small) : (isHovered ? .raised(.small) : .flat)
-            )
+            .background {
+                if isLiquidGlass {
+                    if isSelected {
+                        rowShape.fill(accent.opacity(0.16))
+                    } else if isHovered {
+                        rowShape.fill(Color.primary.opacity(0.06))
+                    }
+                } else {
+                    NeuSurface(
+                        shape: rowShape,
+                        level: isSelected ? .inset(.small) : (isHovered ? .raised(.small) : .flat)
+                    )
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1887,6 +1926,7 @@ class SettingsWindowController: NSObject, NSWindowDelegate {
     /// Sheets follow their parent window, so the app picker changes with it
     func applyTheme() {
         window?.appearance = SettingsTheme.saved.appearance
+        window?.backgroundColor = ThemeManager.shared.current.palette.baseNSColor
     }
 
     // MARK: - NSWindowDelegate

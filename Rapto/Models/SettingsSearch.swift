@@ -175,6 +175,14 @@ enum SettingsSearch {
         ),
 
         SettingsSearchEntry(
+            id: "appearance.visualStyle",
+            title: "Visual Style (macOS / Neumorphic)",
+            subtitle: "Switch the look of Settings, Desktops Bar, snap zones, and overlays",
+            section: "Theme",
+            tab: .appearance,
+            keywords: ["macos", "liquid glass", "neumorphic", "neumorphism", "theme", "style", "glass", "look", "appearance"]
+        ),
+        SettingsSearchEntry(
             id: "appearance.theme",
             title: "Settings Window Theme",
             subtitle: "System, Light or Dark appearance for Rapto Settings",

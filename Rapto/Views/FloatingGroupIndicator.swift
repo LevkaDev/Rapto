@@ -90,7 +90,7 @@ class FloatingGroupIndicatorWindow: NSPanel {
         self.collectionBehavior = [.stationary, .fullScreenAuxiliary, .ignoresCycle]
         self.isOpaque = false
         self.backgroundColor = .clear
-        self.hasShadow = false  // SwiftUI handles shadow
+        self.hasShadow = true
         self.ignoresMouseEvents = false
         self.acceptsMouseMovedEvents = false
     }
@@ -506,6 +506,7 @@ class FloatingGroupIndicatorManager {
             )
         )
         window.contentView = contentView
+        window.invalidateShadow()
     }
     
     /// Activate the neighbour of the current active window in icon order (-1 = left, +1 = right), wrapping around
@@ -765,6 +766,7 @@ struct GroupIndicatorBadge: View {
     let onStep: (Int) -> Void
     let isScrollEnabled: Bool
     
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHovered = false
     
     var body: some View {
@@ -773,35 +775,34 @@ struct GroupIndicatorBadge: View {
             onScrollDown: { onStep(1) },
             isScrollEnabled: isScrollEnabled
         ) {
-            HStack(spacing: size.iconSpacing) {
-                ForEach(0..<appIcons.count, id: \.self) { index in
-                    iconView(appIcons[index])
-                        .frame(width: size.iconSize, height: size.iconSize)
-                        .opacity(isNotResponding(index) ? 0.2 : (index == activeIndex ? 1.0 : 0.5))
-                        .contentShape(Rectangle())
-                        .help(isNotResponding(index) ? "Not responding" : "")
-                        .onTapGesture {
-                            onSelect(index)
-                        }
+            badgeSurface {
+                HStack(spacing: size.iconSpacing) {
+                    ForEach(0..<appIcons.count, id: \.self) { index in
+                        iconView(appIcons[index])
+                            .frame(width: size.iconSize, height: size.iconSize)
+                            .opacity(isNotResponding(index) ? 0.2 : (index == activeIndex ? 1.0 : (isHovered ? 0.65 : 0.48)))
+                            .contentShape(Rectangle())
+                            .help(isNotResponding(index) ? "Not responding" : "")
+                            .onTapGesture {
+                                onSelect(index)
+                            }
+                    }
                 }
+                .padding(.horizontal, size.horizontalPadding)
+                .padding(.vertical, size.verticalPadding)
             }
-            .padding(.horizontal, size.horizontalPadding)
-            .padding(.vertical, size.verticalPadding)
-            .background(
-                Capsule()
-                    .fill(.ultraThinMaterial)
-            )
-            .overlay(
-                Capsule()
-                    .stroke(Color.white.opacity(0.3), lineWidth: 1)
-            )
-            .scaleEffect(isHovered ? 1.05 : 1.0)
-            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isHovered)
+            .animation(.easeOut(duration: 0.14), value: isHovered)
             .onHover { hovering in
                 isHovered = hovering
             }
         }
         .fixedSize()
+    }
+
+    @ViewBuilder
+    private func badgeSurface<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        content()
+            .raptoGlass(in: Capsule(), interactive: true, reduceTransparency: reduceTransparency)
     }
     
     private func isNotResponding(_ index: Int) -> Bool {
@@ -818,7 +819,7 @@ struct GroupIndicatorBadge: View {
             Image(systemName: "macwindow")
                 .resizable()
                 .aspectRatio(contentMode: .fit)
-                .foregroundColor(.white)
+                .foregroundStyle(.primary)
                 .padding(size.iconSize * 0.15)
         }
     }
