@@ -17,8 +17,9 @@ struct ZoneIndicator: View {
     
     @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorScheme) private var colorScheme
     
-    private var accent: Color { themeManager.current.palette.accentColor }
+    private var accent: Color { themeManager.current.palette.resolvedAccentColor(isDark: colorScheme == .dark) }
     
     private let previewWidth: CGFloat = 120
     private let previewHeight: CGFloat = 75

@@ -177,9 +177,9 @@ struct NeuSurface<S: InsettableShape>: View {
 
     private var neumorphicSurface: some View {
         let palette = themeManager.current.palette
-        let base = palette.baseColor
-        let darkShadow = palette.shadowDarkColor
-        let lightShadow = palette.shadowLightColor
+        let base = palette.resolvedBaseColor(isDark: isDark)
+        let darkShadow = palette.resolvedShadowDarkColor(isDark: isDark)
+        let lightShadow = palette.resolvedShadowLightColor(isDark: isDark)
 
         return ZStack {
             switch level {
@@ -283,7 +283,8 @@ struct NeuButtonStyle: ButtonStyle {
 
         private var labelColor: Color {
             let palette = themeManager.current.palette
-            guard isEnabled else { return palette.textSecondaryColor.opacity(0.6) }
+            let isDark = colorScheme == .dark
+            guard isEnabled else { return palette.resolvedSecondaryTextColor(isDark: isDark).opacity(0.6) }
             if isLiquidGlass {
                 switch kind {
                 case .primary: return .white
@@ -292,9 +293,9 @@ struct NeuButtonStyle: ButtonStyle {
                 }
             } else {
                 switch kind {
-                case .primary: return palette.accentColor
+                case .primary: return palette.resolvedAccentColor(isDark: isDark)
                 case .standard: return .primary
-                case .destructive: return palette.recordingColor
+                case .destructive: return Color(nsColor: palette.recording.nsColor(isDark: isDark))
                 }
             }
         }
