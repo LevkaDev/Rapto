@@ -85,10 +85,11 @@ struct WindowThumbnail: View {
     let onTap: () -> Void
     
     @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.colorScheme) private var colorScheme
     @State private var thumbnail: NSImage?
     @State private var isHovered: Bool = false
     
-    private var accent: Color { themeManager.current.palette.accentColor }
+    private var accent: Color { themeManager.current.palette.resolvedAccentColor(isDark: colorScheme == .dark) }
     
     var body: some View {
         let thumbShape = RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous)

@@ -13,13 +13,14 @@ struct GridTemplatePreview: View {
     let isSelected: Bool
     
     @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.colorScheme) private var colorScheme
     
     private let previewWidth: CGFloat = 100
     private let previewHeight: CGFloat = 62
     
     @State private var isHovered: Bool = false
     
-    private var accent: Color { themeManager.current.palette.accentColor }
+    private var accent: Color { themeManager.current.palette.resolvedAccentColor(isDark: colorScheme == .dark) }
     
     var body: some View {
         let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)

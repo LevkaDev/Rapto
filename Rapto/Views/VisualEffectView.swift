@@ -59,13 +59,13 @@ private struct RaptoSurfaceModifier<S: InsettableShape>: ViewModifier {
             content
                 .background {
                     shape
-                        .fill(palette.baseColor)
+                        .fill(palette.resolvedBaseColor(isDark: isDark))
                         .overlay {
                             shape.strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        palette.shadowLightColor.opacity(isDark ? 0.55 : 0.95),
-                                        palette.shadowDarkColor.opacity(isDark ? 0.65 : 0.40)
+                                        palette.resolvedShadowLightColor(isDark: isDark).opacity(isDark ? 0.55 : 0.95),
+                                        palette.resolvedShadowDarkColor(isDark: isDark).opacity(isDark ? 0.65 : 0.40)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing

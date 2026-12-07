@@ -82,6 +82,26 @@ nonisolated struct ThemePalette: Equatable, Hashable, Sendable {
         textSecondary?.nsColor(isDark: isDark) ?? .secondaryLabelColor
     }
 
+    func resolvedBaseColor(isDark: Bool) -> Color {
+        surfaceBase.map { Color(nsColor: $0.nsColor(isDark: isDark)) } ?? Color(nsColor: .windowBackgroundColor)
+    }
+
+    func resolvedAccentColor(isDark: Bool) -> Color {
+        accent.map { Color(nsColor: $0.nsColor(isDark: isDark)) } ?? Color.accentColor
+    }
+
+    func resolvedSecondaryTextColor(isDark: Bool) -> Color {
+        textSecondary.map { Color(nsColor: $0.nsColor(isDark: isDark)) } ?? Color.secondary
+    }
+
+    func resolvedShadowDarkColor(isDark: Bool) -> Color {
+        Color(nsColor: shadowDark.nsColor(isDark: isDark))
+    }
+
+    func resolvedShadowLightColor(isDark: Bool) -> Color {
+        Color(nsColor: shadowLight.nsColor(isDark: isDark))
+    }
+
     var baseNSColor: NSColor {
         surfaceBase?.dynamicNSColor ?? .windowBackgroundColor
     }

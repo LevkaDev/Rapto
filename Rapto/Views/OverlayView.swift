@@ -34,7 +34,7 @@ struct OverlayView: View {
             }
         }
         .environment(\.colorScheme, .dark)
-        .tint(themeManager.current.palette.accentColor)
+        .tint(themeManager.current.palette.resolvedAccentColor(isDark: true))
         .onAppear {
             debugLog("OverlayView", "onAppear called - overlay opened")
             // Screen recording permission is only requested during onboarding

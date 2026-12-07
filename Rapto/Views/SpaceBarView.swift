@@ -180,7 +180,7 @@ struct SpaceBarView: View {
                 .font(.system(size: iconSize * 0.75, weight: .semibold, design: .rounded))
                 .foregroundStyle(
                     space.isCurrent
-                        ? ((look == .glass && themeManager.current.isNeumorphic) ? themeManager.current.palette.accentColor : ink)
+                        ? (themeManager.current.isNeumorphic ? themeManager.current.palette.resolvedAccentColor(isDark: isDark) : ink)
                         : ink.opacity(followsMenuBar ? 0.6 : 0.5)
                 )
                 .frame(minWidth: iconSize - 2, minHeight: iconSize)

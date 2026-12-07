@@ -18,6 +18,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Redesigned `DragSnapPreviewWindow`, `SwapPreviewWindow`, `DragSnapZonesWindow`, and `DragSnapLayoutPicker` with spring-interpolated geometry (`DragSnapSpring`), crystal-clear non-blurring preview lenses (neutral glass in macOS Drag to Snap, teal for Move, orange for Swap, and accented lenses in Neumorphic), and theme-aware centered hint capsules (`LiquidGlassHintPillView`), removing legacy `HintLabel`.
 - Unified `WindowSwitcher`, `SpaceBarView` (`Glass` style and auto-hide indicator), `SpaceBarHint`, `FloatingGroupIndicator`, `GroupTabIndicator`, `OverlayView`, `GridTemplatePicker`, `GridTemplatePreview`, `ZoneIndicator`, `WindowThumbnail`, and `ZoneCreatorView` onto `ThemeManager` and `RaptoSurfaceModifier` (`raptoGlass`), honoring Reduce Transparency and Reduce Motion.
 
+### Fixed
+- Resolved Neumorphic palette tokens (`ThemePalette.resolvedBaseColor`, `resolvedAccentColor`, `resolvedSecondaryTextColor`, `resolvedShadowDarkColor`, `resolvedShadowLightColor`) directly from SwiftUI `colorScheme` in `SpaceBarView`, `RaptoSurfaceModifier`, `NeuSurface`, `NeuButtonStyle`, and dark Layout Overlay views, and applied the Neumorphic active-desktop accent consistently across `Glass`, `Dark`, and `Plain` Desktops Bar styles so dark bars/overlays over Light Mode macOS never fall back to light-mode colors.
+
 ## [6.7] - 2026-12-02
 
 ### Improved
