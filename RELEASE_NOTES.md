@@ -6,6 +6,7 @@
 - Choose between two visual styles in Settings → Appearance: **macOS** (default, native Liquid Glass across Settings, snap zones, and floating panels) and **Neumorphic** (Rapto's sculpted matte look across the whole app).
 
 ### Improvements
+- Redesigned the floating group indicator across Small, Medium, and Large sizes with smoother switching and a new **Vertical** orientation in Settings → Behavior to keep the top corners of windows clear.
 - Drag to Snap, Move, and Swap previews now glide smoothly into place and keep the windows underneath crisp and readable, with clear color distinction between snapping, moving, and swapping.
 - Rapto now lets you know when macOS desktop settings interfere with your layouts — if macOS automatically rearranges your desktops, or on multiple displays when "Displays have separate Spaces" is turned off — with a quick link to System Settings and an option to dismiss.
 

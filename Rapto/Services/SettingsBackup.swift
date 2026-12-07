@@ -31,7 +31,7 @@ enum SettingsBackup {
         "windowGap", "screenEdgeGap", "redirectNewWindowsToAppMonitor",
         "defaultModeForNewSpaces", "defaultTemplateForNewSpaces",
         "isGroupingEnabled", "enableScrollToSwitch", "autoGroupSameApp",
-        "groupIndicatorSize", "groupIndicatorPosition", "groupIndicatorsHidden",
+        "groupIndicatorSize", "groupIndicatorPosition", "groupIndicatorOrientation", "groupIndicatorsHidden",
         "swapRequiresOption", "moveRequiresShift", "minimizeOthersOnApply",
         "autoTilingPreferences", "SUEnableAutomaticChecks",
         // Appearance

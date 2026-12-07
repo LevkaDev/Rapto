@@ -8,15 +8,23 @@
 
 import SwiftUI
 import AppKit
+import Combine
 
-enum GroupIndicatorPosition: String, CaseIterable, Identifiable {
+nonisolated enum GroupIndicatorPosition: String, CaseIterable, Identifiable {
     case left = "Left"
     case right = "Right"
     
     var id: String { rawValue }
 }
 
-enum GroupIndicatorSize: String, CaseIterable, Identifiable {
+nonisolated enum GroupIndicatorOrientation: String, CaseIterable, Identifiable {
+    case horizontal = "Horizontal"
+    case vertical = "Vertical"
+
+    var id: String { rawValue }
+}
+
+nonisolated enum GroupIndicatorSize: String, CaseIterable, Identifiable {
     case small = "Small"
     case medium = "Medium"
     case large = "Large"
@@ -25,53 +33,134 @@ enum GroupIndicatorSize: String, CaseIterable, Identifiable {
     
     var iconSize: CGFloat {
         switch self {
-        case .small: return 24
-        case .medium: return 36
-        case .large: return 48
-        }
-    }
-    
-    /// Horizontal padding for the capsule
-    var paddingH: CGFloat {
-        switch self {
-        case .small: return 16
+        case .small: return 18
         case .medium: return 24
         case .large: return 32
         }
     }
-    
+
+    /// Square tap-target and active-pill footprint for one window icon.
+    var cellSize: CGFloat {
+        switch self {
+        case .small: return 26
+        case .medium: return 34
+        case .large: return 44
+        }
+    }
+
     var iconSpacing: CGFloat {
         switch self {
-        case .small: return 8
-        case .medium: return 12
-        case .large: return 16
+        case .small: return 2
+        case .medium: return 4
+        case .large: return 5
         }
     }
-    
-    var indicatorHeight: CGFloat {
+
+    /// Uniform inset between the outer capsule and the icon cells.
+    var outerPadding: CGFloat {
         switch self {
-        case .small: return 40
-        case .medium: return 56
-        case .large: return 72
+        case .small: return 3
+        case .medium: return 4
+        case .large: return 5
         }
     }
-    
-    /// Vertical padding for the badge content
-    var verticalPadding: CGFloat {
+
+    /// Length of the miniature active-window accent indicator along the primary axis.
+    var activeBarLength: CGFloat {
         switch self {
-        case .small: return 8
-        case .medium: return 10
-        case .large: return 12
+        case .small: return 5
+        case .medium: return 7
+        case .large: return 9
         }
     }
-    
-    /// Horizontal padding for the badge content
-    var horizontalPadding: CGFloat {
+
+    /// Length of the vertical side accent bar along the icon's edge.
+    var verticalBarLength: CGFloat {
         switch self {
-        case .small: return 8
-        case .medium: return 12
-        case .large: return 16
+        case .small: return 7
+        case .medium: return 9
+        case .large: return 11
         }
+    }
+
+    /// Thickness of the miniature active-window accent indicator.
+    var activeBarThickness: CGFloat {
+        switch self {
+        case .small: return 2.0
+        case .medium: return 2.25
+        case .large: return 2.5
+        }
+    }
+
+    /// Inset of the active accent bar from the edge of its icon cell.
+    var activeBarInset: CGFloat {
+        switch self {
+        case .small: return 1.0
+        case .medium: return 1.25
+        case .large: return 1.5
+        }
+    }
+
+    /// Thickness of the capsule along its minor axis (`32 / 42 / 54 pt`).
+    var capsuleThickness: CGFloat {
+        cellSize + outerPadding * 2
+    }
+}
+
+/// Pure geometry helpers for the floating group indicator, kept side-effect free for unit testing.
+nonisolated enum GroupIndicatorGeometry {
+    static let slotMargin: CGFloat = 8
+
+    static func badgeSize(
+        windowCount: Int,
+        size: GroupIndicatorSize,
+        orientation: GroupIndicatorOrientation
+    ) -> CGSize {
+        let count = max(1, windowCount)
+        let primary = CGFloat(count) * size.cellSize
+            + CGFloat(max(0, count - 1)) * size.iconSpacing
+            + size.outerPadding * 2
+        let cross = size.capsuleThickness
+        switch orientation {
+        case .horizontal:
+            return CGSize(width: primary, height: cross)
+        case .vertical:
+            return CGSize(width: cross, height: primary)
+        }
+    }
+
+    /// Computes the indicator window frame in AppKit coordinates (bottom-left origin)
+    /// from a slot frame in CG coordinates (top-left origin).
+    static func frame(
+        forSlotCG slotFrame: CGRect,
+        primaryScreenHeight: CGFloat,
+        windowCount: Int,
+        size: GroupIndicatorSize,
+        position: GroupIndicatorPosition,
+        orientation: GroupIndicatorOrientation
+    ) -> NSRect {
+        let badge = badgeSize(windowCount: windowCount, size: size, orientation: orientation)
+        let xPos: CGFloat
+        switch position {
+        case .left:
+            xPos = slotFrame.minX + slotMargin
+        case .right:
+            xPos = slotFrame.maxX - badge.width - slotMargin
+        }
+
+        let cgY: CGFloat
+        switch orientation {
+        case .horizontal:
+            cgY = slotFrame.minY + slotMargin
+        case .vertical:
+            let centered = slotFrame.midY - badge.height / 2
+            let minY = slotFrame.minY + slotMargin
+            let maxY = max(minY, slotFrame.maxY - badge.height - slotMargin)
+            cgY = min(max(centered, minY), maxY)
+        }
+
+        let appKitY = primaryScreenHeight - (cgY + badge.height)
+        return NSRect(x: xPos.rounded(), y: appKitY.rounded(), width: badge.width, height: badge.height)
     }
 }
 
@@ -92,7 +181,7 @@ class FloatingGroupIndicatorWindow: NSPanel {
         self.backgroundColor = .clear
         self.hasShadow = true
         self.ignoresMouseEvents = false
-        self.acceptsMouseMovedEvents = false
+        self.acceptsMouseMovedEvents = true
     }
     
     /// Area (AppKit coordinates) the indicator may be dragged within
@@ -182,6 +271,7 @@ class FloatingGroupIndicatorManager {
     private typealias IndicatorKey = String
     
     private var indicatorWindows: [IndicatorKey: FloatingGroupIndicatorWindow] = [:]
+    private var indicatorModels: [IndicatorKey: GroupIndicatorModel] = [:]
     private weak var appState: AppState?
     
     var indicatorSize: GroupIndicatorSize = .large {
@@ -228,7 +318,9 @@ class FloatingGroupIndicatorManager {
         let orderedWindowIDs: [CGWindowID]
         let activeWindowID: CGWindowID?
         let frame: CGRect
-        let hasMixedApps: Bool
+        let size: GroupIndicatorSize
+        let orientation: GroupIndicatorOrientation
+        let position: GroupIndicatorPosition
         /// Their icons are dimmed
         let notRespondingWindowIDs: [CGWindowID]
     }
@@ -328,6 +420,7 @@ class FloatingGroupIndicatorManager {
                 debugLog("FloatingIndicator", " 🔴 Closing indicator for key: \(key) (slot no longer has 2+ visible windows)")
                 indicatorWindows[key]?.close()
                 indicatorWindows.removeValue(forKey: key)
+                indicatorModels.removeValue(forKey: key)
                 lastSlotState.removeValue(forKey: key)
             }
         }
@@ -346,40 +439,27 @@ class FloatingGroupIndicatorManager {
                 if let existingWindow = indicatorWindows[indicatorKey] {
                     existingWindow.close()
                     indicatorWindows.removeValue(forKey: indicatorKey)
+                    indicatorModels.removeValue(forKey: indicatorKey)
                     lastSlotState.removeValue(forKey: indicatorKey)
                 }
                 continue
             }
             
             let size = indicatorSize
-            let iconsWidth = CGFloat(visibleWindowCount) * size.iconSize + CGFloat(max(0, visibleWindowCount - 1)) * size.iconSpacing
-            let indicatorWidth = size.paddingH + iconsWidth
-            let indicatorSizeValue = CGSize(width: indicatorWidth, height: size.indicatorHeight)
-            
-            let margin: CGFloat = 8
             let indicatorPosition = appState.groupIndicatorPosition
-            let xPos: CGFloat
-            switch indicatorPosition {
-            case .left:
-                xPos = slot.frame.minX + margin
-            case .right:
-                xPos = slot.frame.maxX - indicatorSizeValue.width - margin
-            }
+            let indicatorOrientation = appState.groupIndicatorOrientation
 
             // Use primary screen height for CG to AppKit coordinate conversion
             // NSScreen.main changes based on active window, but CG coordinates are always
             // relative to primary screen (top-left origin)
             let primaryScreenHeight = NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 1440
-            // Slot.frame is in CG coordinates (top-left origin)
-            // Convert to AppKit coordinates (bottom-left origin) for NSWindow positioning
-            // CG Y -> AppKit Y: appKitY = primaryScreenHeight - cgY - height
-            let indicatorAppKitY = primaryScreenHeight - (slot.frame.minY + indicatorSizeValue.height + margin)
-            
-            let indicatorFrame = NSRect(
-                x: xPos,
-                y: indicatorAppKitY,
-                width: indicatorSizeValue.width,
-                height: indicatorSizeValue.height
+            let indicatorFrame = GroupIndicatorGeometry.frame(
+                forSlotCG: slot.frame,
+                primaryScreenHeight: primaryScreenHeight,
+                windowCount: visibleWindowCount,
+                size: size,
+                position: indicatorPosition,
+                orientation: indicatorOrientation
             )
 
             let slotAppKitFrame = NSRect(
@@ -400,13 +480,16 @@ class FloatingGroupIndicatorManager {
             // visibleWindows is in z-order (front to back), so the first one is the active window
             let stableWindows = stableOrder(for: indicatorKey, windows: visibleWindows)
             let activeWindowID = visibleWindows.first?.windowID
+            let notRespondingFlags = stableWindows.map { !AppResponsiveness.isResponding($0.ownerPID) }
             
             let cacheEntry = SlotCacheEntry(
                 orderedWindowIDs: stableWindows.map { $0.windowID },
                 activeWindowID: activeWindowID,
                 frame: slot.frame,
-                hasMixedApps: visibleWindows.count >= 2 && Set(visibleWindows.compactMap { $0.bundleIdentifier }).count > 1,
-                notRespondingWindowIDs: stableWindows.filter { !AppResponsiveness.isResponding($0.ownerPID) }.map { $0.windowID }
+                size: size,
+                orientation: indicatorOrientation,
+                position: indicatorPosition,
+                notRespondingWindowIDs: zip(stableWindows, notRespondingFlags).compactMap { $1 ? $0.windowID : nil }
             )
             
             // An indicator stays on the desktop it was shown on, and desktops with the same template
@@ -415,6 +498,7 @@ class FloatingGroupIndicatorManager {
                 debugLog("FloatingIndicator", "Indicator for \(indicatorKey) is on another desktop, making it again")
                 staleWindow.close()
                 indicatorWindows.removeValue(forKey: indicatorKey)
+                indicatorModels.removeValue(forKey: indicatorKey)
                 lastSlotState.removeValue(forKey: indicatorKey)
             }
 
@@ -480,32 +564,67 @@ class FloatingGroupIndicatorManager {
     
     private func updateContent(for window: FloatingGroupIndicatorWindow, key: IndicatorKey, slotIndex: Int, screenID: String, windows: [WindowInfo], activeWindowID: CGWindowID?) {
         guard let appState = appState else { return }
-        
-        let appIcons = windows.map { getAppIcon(for: $0) }
-        let activeIndex = windows.firstIndex(where: { $0.windowID == activeWindowID }) ?? 0
-        let isMixedApps = windows.count >= 2 && Set(windows.compactMap { $0.bundleIdentifier }).count > 1
-        
-        let contentView = NSHostingView(rootView:
-            GroupIndicatorBadge(
-                windowCount: windows.count,
-                activeIndex: activeIndex,
-                isMixedApps: isMixedApps,
-                appIcons: appIcons,
-                notResponding: windows.map { !AppResponsiveness.isResponding($0.ownerPID) },
-                size: indicatorSize,
-                onSelect: { [weak self] index in
-                    guard let self = self, let windows = self.orderedWindows[key], index < windows.count else { return }
-                    debugLog("FloatingIndicator", "=== SELECT icon \(index) === slot \(slotIndex) on screen \(screenID)")
-                    self.activateWindow(windows[index].windowID, key: key, slotIndex: slotIndex, screenID: screenID)
-                },
-                onStep: { [weak self] offset in
-                    debugLog("FloatingIndicator", "=== STEP \(offset) === slot \(slotIndex) on screen \(screenID)")
-                    self?.stepActiveWindow(by: offset, key: key, slotIndex: slotIndex, screenID: screenID)
-                },
-                isScrollEnabled: appState.enableScrollToSwitch
+
+        let items: [GroupIndicatorItem] = windows.map { win in
+            let frozen = !AppResponsiveness.isResponding(win.ownerPID)
+            return GroupIndicatorItem(
+                id: win.windowID,
+                icon: getAppIcon(for: win),
+                isNotResponding: frozen
             )
+        }
+        let resolvedActiveID = activeWindowID ?? windows.first?.windowID
+
+        let onSelect: (Int) -> Void = { [weak self] index in
+            guard let self = self, let windows = self.orderedWindows[key], index < windows.count else { return }
+            debugLog("FloatingIndicator", "=== SELECT icon \(index) === slot \(slotIndex) on screen \(screenID)")
+            self.activateWindow(windows[index].windowID, key: key, slotIndex: slotIndex, screenID: screenID)
+        }
+        let onStep: (Int) -> Void = { [weak self] offset in
+            debugLog("FloatingIndicator", "=== STEP \(offset) === slot \(slotIndex) on screen \(screenID)")
+            self?.stepActiveWindow(by: offset, key: key, slotIndex: slotIndex, screenID: screenID)
+        }
+
+        if let model = indicatorModels[key],
+           let hostingView = window.contentView as? ScrollWheelHostingView<GroupIndicatorBadge> {
+            let geometryChanged = model.items.count != items.count
+                || model.size != indicatorSize
+                || model.orientation != appState.groupIndicatorOrientation
+            model.update(
+                items: items,
+                activeWindowID: resolvedActiveID,
+                size: indicatorSize,
+                orientation: appState.groupIndicatorOrientation,
+                position: appState.groupIndicatorPosition,
+                isScrollEnabled: appState.enableScrollToSwitch,
+                onSelect: onSelect,
+                onStep: onStep
+            )
+            hostingView.isScrollEnabled = appState.enableScrollToSwitch
+            hostingView.onScrollUp = { [weak model] in model?.onStep(-1) }
+            hostingView.onScrollDown = { [weak model] in model?.onStep(1) }
+            if geometryChanged {
+                window.invalidateShadow()
+            }
+            return
+        }
+
+        let model = GroupIndicatorModel(
+            items: items,
+            activeWindowID: resolvedActiveID,
+            size: indicatorSize,
+            orientation: appState.groupIndicatorOrientation,
+            position: appState.groupIndicatorPosition,
+            isScrollEnabled: appState.enableScrollToSwitch,
+            onSelect: onSelect,
+            onStep: onStep
         )
-        window.contentView = contentView
+        indicatorModels[key] = model
+        let hostingView = ScrollWheelHostingView(rootView: GroupIndicatorBadge(model: model))
+        hostingView.isScrollEnabled = appState.enableScrollToSwitch
+        hostingView.onScrollUp = { [weak model] in model?.onStep(-1) }
+        hostingView.onScrollDown = { [weak model] in model?.onStep(1) }
+        window.contentView = hostingView
         window.invalidateShadow()
     }
     
@@ -672,6 +791,7 @@ class FloatingGroupIndicatorManager {
             window.close()
         }
         indicatorWindows.removeAll()
+        indicatorModels.removeAll()
         lastSlotState.removeAll()
         for key in Array(displacedOrigins.keys) {
             clearDisplacement(for: key)
@@ -752,61 +872,201 @@ class FloatingGroupIndicatorManager {
     
 }
 
+struct GroupIndicatorItem: Identifiable {
+    let id: CGWindowID
+    let icon: NSImage?
+    let isNotResponding: Bool
+}
+
+@MainActor
+final class GroupIndicatorModel: ObservableObject {
+    @Published var items: [GroupIndicatorItem]
+    @Published var activeWindowID: CGWindowID?
+    @Published var size: GroupIndicatorSize
+    @Published var orientation: GroupIndicatorOrientation
+    @Published var position: GroupIndicatorPosition
+    @Published var isScrollEnabled: Bool
+    var onSelect: (Int) -> Void
+    var onStep: (Int) -> Void
+
+    init(
+        items: [GroupIndicatorItem],
+        activeWindowID: CGWindowID?,
+        size: GroupIndicatorSize,
+        orientation: GroupIndicatorOrientation,
+        position: GroupIndicatorPosition,
+        isScrollEnabled: Bool,
+        onSelect: @escaping (Int) -> Void,
+        onStep: @escaping (Int) -> Void
+    ) {
+        self.items = items
+        self.activeWindowID = activeWindowID
+        self.size = size
+        self.orientation = orientation
+        self.position = position
+        self.isScrollEnabled = isScrollEnabled
+        self.onSelect = onSelect
+        self.onStep = onStep
+    }
+
+    func update(
+        items: [GroupIndicatorItem],
+        activeWindowID: CGWindowID?,
+        size: GroupIndicatorSize,
+        orientation: GroupIndicatorOrientation,
+        position: GroupIndicatorPosition,
+        isScrollEnabled: Bool,
+        onSelect: @escaping (Int) -> Void,
+        onStep: @escaping (Int) -> Void
+    ) {
+        self.items = items
+        self.activeWindowID = activeWindowID
+        self.size = size
+        self.orientation = orientation
+        self.position = position
+        self.isScrollEnabled = isScrollEnabled
+        self.onSelect = onSelect
+        self.onStep = onStep
+    }
+}
+
 struct GroupIndicatorBadge: View {
-    let windowCount: Int
-    let activeIndex: Int
-    let isMixedApps: Bool
-    /// One entry per window, in icon order; nil when the app icon is unavailable
-    let appIcons: [NSImage?]
-    /// One entry per icon: the app of that window is not answering. Empty means none
-    var notResponding: [Bool] = []
-    let size: GroupIndicatorSize
-    let onSelect: (Int) -> Void
-    /// -1 = activate the window to the left, +1 = to the right
-    let onStep: (Int) -> Void
-    let isScrollEnabled: Bool
-    
+    @ObservedObject var model: GroupIndicatorModel
+
+    @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var isHovered = false
-    
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var activeNamespace
+
+    @State private var isBarHovered = false
+    @State private var hoveredID: CGWindowID?
+
+    private var isNeumorphic: Bool { themeManager.current.isNeumorphic }
+    private var isDark: Bool { colorScheme == .dark }
+    private var palette: ThemePalette { themeManager.current.palette }
+
+    private var indicatorAccent: Color {
+        if isNeumorphic {
+            return palette.resolvedAccentColor(isDark: isDark)
+        }
+        return isDark ? Color.white.opacity(0.92) : Color.accentColor
+    }
+
     var body: some View {
-        ScrollWheelView(
-            onScrollUp: { onStep(-1) },
-            onScrollDown: { onStep(1) },
-            isScrollEnabled: isScrollEnabled
-        ) {
-            badgeSurface {
-                HStack(spacing: size.iconSpacing) {
-                    ForEach(0..<appIcons.count, id: \.self) { index in
-                        iconView(appIcons[index])
-                            .frame(width: size.iconSize, height: size.iconSize)
-                            .opacity(isNotResponding(index) ? 0.2 : (index == activeIndex ? 1.0 : (isHovered ? 0.65 : 0.48)))
-                            .contentShape(Rectangle())
-                            .help(isNotResponding(index) ? "Not responding" : "")
-                            .onTapGesture {
-                                onSelect(index)
-                            }
-                    }
+        Group {
+            if model.orientation == .vertical {
+                VStack(spacing: model.size.iconSpacing) {
+                    itemButtons
                 }
-                .padding(.horizontal, size.horizontalPadding)
-                .padding(.vertical, size.verticalPadding)
+            } else {
+                HStack(spacing: model.size.iconSpacing) {
+                    itemButtons
+                }
             }
-            .animation(.easeOut(duration: 0.14), value: isHovered)
-            .onHover { hovering in
-                isHovered = hovering
+        }
+        .padding(model.size.outerPadding)
+        .raptoGlass(in: Capsule(), interactive: true, reduceTransparency: reduceTransparency)
+        .animation(
+            reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.80),
+            value: model.activeWindowID
+        )
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hoveredID)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isBarHovered)
+        .onHover { hovering in
+            isBarHovered = hovering
+            if !hovering {
+                hoveredID = nil
             }
         }
         .fixedSize()
     }
 
     @ViewBuilder
-    private func badgeSurface<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        content()
-            .raptoGlass(in: Capsule(), interactive: true, reduceTransparency: reduceTransparency)
+    private var itemButtons: some View {
+        ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+            let isActive = item.id == model.activeWindowID
+            let isItemHovered = hoveredID == item.id
+
+            ZStack {
+                if isActive {
+                    activeCellBackground
+                        .matchedGeometryEffect(id: "activeCell", in: activeNamespace)
+                }
+
+                iconView(item.icon)
+                    .frame(width: model.size.iconSize, height: model.size.iconSize)
+                    .opacity(iconOpacity(isActive: isActive, isHovered: isItemHovered, isNotResponding: item.isNotResponding))
+                    .scaleEffect(isItemHovered && !item.isNotResponding ? 1.08 : 1.0)
+                    .offset(
+                        x: (model.orientation == .vertical && isItemHovered && !item.isNotResponding)
+                            ? (model.position == .right ? -1.0 : 1.0)
+                            : 0,
+                        y: (model.orientation == .horizontal && isItemHovered && !item.isNotResponding)
+                            ? -1.0
+                            : 0
+                    )
+
+                if isActive {
+                    activeAccentIndicator
+                        .matchedGeometryEffect(id: "activeDot", in: activeNamespace)
+                }
+            }
+            .frame(width: model.size.cellSize, height: model.size.cellSize)
+            .contentShape(Circle())
+            .onHover { inside in
+                if inside {
+                    hoveredID = item.id
+                } else if hoveredID == item.id {
+                    hoveredID = nil
+                }
+            }
+            .onTapGesture {
+                model.onSelect(index)
+            }
+        }
     }
-    
-    private func isNotResponding(_ index: Int) -> Bool {
-        index < notResponding.count && notResponding[index]
+
+    @ViewBuilder
+    private var activeCellBackground: some View {
+        if isNeumorphic {
+            NeuSurface(shape: Circle(), level: .inset(.small))
+        } else {
+            Circle()
+                .fill(Color.primary.opacity(isDark ? 0.17 : 0.10))
+                .overlay(
+                    Circle()
+                        .strokeBorder(
+                            Color.white.opacity(isDark ? 0.22 : 0.65),
+                            lineWidth: 0.5
+                        )
+                )
+        }
+    }
+
+    @ViewBuilder
+    private var activeAccentIndicator: some View {
+        if model.orientation == .vertical {
+            let alignment: Alignment = model.position == .right ? .trailing : .leading
+            Capsule()
+                .fill(indicatorAccent)
+                .frame(width: model.size.activeBarThickness, height: model.size.verticalBarLength)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                .padding(.horizontal, model.size.activeBarInset)
+        } else {
+            Capsule()
+                .fill(indicatorAccent)
+                .frame(width: model.size.activeBarLength, height: model.size.activeBarThickness)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .padding(.bottom, model.size.activeBarInset)
+        }
+    }
+
+    private func iconOpacity(isActive: Bool, isHovered: Bool, isNotResponding: Bool) -> Double {
+        if isNotResponding { return 0.22 }
+        if isActive { return 1.0 }
+        if isHovered { return 0.92 }
+        return isBarHovered ? 0.68 : 0.50
     }
     
     @ViewBuilder
@@ -820,71 +1080,35 @@ struct GroupIndicatorBadge: View {
                 .resizable()
                 .aspectRatio(contentMode: .fit)
                 .foregroundStyle(.primary)
-                .padding(size.iconSize * 0.15)
+                .padding(model.size.iconSize * 0.15)
         }
     }
 }
 
-struct ScrollWheelView<Content: View>: NSViewRepresentable {
-    let onScrollUp: () -> Void
-    let onScrollDown: () -> Void
-    let isScrollEnabled: Bool
-    let content: () -> Content
-    
-    init(onScrollUp: @escaping () -> Void, onScrollDown: @escaping () -> Void, isScrollEnabled: Bool = true, @ViewBuilder content: @escaping () -> Content) {
-        self.onScrollUp = onScrollUp
-        self.onScrollDown = onScrollDown
-        self.isScrollEnabled = isScrollEnabled
-        self.content = content
-    }
-    
-    func makeNSView(context: Context) -> ScrollWheelNSView {
-        let view = ScrollWheelNSView()
-        view.onScrollUp = onScrollUp
-        view.onScrollDown = onScrollDown
-        view.isScrollEnabled = isScrollEnabled
-        
-        let hostingView = NSHostingView(rootView: content())
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(hostingView)
-        
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: view.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-        
-        return view
-    }
-    
-    func updateNSView(_ nsView: ScrollWheelNSView, context: Context) {
-        nsView.onScrollUp = onScrollUp
-        nsView.onScrollDown = onScrollDown
-        nsView.isScrollEnabled = isScrollEnabled
-    }
-}
-
-class ScrollWheelNSView: NSView {
+/// Hosts the SwiftUI indicator directly while intercepting scroll wheel events to cycle grouped windows.
+final class ScrollWheelHostingView<Content: View>: NSHostingView<Content> {
     var onScrollUp: (() -> Void)?
     var onScrollDown: (() -> Void)?
     var isScrollEnabled: Bool = true
-    
+
     private var lastScrollTime: Date = .distantPast
     private let scrollDebounce: TimeInterval = 0.15
-    
+
     override func scrollWheel(with event: NSEvent) {
-        guard isScrollEnabled else { return }
-        
+        guard isScrollEnabled else {
+            super.scrollWheel(with: event)
+            return
+        }
+
         let now = Date()
         guard now.timeIntervalSince(lastScrollTime) > scrollDebounce else { return }
-        lastScrollTime = now
-        
+
         let deltaY = event.scrollingDeltaY
-        
         if deltaY > 0.5 {
+            lastScrollTime = now
             onScrollUp?()
         } else if deltaY < -0.5 {
+            lastScrollTime = now
             onScrollDown?()
         }
     }
@@ -893,32 +1117,36 @@ class ScrollWheelNSView: NSView {
 #if DEBUG
 struct GroupIndicatorBadge_Previews: PreviewProvider {
     static var previews: some View {
+        let items = [
+            GroupIndicatorItem(id: 1, icon: nil, isNotResponding: false),
+            GroupIndicatorItem(id: 2, icon: nil, isNotResponding: false),
+            GroupIndicatorItem(id: 3, icon: nil, isNotResponding: false)
+        ]
         VStack(spacing: 20) {
-            GroupIndicatorBadge(
-                windowCount: 3,
-                activeIndex: 1,
-                isMixedApps: false,
-                appIcons: [],
-                size: .large,
+            GroupIndicatorBadge(model: GroupIndicatorModel(
+                items: items,
+                activeWindowID: 2,
+                size: .medium,
+                orientation: .horizontal,
+                position: .right,
+                isScrollEnabled: true,
                 onSelect: { _ in },
-                onStep: { _ in },
-                isScrollEnabled: true
-            )
-            
-            GroupIndicatorBadge(
-                windowCount: 2,
-                activeIndex: 0,
-                isMixedApps: true,
-                appIcons: [],
-                size: .large,
+                onStep: { _ in }
+            ))
+            GroupIndicatorBadge(model: GroupIndicatorModel(
+                items: items,
+                activeWindowID: 1,
+                size: .medium,
+                orientation: .vertical,
+                position: .right,
+                isScrollEnabled: true,
                 onSelect: { _ in },
-                onStep: { _ in },
-                isScrollEnabled: true
-            )
+                onStep: { _ in }
+            ))
         }
         .padding()
         .background(Color.gray)
-        .frame(width: 200, height: 150)
+        .frame(width: 240, height: 240)
     }
 }
 #endif

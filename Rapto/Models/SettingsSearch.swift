@@ -123,7 +123,7 @@ enum SettingsSearch {
             subtitle: "Stack multiple windows in one zone, auto-group same app, scroll badge to cycle",
             section: "Window Grouping",
             tab: .behavior,
-            keywords: ["group", "stack", "tabs", "badge", "indicator", "scroll", "cycle", "same app", "follow monitor"]
+            keywords: ["group", "stack", "tabs", "badge", "indicator", "scroll", "cycle", "same app", "follow monitor", "vertical", "horizontal", "orientation"]
         ),
         SettingsSearchEntry(
             id: "behavior.focusMode",
