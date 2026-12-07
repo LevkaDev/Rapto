@@ -95,7 +95,22 @@ struct BehaviorSettingsView: View {
 
                     Divider()
 
-                    SettingsRow("Indicator Position", subtitle: "Corner where indicator appears") {
+                    SettingsRow("Indicator Orientation", subtitle: "Horizontal pill in a corner, or vertical rail along the side edge") {
+                        NeuSegmentedControl(
+                            selection: $appState.groupIndicatorOrientation,
+                            options: GroupIndicatorOrientation.allCases.map { (value: $0, label: $0.rawValue) }
+                        )
+                        .frame(width: 200)
+                    }
+
+                    Divider()
+
+                    SettingsRow(
+                        "Indicator Position",
+                        subtitle: appState.groupIndicatorOrientation == .vertical
+                            ? "Side edge where indicator appears"
+                            : "Top corner where indicator appears"
+                    ) {
                         NeuSegmentedControl(
                             selection: $appState.groupIndicatorPosition,
                             options: GroupIndicatorPosition.allCases.map { (value: $0, label: $0.rawValue) }

@@ -615,6 +615,14 @@ class AppState: ObservableObject {
             groupIndicatorManager?.updateIndicators()
         }
     }
+
+    @Published var groupIndicatorOrientation: GroupIndicatorOrientation = .horizontal {
+        didSet {
+            UserDefaults.standard.set(groupIndicatorOrientation.rawValue, forKey: "groupIndicatorOrientation")
+            groupIndicatorManager?.hideAll()
+            groupIndicatorManager?.updateIndicators()
+        }
+    }
     
     // MARK: - Onboarding
     
@@ -1454,6 +1462,11 @@ class AppState: ObservableObject {
         if let savedPositionRaw = defaults.string(forKey: "groupIndicatorPosition"),
            let savedPosition = GroupIndicatorPosition(rawValue: savedPositionRaw) {
             groupIndicatorPosition = savedPosition
+        }
+
+        if let savedOrientationRaw = defaults.string(forKey: "groupIndicatorOrientation"),
+           let savedOrientation = GroupIndicatorOrientation(rawValue: savedOrientationRaw) {
+            groupIndicatorOrientation = savedOrientation
         }
         
         if defaults.object(forKey: "groupIndicatorsHidden") != nil {

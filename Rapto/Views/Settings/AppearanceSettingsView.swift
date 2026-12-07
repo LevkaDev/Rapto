@@ -93,6 +93,7 @@ struct AppearanceSettingsView: View {
                     highlightColor: Color(nsColor: appState.highlightColor.withAlphaComponent(1)),
                     borderWidth: appState.highlightBorderWidth,
                     badgePosition: appState.groupIndicatorPosition,
+                    badgeOrientation: appState.groupIndicatorOrientation,
                     showsSpaceBar: appState.showsSpaceBar
                 )
 
@@ -205,6 +206,7 @@ private struct AppearancePreviewCard: View {
     let highlightColor: Color
     let borderWidth: CGFloat
     let badgePosition: GroupIndicatorPosition
+    let badgeOrientation: GroupIndicatorOrientation
     let showsSpaceBar: Bool
 
     /// Scaled down proportionally so 0–24 px reads clearly inside a 112 pt preview well.
@@ -282,6 +284,7 @@ private struct AppearancePreviewCard: View {
             .animation(.appQuick, value: highlightEnabled)
             .animation(.appQuick, value: borderWidth)
             .animation(.appQuick, value: badgePosition)
+            .animation(.appQuick, value: badgeOrientation)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Appearance preview: \(summaryText)")
@@ -289,18 +292,19 @@ private struct AppearancePreviewCard: View {
 
     private func previewWindow(title: String, isFocused: Bool, showsGroupBadge: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let isVerticalBadge = showsGroupBadge && badgeOrientation == .vertical
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 3) {
-                if showsGroupBadge && badgePosition == .left {
-                    groupBadgePill
+                if showsGroupBadge && badgeOrientation == .horizontal && badgePosition == .left {
+                    horizontalGroupBadgePill
                     Spacer(minLength: 4)
                 }
                 Circle().fill(Color.neuTextSecondary.opacity(0.35)).frame(width: 4.5, height: 4.5)
                 Circle().fill(Color.neuTextSecondary.opacity(0.35)).frame(width: 4.5, height: 4.5)
                 Circle().fill(Color.neuTextSecondary.opacity(0.35)).frame(width: 4.5, height: 4.5)
                 Spacer(minLength: 4)
-                if showsGroupBadge && badgePosition == .right {
-                    groupBadgePill
+                if showsGroupBadge && badgeOrientation == .horizontal && badgePosition == .right {
+                    horizontalGroupBadgePill
                 }
             }
             .padding(.horizontal, 7)
@@ -311,10 +315,17 @@ private struct AppearancePreviewCard: View {
             Text(title)
                 .font(.caption2.weight(isFocused ? .semibold : .regular))
                 .foregroundStyle(isFocused ? Color.primary : Color.neuTextSecondary)
-                .padding(.horizontal, 8)
+                .padding(.leading, isVerticalBadge && badgePosition == .left ? 18 : 8)
+                .padding(.trailing, isVerticalBadge && badgePosition == .right ? 18 : 8)
                 .padding(.bottom, 6)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .overlay(alignment: badgePosition == .left ? .leading : .trailing) {
+            if isVerticalBadge {
+                verticalGroupBadgePill
+                    .padding(.horizontal, 5)
+            }
+        }
         .neuSurface(shape, level: .raised(.small))
         .overlay(
             shape.strokeBorder(
@@ -324,13 +335,23 @@ private struct AppearancePreviewCard: View {
         )
     }
 
-    private var groupBadgePill: some View {
+    private var horizontalGroupBadgePill: some View {
         HStack(spacing: 2) {
             Circle().fill(Color.neuAccent).frame(width: 5, height: 5)
             Circle().fill(Color.neuTextSecondary.opacity(0.5)).frame(width: 5, height: 5)
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
+        .background(Color.primary.opacity(0.1), in: Capsule())
+    }
+
+    private var verticalGroupBadgePill: some View {
+        VStack(spacing: 2) {
+            Circle().fill(Color.neuAccent).frame(width: 5, height: 5)
+            Circle().fill(Color.neuTextSecondary.opacity(0.5)).frame(width: 5, height: 5)
+        }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 4)
         .background(Color.primary.opacity(0.1), in: Capsule())
     }
 }
