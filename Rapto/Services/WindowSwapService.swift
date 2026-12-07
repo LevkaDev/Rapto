@@ -9,6 +9,7 @@
 import Foundation
 import AppKit
 import Combine
+import QuartzCore
 import os.log
 
 private let logger = Logger(subsystem: "app.rapto.mac", category: "WindowSwapService")
@@ -862,133 +863,234 @@ class WindowSwapService: ObservableObject {
 
 @MainActor
 class SwapPreviewWindow {
-    
+
     private var window: NSWindow?
+    private var overlayView: LiquidGlassPreviewOverlayView?
     private var isVisible: Bool = false
     private var currentIsMove: Bool = false
-    
-    private let swapPreviewColor = NSColor.systemOrange.withAlphaComponent(0.3)
-    private let swapBorderColor = NSColor.systemOrange.withAlphaComponent(0.8)
-    
-    private let movePreviewColor = NSColor.systemTeal.withAlphaComponent(0.3)
-    private let moveBorderColor = NSColor.systemTeal.withAlphaComponent(0.8)
-    
-    private let borderWidth: CGFloat = 4
-    private let cornerRadius: CGFloat = 8
-    private let animationDuration: TimeInterval = 0.1
-    
+    private var targetFrame: CGRect?
+    private var hostScreenFrame: CGRect?
+    private var currentHint: DragHint?
+
+    private let swapAccentColor = NSColor.systemOrange
+    private let moveAccentColor = NSColor.systemTeal
+
+    private var xSpring = DragSnapSpring(0)
+    private var ySpring = DragSnapSpring(0)
+    private var widthSpring = DragSnapSpring(0)
+    private var heightSpring = DragSnapSpring(0)
+    private var alphaSpring = DragSnapSpring(0, stiffness: 520, damping: 42, settleEpsilon: 0.008)
+
+    private var displayLink: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
+    private var reduceTransparencyObserver: NSObjectProtocol?
+
+    init() {
+        reduceTransparencyObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.overlayView?.refreshAccessibilityStyle()
+            }
+        }
+    }
+
+    deinit {
+        displayLink?.invalidate()
+        if let observer = reduceTransparencyObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
     // MARK: - Workaround: a hidden .canJoinAllSpaces window ends up on one desktop
     // Same as DragSnapLayoutPicker: when a temporary space goes away, macOS leaves a hidden all-desktops
     // window on one desktop, and the preview then shows only there. So every show creates a new window
     // and the end of the fade-out drops it.
-    private func makeWindow() -> NSWindow {
+    private func makeWindow() -> (NSWindow, LiquidGlassPreviewOverlayView) {
         let window = NSWindow(
             contentRect: .zero,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        
+
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        
-        let contentView = SwapPreviewContentView()
-        contentView.previewColor = swapPreviewColor
-        contentView.borderColor = swapBorderColor
-        contentView.borderWidth = borderWidth
-        contentView.cornerRadius = cornerRadius
-        
-        window.contentView = contentView
-        
-        return window
+
+        let view = LiquidGlassPreviewOverlayView()
+        view.setAccentTint(swapAccentColor)
+        window.contentView = view
+
+        return (window, view)
     }
-    
+
     func showPreview(frame: CGRect, isMove: Bool = false, hint: DragHint? = nil) {
-        if !isVisible {
-            // A window that is still fading out finishes on its own
-            window = makeWindow()
-        }
-        guard let window = window,
-              let contentView = window.contentView as? SwapPreviewContentView else { return }
-        
-        var needsRedraw = false
+        let resolvedScreenFrame = NSScreen.screens.first(where: { $0.frame.intersects(frame) })?.frame ?? frame
 
-        if isMove != currentIsMove || !isVisible {
+        let wasVisible = isVisible && window?.isVisible == true
+        if window == nil || overlayView == nil {
+            let (newWindow, newOverlay) = makeWindow()
+            window = newWindow
+            overlayView = newOverlay
+            currentIsMove = !isMove // force accent update
+            hostScreenFrame = nil
+        }
+
+        guard let window, let overlayView else { return }
+
+        if isMove != currentIsMove || !wasVisible {
             currentIsMove = isMove
-            contentView.previewColor = isMove ? movePreviewColor : swapPreviewColor
-            contentView.borderColor = isMove ? moveBorderColor : swapBorderColor
-            needsRedraw = true
+            overlayView.setAccentTint(isMove ? moveAccentColor : swapAccentColor)
         }
 
-        if contentView.hint != hint {
-            contentView.hint = hint
-            needsRedraw = true
+        if currentHint != hint {
+            currentHint = hint
+            overlayView.updateHint(hint)
         }
 
-        if needsRedraw {
-            contentView.needsDisplay = true
+        let screenChanged = hostScreenFrame != resolvedScreenFrame
+        guard !wasVisible || targetFrame != frame || screenChanged else { return }
+
+        targetFrame = frame
+        hostScreenFrame = resolvedScreenFrame
+
+        if screenChanged || window.frame != resolvedScreenFrame {
+            window.setFrame(resolvedScreenFrame, display: false)
         }
-        
-        window.setFrame(frame, display: true)
-        
-        if !isVisible {
-            window.alphaValue = 0
+
+        let targetLocal = frame.offsetBy(dx: -resolvedScreenFrame.minX, dy: -resolvedScreenFrame.minY)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+        if !wasVisible || screenChanged {
+            let initial = DragSnapPreviewGeometry.initialLocalFrame(
+                targetLocalFrame: targetLocal,
+                startLocalFrame: nil,
+                screenBounds: CGRect(origin: .zero, size: resolvedScreenFrame.size),
+                reduceMotion: reduceMotion
+            )
+            xSpring.jump(to: initial.minX)
+            ySpring.jump(to: initial.minY)
+            widthSpring.jump(to: initial.width)
+            heightSpring.jump(to: initial.height)
+            if !wasVisible {
+                alphaSpring.jump(to: 0)
+            }
+            overlayView.apply(previewFrame: initial, alpha: alphaSpring.value)
+        }
+
+        isVisible = true
+        if !window.isVisible {
             window.orderFront(nil)
-            
-            NSAnimationContext.runAnimationGroup { context in
-                context.duration = animationDuration
-                window.animator().alphaValue = 1
-            }
-            
-            isVisible = true
         }
+
+        if reduceMotion {
+            xSpring.jump(to: targetLocal.minX)
+            ySpring.jump(to: targetLocal.minY)
+            widthSpring.jump(to: targetLocal.width)
+            heightSpring.jump(to: targetLocal.height)
+        } else {
+            xSpring.target = targetLocal.minX
+            ySpring.target = targetLocal.minY
+            widthSpring.target = targetLocal.width
+            heightSpring.target = targetLocal.height
+        }
+        alphaSpring.target = 1
+
+        startDisplayLinkIfNeeded()
     }
-    
+
     func hidePreview() {
-        guard let window = window, isVisible else { return }
-        
+        guard let window, isVisible else { return }
+
         isVisible = false
-        
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = animationDuration
-            window.animator().alphaValue = 0
-        } completionHandler: { [weak self] in
-            MainActor.assumeIsolated {
-                window.orderOut(nil)
-                if let self, self.window === window {
-                    self.window = nil
-                }
-            }
+        targetFrame = nil
+
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            alphaSpring.target = 0
+            startDisplayLinkIfNeeded()
+            return
+        }
+
+        let current = CGRect(x: xSpring.value, y: ySpring.value, width: widthSpring.value, height: heightSpring.value)
+        let inset = min(6, min(current.width, current.height) * 0.03)
+        let settled = current.insetBy(dx: inset, dy: inset)
+        xSpring.target = settled.minX
+        ySpring.target = settled.minY
+        widthSpring.target = settled.width
+        heightSpring.target = settled.height
+        alphaSpring.target = 0
+
+        if window.isVisible {
+            startDisplayLinkIfNeeded()
         }
     }
-}
 
-private class SwapPreviewContentView: NSView {
-    var previewColor: NSColor = .systemOrange.withAlphaComponent(0.3)
-    var borderColor: NSColor = .systemOrange.withAlphaComponent(0.8)
-    var borderWidth: CGFloat = 4
-    var cornerRadius: CGFloat = 8
-    var hint: DragHint?
-    
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        
-        let rect = bounds.insetBy(dx: borderWidth / 2, dy: borderWidth / 2)
-        let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
-        
-        previewColor.setFill()
-        path.fill()
-        
-        borderColor.setStroke()
-        path.lineWidth = borderWidth
-        path.stroke()
+    // MARK: - Animation Loop
 
-        if let hint {
-            HintLabel.draw(hint, in: bounds)
+    private func startDisplayLinkIfNeeded() {
+        guard displayLink == nil, let window else { return }
+        lastTimestamp = 0
+        let proxy = DisplayLinkProxy { [weak self] link in
+            self?.stepAnimation(link)
+        }
+        let link = window.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTimestamp = 0
+    }
+
+    private func stepAnimation(_ link: CADisplayLink) {
+        let now = link.timestamp
+        let dt: TimeInterval
+        if lastTimestamp == 0 {
+            dt = 1.0 / 120.0
+        } else {
+            dt = min(max(now - lastTimestamp, 1.0 / 240.0), 0.05)
+        }
+        lastTimestamp = now
+
+        xSpring.step(dt)
+        ySpring.step(dt)
+        widthSpring.step(dt)
+        heightSpring.step(dt)
+        alphaSpring.step(dt)
+
+        let rect = CGRect(
+            x: xSpring.value,
+            y: ySpring.value,
+            width: max(4, widthSpring.value),
+            height: max(4, heightSpring.value)
+        )
+        let alpha = min(max(alphaSpring.value, 0), 1)
+        overlayView?.apply(previewFrame: rect, alpha: alpha)
+
+        let settled = xSpring.isSettled
+            && ySpring.isSettled
+            && widthSpring.isSettled
+            && heightSpring.isSettled
+            && alphaSpring.isSettled
+
+        if settled {
+            stopDisplayLink()
+            if !isVisible {
+                window?.orderOut(nil)
+                window?.contentView = nil
+                window = nil
+                overlayView = nil
+                hostScreenFrame = nil
+                currentHint = nil
+            }
         }
     }
 }

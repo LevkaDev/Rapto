@@ -12,6 +12,7 @@ struct GroupTabIndicator: View {
     let slot: Slot
     @ObservedObject var appState: AppState
     
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var isHovered = false
     
     var body: some View {
@@ -29,29 +30,22 @@ struct GroupTabIndicator: View {
                 
                 Text("\(slot.windows.count) windows")
                     .font(.system(size: 10))
-                    .foregroundColor(.white.opacity(0.7))
+                    .foregroundColor(.white.opacity(0.72))
             }
             
             // Active window indicator (dots) - first window is always active
             HStack(spacing: 4) {
                 ForEach(0..<slot.windows.count, id: \.self) { index in
                     Circle()
-                        .fill(index == 0 ? Color.white : Color.white.opacity(0.3))
+                        .fill(index == 0 ? Color.white : Color.white.opacity(0.34))
                         .frame(width: 6, height: 6)
                 }
             }
             .padding(.leading, 4)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isHovered ? Color.white.opacity(0.25) : Color.black.opacity(0.75))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.white.opacity(0.3), lineWidth: 1)
-        )
+        .raptoGlass(in: Capsule(), interactive: true, reduceTransparency: reduceTransparency)
         .onHover { hovering in
             isHovered = hovering
         }

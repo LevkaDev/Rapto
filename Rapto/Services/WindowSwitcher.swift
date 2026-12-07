@@ -247,9 +247,20 @@ final class WindowSwitcherController {
         ))
         // The panel follows the number of results, not the SwiftUI content size
         hostingView.sizingOptions = []
-        panel.contentView = hostingView
+        let theme = ThemeManager.shared.current
+        if theme.isLiquidGlass {
+            let glassView = NSGlassEffectView()
+            glassView.style = .regular
+            glassView.cornerRadius = 20
+            glassView.tintColor = nil
+            glassView.contentView = hostingView
+            panel.contentView = glassView
+        } else {
+            panel.contentView = hostingView
+        }
         place(panel, rows: model.results.count)
         panel.makeKeyAndOrderFront(nil)
+        panel.invalidateShadow()
         NotificationCenter.default.post(name: .windowSwitcherDidOpen, object: nil)
         debugLog("WindowSwitcher", "Opened with \(model.results.count) windows")
     }
@@ -318,6 +329,7 @@ final class WindowSwitcherController {
         if panel.isVisible {
             let frame = NSRect(x: panel.frame.minX, y: panel.frame.maxY - height, width: Self.width, height: height)
             panel.setFrame(frame, display: true)
+            panel.invalidateShadow()
             return
         }
         let mouse = NSEvent.mouseLocation

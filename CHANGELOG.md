@@ -11,7 +11,12 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ## [Unreleased]
 
 ### Added
+- Added an extensible `ThemeManager` (`Rapto/Models/RaptoTheme.swift`, persisted under `appTheme` and included in `SettingsBackup` and `SettingsSearch`) with two built-in visual styles in Settings → Appearance: `macOS` (default, native macOS 26 Liquid Glass across Settings, overlays, and desktop chrome) and `Neumorphic` (sculpted matte surfaces with Rapto's light indigo / dark electric-lime palette).
 - Added Homebrew installation via `LevkaDev/homebrew-tap` (`brew install --cask levkadev/tap/rapto`), public GitHub Releases on `LevkaDev/Rapto`, and `./release.sh --publish-public` to automate publishing the source-repo DMG release and updating the Homebrew cask `version` and `sha256` after tagging a release.
+
+### Changed
+- Redesigned `DragSnapPreviewWindow`, `SwapPreviewWindow`, `DragSnapZonesWindow`, and `DragSnapLayoutPicker` with spring-interpolated geometry (`DragSnapSpring`), crystal-clear non-blurring preview lenses (neutral glass in macOS Drag to Snap, teal for Move, orange for Swap, and accented lenses in Neumorphic), and theme-aware centered hint capsules (`LiquidGlassHintPillView`), removing legacy `HintLabel`.
+- Unified `WindowSwitcher`, `SpaceBarView` (`Glass` style and auto-hide indicator), `SpaceBarHint`, `FloatingGroupIndicator`, `GroupTabIndicator`, `OverlayView`, `GridTemplatePicker`, `GridTemplatePreview`, `ZoneIndicator`, `WindowThumbnail`, and `ZoneCreatorView` onto `ThemeManager` and `RaptoSurfaceModifier` (`raptoGlass`), honoring Reduce Transparency and Reduce Motion.
 
 ## [6.7] - 2026-12-02
 

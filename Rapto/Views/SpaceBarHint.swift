@@ -288,53 +288,20 @@ struct SpaceBarHintLook {
     var isDark = true
 }
 
-// MARK: - Behind-Window Masked Vibrancy
-
-private struct HudPillBlurView: NSViewRepresentable {
-    let cornerRadius: CGFloat
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .hudWindow
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.appearance = NSAppearance(named: .vibrantDark)
-        view.maskImage = Self.roundedMaskImage(cornerRadius: cornerRadius)
-        return view
-    }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.maskImage = Self.roundedMaskImage(cornerRadius: cornerRadius)
-    }
-
-    private static func roundedMaskImage(cornerRadius: CGFloat) -> NSImage {
-        let edge = cornerRadius * 2 + 2
-        let size = NSSize(width: edge, height: edge)
-        let image = NSImage(size: size, flipped: false) { rect in
-            NSColor.black.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets(
-            top: cornerRadius,
-            left: cornerRadius,
-            bottom: cornerRadius,
-            right: cornerRadius
-        )
-        image.resizingMode = .stretch
-        return image
-    }
-}
-
-// MARK: - HUD Card View
+// MARK: - Theme-Aware HUD Card View
 
 private struct SpaceBarHintView: View {
     let content: HintCardContent
 
-    private static let cornerRadius: CGFloat = 14
+    @ObservedObject private var themeManager = ThemeManager.shared
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private static let cornerRadius: CGFloat = 16
+    private var isNeumorphic: Bool { themeManager.current.isNeumorphic }
+    private var palette: ThemePalette { themeManager.current.palette }
 
     private var accentColor: Color {
-        content.isWarning ? Color.orange : WindowFlowThemeTokens.accentSky
+        content.isWarning ? palette.warningColor : palette.accentColor
     }
 
     var body: some View {
@@ -344,7 +311,6 @@ private struct SpaceBarHintView: View {
             }
             cardBody
         }
-        .environment(\.colorScheme, .dark)
     }
 
     private var cardBody: some View {
@@ -356,7 +322,7 @@ private struct SpaceBarHintView: View {
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(content.title)
                     .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(.primary)
                     .fixedSize(horizontal: true, vertical: true)
 
                 if let detail = content.detail, !detail.isEmpty {
@@ -367,28 +333,20 @@ private struct SpaceBarHintView: View {
         .padding(.leading, 11)
         .padding(.trailing, 15)
         .padding(.vertical, 10)
-        .background {
-            ZStack {
-                HudPillBlurView(cornerRadius: Self.cornerRadius)
-                shape.fill(WindowFlowThemeTokens.glassFill)
-            }
-        }
-        .clipShape(shape)
-        .overlay {
-            shape.strokeBorder(WindowFlowThemeTokens.rimGradient, lineWidth: 1)
-        }
+        .raptoGlass(in: shape, reduceTransparency: reduceTransparency)
     }
 
     private var iconBadge: some View {
-        let badgeShape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+        let badgeShape = RoundedRectangle(cornerRadius: 9, style: .continuous)
         return ZStack {
-            badgeShape
-                .fill(content.isWarning ? Color.orange.opacity(0.20) : WindowFlowThemeTokens.accentBlue.opacity(0.20))
-            badgeShape
-                .strokeBorder(
-                    content.isWarning ? Color.orange.opacity(0.38) : WindowFlowThemeTokens.accentSky.opacity(0.32),
-                    lineWidth: 0.75
-                )
+            if isNeumorphic {
+                NeuSurface(shape: badgeShape, level: .inset(.small))
+            } else {
+                badgeShape
+                    .fill(accentColor.opacity(0.16))
+                badgeShape
+                    .strokeBorder(accentColor.opacity(0.30), lineWidth: 0.75)
+            }
             Image(systemName: content.icon)
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(accentColor)
@@ -398,10 +356,11 @@ private struct SpaceBarHintView: View {
 
     @ViewBuilder
     private func detailView(_ detail: String) -> some View {
+        let secondaryColor: Color = isNeumorphic ? palette.textSecondaryColor : .secondary
         if detail.count > 68 {
             Text(detail)
                 .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(Color.white.opacity(0.76))
+                .foregroundStyle(secondaryColor)
                 .multilineTextAlignment(.leading)
                 .frame(width: 320, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -412,7 +371,7 @@ private struct SpaceBarHintView: View {
                     case .text(let run):
                         Text(run)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.78))
+                            .foregroundStyle(secondaryColor)
                     case .keycap(let key):
                         keycapBadge(key)
                     }
@@ -423,24 +382,23 @@ private struct SpaceBarHintView: View {
     }
 
     private func keycapBadge(_ key: String) -> some View {
-        let capShape = RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+        let capShape = RoundedRectangle(cornerRadius: 5, style: .continuous)
         return Text(key)
             .font(.system(size: 11, weight: .semibold, design: .rounded))
-            .foregroundStyle(Color.white.opacity(0.96))
+            .foregroundStyle(isNeumorphic ? accentColor : .primary)
             .padding(.horizontal, 5.5)
             .padding(.vertical, 1.5)
             .background {
-                capShape.fill(Color.white.opacity(0.15))
+                if isNeumorphic {
+                    NeuSurface(shape: capShape, level: .inset(.small))
+                } else {
+                    capShape.fill(Color.primary.opacity(0.09))
+                }
             }
             .overlay {
-                capShape.strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.32), Color.white.opacity(0.12)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.5
-                )
+                if !isNeumorphic {
+                    capShape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.5)
+                }
             }
     }
 }
@@ -448,22 +406,19 @@ private struct SpaceBarHintView: View {
 /// Gently pulsing upward arrow centered above the notch hint pill.
 /// Stays motionless when Reduce Motion is enabled.
 private struct NotchUpwardPointer: View {
+    @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var lift = false
 
     var body: some View {
         ZStack {
-            Circle()
-                .fill(WindowFlowThemeTokens.glassFill)
-                .overlay(
-                    Circle()
-                        .strokeBorder(WindowFlowThemeTokens.rimGradient, lineWidth: 1)
-                )
             Image(systemName: "arrow.up")
                 .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(WindowFlowThemeTokens.accentSky)
+                .foregroundStyle(themeManager.current.palette.accentColor)
         }
         .frame(width: 26, height: 26)
+        .raptoGlass(in: Circle(), reduceTransparency: reduceTransparency)
         .offset(y: (!reduceMotion && lift) ? -3 : 2)
         .padding(.top, 4)
         .onAppear {

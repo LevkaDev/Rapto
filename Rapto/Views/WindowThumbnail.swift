@@ -84,32 +84,49 @@ struct WindowThumbnail: View {
     
     let onTap: () -> Void
     
+    @ObservedObject private var themeManager = ThemeManager.shared
     @State private var thumbnail: NSImage?
+    @State private var isHovered: Bool = false
+    
+    private var accent: Color { themeManager.current.palette.accentColor }
     
     var body: some View {
+        let thumbShape = RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous)
         VStack(spacing: size.spacing / 2) {
             ZStack(alignment: .topTrailing) {
                 thumbnailView
                     .frame(width: size.width, height: size.height)
-                    .cornerRadius(size.cornerRadius)
+                    .clipShape(thumbShape)
                     .overlay(
-                        RoundedRectangle(cornerRadius: size.cornerRadius)
-                            .stroke(
-                                assignmentIndex != nil ? Color.accentColor : Color.white.opacity(0.2),
-                                lineWidth: assignmentIndex != nil ? 3 : 1
+                        thumbShape
+                            .strokeBorder(
+                                assignmentIndex != nil
+                                    ? accent
+                                    : Color.white.opacity(isHovered ? 0.42 : 0.20),
+                                lineWidth: assignmentIndex != nil ? 2.5 : 1
                             )
+                    )
+                    .shadow(
+                        color: assignmentIndex != nil
+                            ? accent.opacity(0.28)
+                            : Color.black.opacity(isHovered ? 0.36 : 0.24),
+                        radius: isHovered ? 12 : 8,
+                        y: isHovered ? 5 : 3
                     )
                 
                 if let index = assignmentIndex {
                     Text("\(index + 1)")
-                        .font(.system(size: size.badgeSize * 0.55, weight: .bold))
-                        .foregroundColor(.white)
+                        .font(.system(size: size.badgeSize * 0.55, weight: .bold, design: .rounded))
+                        .foregroundColor(themeManager.current.isNeumorphic ? .black : .white)
                         .frame(width: size.badgeSize, height: size.badgeSize)
-                        .background(Color.accentColor)
-                        .clipShape(Circle())
+                        .background(Circle().fill(accent))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 1))
+                        .shadow(color: Color.black.opacity(0.28), radius: 4, y: 2)
                         .offset(x: size.badgeSize / 3, y: -size.badgeSize / 3)
                 }
             }
+            .scaleEffect(isHovered ? 1.02 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: isHovered)
             
             HStack(spacing: 4) {
                 if let appIcon = getAppIcon() {
@@ -127,12 +144,15 @@ struct WindowThumbnail: View {
             if !window.title.isEmpty {
                 Text(window.title)
                     .font(size.subtitleFont)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(.white.opacity(0.66))
                     .lineLimit(1)
             }
         }
         .frame(width: size.width)
         .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
         .onTapGesture {
             debugLog("WindowThumbnail", "TAPPED: \(window.title)")
             onTap()

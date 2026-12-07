@@ -98,6 +98,14 @@ in the commit body and the pull request.
   existing users' settings depend on them. The same goes for the AppleScript commands and
   their JSON fields in `Scripting.swift`, which the Raycast extension uses.
 
+## Adding a visual theme
+
+Visual themes are defined in `Rapto/Models/RaptoTheme.swift` and managed by `ThemeManager`.
+To propose a new built-in theme, define a `RaptoTheme` value (picking a `ThemeSurfaceStyle`,
+light/dark `ThemePalette` colors, and `ThemeMetrics`), append it to `RaptoTheme.builtInThemes`,
+and test both Light and Dark appearance, Reduce Transparency, and Reduce Motion across Settings,
+Drag to Snap, Swap/Move, Desktops Bar, Window Switcher, and Layout Overlay.
+
 ## License of contributions
 
 Rapto is licensed under the [GNU General Public License](LICENSE), version 3 or, at your

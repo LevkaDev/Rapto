@@ -3,13 +3,10 @@
 ## Version 6.8
 
 ### New
-- 
+- Choose between two visual styles in Settings → Appearance: **macOS** (default, native Liquid Glass across Settings, snap zones, and floating panels) and **Neumorphic** (Rapto's sculpted matte look across the whole app).
 
 ### Improvements
-- 
-
-### Fixes
-- 
+- Drag to Snap, Move, and Swap previews now glide smoothly into place and keep the windows underneath crisp and readable, with clear color distinction between snapping, moving, and swapping.
 
 ---
 

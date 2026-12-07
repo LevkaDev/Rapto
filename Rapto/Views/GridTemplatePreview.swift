@@ -12,22 +12,27 @@ struct GridTemplatePreview: View {
     
     let isSelected: Bool
     
+    @ObservedObject private var themeManager = ThemeManager.shared
+    
     private let previewWidth: CGFloat = 100
     private let previewHeight: CGFloat = 62
     
     @State private var isHovered: Bool = false
     
+    private var accent: Color { themeManager.current.palette.accentColor }
+    
     var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(spacing: 6) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8)
+                cardShape
                     .fill(
                         LinearGradient(
-                            colors: isSelected 
-                                ? [Color.accentColor.opacity(0.3), Color.accentColor.opacity(0.15)]
-                                : [Color.white.opacity(0.15), Color.white.opacity(0.05)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                            colors: isSelected
+                                ? [accent.opacity(0.28), accent.opacity(0.14)]
+                                : [Color.white.opacity(isHovered ? 0.18 : 0.12), Color.white.opacity(isHovered ? 0.09 : 0.05)],
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
                     )
                     .frame(width: previewWidth, height: previewHeight)
@@ -38,13 +43,13 @@ struct GridTemplatePreview: View {
                         let flippedY = 1.0 - zone.relativeFrame.origin.y - zone.relativeFrame.height
                         let flippedMidY = flippedY + zone.relativeFrame.height / 2
                         
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(isSelected ? Color.accentColor.opacity(0.2) : Color.white.opacity(0.1))
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(isSelected ? accent.opacity(0.28) : Color.white.opacity(isHovered ? 0.18 : 0.12))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 3)
-                                    .stroke(
-                                        isSelected ? Color.accentColor : Color.white.opacity(0.6),
-                                        lineWidth: isSelected ? 1.5 : 1
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected ? accent.opacity(0.9) : Color.white.opacity(isHovered ? 0.55 : 0.35),
+                                        lineWidth: isSelected ? 1.25 : 0.75
                                     )
                             )
                             .frame(
@@ -60,14 +65,14 @@ struct GridTemplatePreview: View {
                 .frame(width: previewWidth - 8, height: previewHeight - 8)
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(
-                        isSelected ? Color.accentColor : (isHovered ? Color.white.opacity(0.3) : Color.clear),
-                        lineWidth: isSelected ? 2 : 1
+                cardShape
+                    .strokeBorder(
+                        isSelected ? accent : Color.white.opacity(isHovered ? 0.36 : 0.14),
+                        lineWidth: isSelected ? 1.75 : 0.75
                     )
             )
-            .shadow(color: isSelected ? Color.accentColor.opacity(0.3) : Color.clear, radius: 8, x: 0, y: 2)
-            .scaleEffect(isHovered && !isSelected ? 1.05 : 1.0)
+            .shadow(color: isSelected ? accent.opacity(0.26) : Color.clear, radius: 8, x: 0, y: 2)
+            .scaleEffect(isHovered && !isSelected ? 1.03 : 1.0)
             .animation(.easeOut(duration: 0.15), value: isHovered)
             .animation(.easeOut(duration: 0.15), value: isSelected)
             

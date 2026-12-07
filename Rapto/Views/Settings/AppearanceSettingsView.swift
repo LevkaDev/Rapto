@@ -11,12 +11,17 @@ import AppKit
 
 struct AppearanceSettingsView: View {
     @EnvironmentObject var appState: AppState
+    @ObservedObject private var themeManager = ThemeManager.shared
     @AppStorage(SettingsTheme.defaultsKey) private var theme: SettingsTheme = .system
 
     private var spaceBarStyleSubtitle: String {
         switch appState.spaceBarStyle {
         case .dark: return "A dark pill on any wallpaper"
-        case .glass: return "A translucent pill, light or dark like the menu bar"
+        case .glass:
+            switch themeManager.current.surfaceStyle {
+            case .liquidGlass: return "A Liquid Glass pill, light or dark like the menu bar"
+            case .neumorphism: return "A sculpted pill matching your macOS appearance"
+            }
         case .plain: return "No pill. The desktops look like menu bar items"
         }
     }
@@ -39,6 +44,19 @@ struct AppearanceSettingsView: View {
                 .padding(.bottom, 24)
 
             SettingsSection("Theme", icon: "circle.lefthalf.filled") {
+                SettingsRow("Visual Style", subtitle: themeManager.current.subtitle) {
+                    NeuSegmentedControl(
+                        selection: Binding(
+                            get: { themeManager.current.id },
+                            set: { themeManager.select(id: $0) }
+                        ),
+                        options: themeManager.themes.map { (value: $0.id, label: $0.name) }
+                    )
+                    .frame(width: 220)
+                }
+
+                Divider()
+
                 SettingsRow("Settings Window", subtitle: theme == .system
                             ? "Follows the macOS appearance"
                             : "Stays \(theme == .light ? "light" : "dark") whatever macOS uses") {
