@@ -29,6 +29,7 @@ Inspect:
   status [--json]                   Show active display, desktop, mode, layout, and pause state
   doctor [--json]                   Check permissions and conflicting macOS Spaces/tiling settings
   windows [--json]                  List open windows across all desktops
+  slots [--json]                    List slots and their windows on the active desktop
   layouts [--json]                  List available layouts and the active layout
   workspaces [--json]               List saved workspaces
 
@@ -41,8 +42,10 @@ Control:
                                     Move the frontmost (or named) app/window to another desktop
   focus <window-id|left|right|up|down|slot 1-9|--app <name>>
                                     Focus a window, app by name, adjacent slot, or numbered slot
-  swap <left|right|up|down>         Swap the focused window with an adjacent slot
-  move <left|right|up|down>         Move the focused window to an adjacent slot
+  swap <left|right|up|down|slot 1-9 [1-9] [--app <name>|--window <id>]>
+                                    Swap with an adjacent slot, a numbered slot, or two slots directly
+  move <left|right|up|down|slot 1-9 [--app <name>|--window <id>]>
+                                    Move the frontmost (or named) window to an adjacent or numbered slot
   group <next|prev>                 Cycle windows stacked in the active group
   float                             Toggle floating state for the frontmost window
   focus-mode                        Toggle Focus Mode (expand/restore focused window)

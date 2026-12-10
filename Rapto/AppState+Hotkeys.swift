@@ -263,28 +263,40 @@ extension AppState {
         }
         
         debugLog("AppState"," Swapping active window from slot \(sourceSlotIndex) with slot \(targetSlotIndex) on screen \(screenID) (direction: \(direction))")
-        
+        swapSlots(sourceSlotIndex, targetSlotIndex, on: focusedScreen)
+    }
+
+    /// Swaps the active (primary) windows of two slots on `screen` in one parallel frame batch.
+    func swapSlots(_ sourceSlotIndex: Int, _ targetSlotIndex: Int, on screen: NSScreen) {
+        let screenID = screenManager.identifier(for: screen)
         let preSwapState = layoutManager.state(forScreenID: screenID)
+        guard preSwapState.isActive,
+              sourceSlotIndex != targetSlotIndex,
+              preSwapState.slots.indices.contains(sourceSlotIndex),
+              preSwapState.slots.indices.contains(targetSlotIndex) else {
+            return
+        }
+
         let window1 = preSwapState.slots[sourceSlotIndex].primaryWindow
         let window2 = preSwapState.slots[targetSlotIndex].primaryWindow
-        
+
         // Cache AXUIElement for BOTH windows BEFORE any operations
         // This prevents position-based matching failures when both windows belong to the same app.
         // After moving window1, its new position would be where
         // window2 was, causing getAXWindow(for: window2) to return window1 instead.
         let w1AXElement = window1.flatMap { accessibilityService.getAXWindow(for: $0) }
         let w2AXElement = window2.flatMap { accessibilityService.getAXWindow(for: $0) }
-        
+
         if window1 != nil && w1AXElement == nil {
             debugLog("AppState"," ⚠️ Could not cache AXElement for window1 (\(window1?.title ?? "?"))")
         }
         if window2 != nil && w2AXElement == nil {
             debugLog("AppState"," ⚠️ Could not cache AXElement for window2 (\(window2?.title ?? "?"))")
         }
-        
+
         // Now perform the swap in layout manager (updates internal model only)
         _ = layoutManager.swapActiveWindowsOnly(slot1Index: sourceSlotIndex, slot2Index: targetSlotIndex, forScreenID: screenID)
-        
+
         let layoutState = layoutManager.state(forScreenID: screenID)
         let targetFrame = layoutState.slots[targetSlotIndex].frame
         let sourceFrame = layoutState.slots[sourceSlotIndex].frame
@@ -312,7 +324,7 @@ extension AppState {
         if let w2 = window2, results[w2.windowID] == true {
             layoutManager.updateWindowFrame(w2.windowID, newFrame: sourceFrame, forScreenID: screenID)
         }
-        
+
         let afterState = layoutManager.state(forScreenID: screenID)
         debugLog("AppState"," 📊 AFTER swap - slots on \(screenID):")
         for (i, slot) in afterState.slots.enumerated() {
@@ -320,12 +332,12 @@ extension AppState {
             let frames = slot.windows.map { "(\(Int($0.frame.origin.x)),\(Int($0.frame.origin.y)))" }
             debugLog("AppState","   slot[\(i)]: \(windowIDs) frames: \(frames)")
         }
-        
-        let screenSpaceID = spaceID(for: focusedScreen)
+
+        let screenSpaceID = spaceID(for: screen)
         layoutManager.saveLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID)
-        
+
         groupIndicatorManager?.updateIndicators()
-        
+
         debugLog("AppState"," ✅ Swap complete")
     }
     

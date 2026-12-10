@@ -1062,6 +1062,45 @@ class DragSnapService: ObservableObject {
         }
         NotificationCenter.default.post(name: .dragSnapGroupsDidChange, object: nil)
     }
+
+    /// Snaps a window programmatically (for example via CLI or `rapto://move/slot/<n>`)
+    /// into a relative zone frame on `targetScreen`, recording it so gap updates, rescaling,
+    /// and Drag to Snap grouping treat it identically to a dragged snap.
+    func snapWindow(_ window: WindowInfo, toRelativeFrame relativeFrame: CGRect, on targetScreen: NSScreen) -> Bool {
+        let screenID = screenManager.identifier(for: targetScreen)
+        let screenFrame = screenManager.visibleFrame(for: targetScreen)
+        let absoluteFrame = screenManager.calculateAbsoluteFrame(relativeFrame: relativeFrame, in: screenFrame)
+        let cgFrame = screenManager.convertToCGCoordinates(frame: absoluteFrame, for: targetScreen)
+
+        guard let axWindow = accessibilityService.getAXWindow(for: window) else {
+            logger.warning("Failed to snap window programmatically: no AX element")
+            return false
+        }
+
+        let sizeBefore = snappedWindows[window.windowID]?.sizeBefore ?? window.frame.size
+        setFrame(cgFrame, of: axWindow, pid: window.ownerPID)
+
+        let actualFrame = frame(of: axWindow) ?? cgFrame
+        let snapped = SnappedWindow(
+            snappedFrame: actualFrame,
+            sizeBefore: sizeBefore,
+            axWindow: axWindow,
+            pid: window.ownerPID,
+            zoneFrame: cgFrame,
+            relativeFrame: relativeFrame,
+            screenID: screenID
+        )
+        snappedWindows[window.windowID] = snapped
+        pendingRescaleWindowIDs.remove(window.windowID)
+        if snappedWindows.count > 200 {
+            snappedWindows = snappedWindows.filter { windowManager.frame(of: $0.key) != nil }
+            pendingRescaleWindowIDs.formIntersection(snappedWindows.keys)
+        }
+        persistSnappedWindows()
+        NotificationCenter.default.post(name: .dragSnapDidSnap, object: nil, userInfo: ["fromPicker": false])
+        NotificationCenter.default.post(name: .dragSnapGroupsDidChange, object: nil)
+        return true
+    }
     
     /// Right after a frame change the window list still reports the old frame; the window itself answers at once
     private func frame(of axWindow: AXUIElement) -> CGRect? {

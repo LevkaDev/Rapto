@@ -79,6 +79,7 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
     case status(json: Bool)
     case doctor(json: Bool)
     case listWindows(json: Bool)
+    case listSlots(json: Bool)
     case listLayouts(json: Bool)
     case listWorkspaces(json: Bool)
     case setMode(RaptoModeTarget)
@@ -90,7 +91,9 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
     case focusDirection(RaptoDirection)
     case focusSlot(Int)
     case swap(RaptoDirection)
+    case swapSlot(slot: Int, otherSlot: Int?, app: String?, windowID: UInt32?)
     case move(RaptoDirection)
+    case moveToSlot(slot: Int, app: String?, windowID: UInt32?)
     case cycleGroup(next: Bool)
     case toggleFloat
     case toggleFocusMode
@@ -171,6 +174,7 @@ nonisolated enum RaptoCommandParser {
       status [--json]                   Show active display, desktop, mode, layout, and pause state
       doctor [--json]                   Check permissions and conflicting macOS Spaces/tiling settings
       windows [--json]                  List open windows across all desktops
+      slots [--json]                    List slots and their windows on the active desktop
       layouts [--json]                  List available layouts and the active layout
       workspaces [--json]               List saved workspaces
 
@@ -183,8 +187,10 @@ nonisolated enum RaptoCommandParser {
                                         Move the frontmost (or named) app/window to another desktop
       focus <window-id|left|right|up|down|slot 1-9|--app <name>>
                                         Focus a window, app by name, adjacent slot, or numbered slot
-      swap <left|right|up|down>         Swap the focused window with an adjacent slot
-      move <left|right|up|down>         Move the focused window to an adjacent slot
+      swap <left|right|up|down|slot 1-9 [1-9] [--app <name>|--window <id>]>
+                                        Swap with an adjacent slot, a numbered slot, or two slots directly
+      move <left|right|up|down|slot 1-9 [--app <name>|--window <id>]>
+                                        Move the frontmost (or named) window to an adjacent or numbered slot
       group <next|prev>                 Cycle windows stacked in the active group
       float                             Toggle floating state for the frontmost window
       focus-mode                        Toggle Focus Mode (expand/restore focused window)
@@ -232,6 +238,8 @@ nonisolated enum RaptoCommandParser {
             return parseInspectFlag(rest).map { .doctor(json: $0) }
         case "windows":
             return parseInspectFlag(rest).map { .listWindows(json: $0) }
+        case "slots":
+            return parseInspectFlag(rest).map { .listSlots(json: $0) }
         case "layouts":
             return parseInspectFlag(rest).map { .listLayouts(json: $0) }
         case "workspaces":
@@ -290,16 +298,10 @@ nonisolated enum RaptoCommandParser {
             return parseFocus(rest)
 
         case "swap":
-            guard let token = rest.first, rest.count == 1, let direction = RaptoDirection.parse(token) else {
-                return .failure(RaptoCommandError("Usage: rapto swap <left|right|up|down>"))
-            }
-            return .success(.swap(direction))
+            return parseSwap(rest)
 
         case "move":
-            guard let token = rest.first, rest.count == 1, let direction = RaptoDirection.parse(token) else {
-                return .failure(RaptoCommandError("Usage: rapto move <left|right|up|down>"))
-            }
-            return .success(.move(direction))
+            return parseMove(rest)
 
         case "group":
             guard let token = rest.first, rest.count == 1 else {
@@ -451,6 +453,104 @@ nonisolated enum RaptoCommandParser {
         return .failure(RaptoCommandError("Usage: rapto focus <window-id|left|right|up|down|slot 1-9|--app <name>>"))
     }
 
+    private static func parseMove(_ args: [String]) -> Result<RaptoCommand, RaptoCommandError> {
+        guard !args.isEmpty else {
+            return .failure(RaptoCommandError("Usage: rapto move <left|right|up|down|slot 1-9 [--app <name>|--window <id>]>"))
+        }
+        if args.count == 1, let direction = RaptoDirection.parse(args[0]) {
+            return .success(.move(direction))
+        }
+        return parseSlotAction(args, allowSecondSlot: false).map { parsed in
+            .moveToSlot(slot: parsed.slot, app: parsed.app, windowID: parsed.windowID)
+        }
+    }
+
+    private static func parseSwap(_ args: [String]) -> Result<RaptoCommand, RaptoCommandError> {
+        guard !args.isEmpty else {
+            return .failure(RaptoCommandError("Usage: rapto swap <left|right|up|down|slot 1-9 [1-9] [--app <name>|--window <id>]>"))
+        }
+        if args.count == 1, let direction = RaptoDirection.parse(args[0]) {
+            return .success(.swap(direction))
+        }
+        return parseSlotAction(args, allowSecondSlot: true).map { parsed in
+            .swapSlot(slot: parsed.slot, otherSlot: parsed.otherSlot, app: parsed.app, windowID: parsed.windowID)
+        }
+    }
+
+    private struct ParsedSlotAction {
+        let slot: Int
+        let otherSlot: Int?
+        let app: String?
+        let windowID: UInt32?
+    }
+
+    private static func parseSlotAction(
+        _ args: [String],
+        allowSecondSlot: Bool
+    ) -> Result<ParsedSlotAction, RaptoCommandError> {
+        let usage = allowSecondSlot
+            ? "Usage: rapto swap <left|right|up|down|slot 1-9 [1-9] [--app <name>|--window <id>]>"
+            : "Usage: rapto move <left|right|up|down|slot 1-9 [--app <name>|--window <id>]>"
+        var sawSlotKeyword = false
+        var slotNumbers: [Int] = []
+        var appName: String?
+        var windowID: UInt32?
+
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            switch arg {
+            case "--app", "-a":
+                guard index + 1 < args.count else {
+                    return .failure(RaptoCommandError("Missing app name after '\(arg)'."))
+                }
+                index += 1
+                let value = args[index].trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !value.isEmpty else {
+                    return .failure(RaptoCommandError("App name cannot be empty."))
+                }
+                appName = value
+            case "--window", "-w":
+                guard index + 1 < args.count, let parsed = UInt32(args[index + 1]) else {
+                    return .failure(RaptoCommandError("Expected a numeric window ID after '\(arg)'."))
+                }
+                index += 1
+                windowID = parsed
+            default:
+                if arg.hasPrefix("-") {
+                    return .failure(RaptoCommandError("Unknown option '\(arg)'. Expected --app or --window."))
+                }
+                if !sawSlotKeyword && arg.lowercased() == "slot" {
+                    sawSlotKeyword = true
+                } else if sawSlotKeyword, let parsed = Int(arg) {
+                    guard (1...9).contains(parsed) else {
+                        return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                    }
+                    slotNumbers.append(parsed)
+                } else {
+                    return .failure(RaptoCommandError(usage))
+                }
+            }
+            index += 1
+        }
+
+        guard sawSlotKeyword, let firstSlot = slotNumbers.first else {
+            return .failure(RaptoCommandError(usage))
+        }
+        let maxSlots = allowSecondSlot ? 2 : 1
+        guard slotNumbers.count <= maxSlots else {
+            return .failure(RaptoCommandError(usage))
+        }
+        let secondSlot = slotNumbers.count == 2 ? slotNumbers[1] : nil
+        if appName != nil && windowID != nil {
+            return .failure(RaptoCommandError("Specify either --app or --window, not both."))
+        }
+        if secondSlot != nil && (appName != nil || windowID != nil) {
+            return .failure(RaptoCommandError("Cannot combine a second slot number with --app or --window."))
+        }
+        return .success(ParsedSlotAction(slot: firstSlot, otherSlot: secondSlot, app: appName, windowID: windowID))
+    }
+
     private static func parseConfig(_ args: [String]) -> Result<RaptoCommand, RaptoCommandError> {
         guard let subcommand = args.first?.lowercased() else {
             return .failure(RaptoCommandError("Usage: rapto config <export [path]|import <path>>"))
@@ -579,6 +679,43 @@ nonisolated enum RaptoCommandParser {
             return .failure(RaptoCommandError("Invalid rapto://focus URL."))
 
         case "swap":
+            let app = query["app"].flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let windowID = query["window"].flatMap(UInt32.init)
+            if app != nil && windowID != nil {
+                return .failure(RaptoCommandError("Specify either app or window, not both."))
+            }
+            if let slotRaw = query["slot"] {
+                guard let slot = Int(slotRaw), (1...9).contains(slot) else {
+                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                }
+                var otherSlot: Int?
+                if let withRaw = query["with"] ?? query["other"], !withRaw.isEmpty {
+                    guard let parsed = Int(withRaw), (1...9).contains(parsed) else {
+                        return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                    }
+                    otherSlot = parsed
+                }
+                if otherSlot != nil && (app != nil || windowID != nil) {
+                    return .failure(RaptoCommandError("Cannot combine a second slot number with app or window."))
+                }
+                return .success(.swapSlot(slot: slot, otherSlot: otherSlot, app: app, windowID: windowID))
+            }
+            if pathSegments.first?.lowercased() == "slot" && (2...3).contains(pathSegments.count) {
+                guard let slot = Int(pathSegments[1]), (1...9).contains(slot) else {
+                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                }
+                var otherSlot: Int?
+                if pathSegments.count == 3 {
+                    guard let parsed = Int(pathSegments[2]), (1...9).contains(parsed) else {
+                        return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                    }
+                    otherSlot = parsed
+                }
+                if otherSlot != nil && (app != nil || windowID != nil) {
+                    return .failure(RaptoCommandError("Cannot combine a second slot number with app or window."))
+                }
+                return .success(.swapSlot(slot: slot, otherSlot: otherSlot, app: app, windowID: windowID))
+            }
             let token = query["direction"] ?? pathSegments.first ?? ""
             guard let direction = RaptoDirection.parse(token) else {
                 return .failure(RaptoCommandError("Invalid direction '\(token)' for rapto://swap."))
@@ -586,6 +723,23 @@ nonisolated enum RaptoCommandParser {
             return .success(.swap(direction))
 
         case "move":
+            let app = query["app"].flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let windowID = query["window"].flatMap(UInt32.init)
+            if app != nil && windowID != nil {
+                return .failure(RaptoCommandError("Specify either app or window, not both."))
+            }
+            if let slotRaw = query["slot"] {
+                guard let slot = Int(slotRaw), (1...9).contains(slot) else {
+                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                }
+                return .success(.moveToSlot(slot: slot, app: app, windowID: windowID))
+            }
+            if pathSegments.count == 2 && pathSegments[0].lowercased() == "slot" {
+                guard let slot = Int(pathSegments[1]), (1...9).contains(slot) else {
+                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                }
+                return .success(.moveToSlot(slot: slot, app: app, windowID: windowID))
+            }
             let token = query["direction"] ?? pathSegments.first ?? ""
             guard let direction = RaptoDirection.parse(token) else {
                 return .failure(RaptoCommandError("Invalid direction '\(token)' for rapto://move."))

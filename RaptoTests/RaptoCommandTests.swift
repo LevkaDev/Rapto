@@ -16,6 +16,8 @@ struct RaptoCommandTests {
         #expect(RaptoCommandParser.parse(cliArguments: ["status", "--json"]) == .success(.status(json: true)))
         #expect(RaptoCommandParser.parse(cliArguments: ["doctor", "--json"]) == .success(.doctor(json: true)))
         #expect(RaptoCommandParser.parse(cliArguments: ["windows", "--json"]) == .success(.listWindows(json: true)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["slots"]) == .success(.listSlots(json: false)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["slots", "--json"]) == .success(.listSlots(json: true)))
         #expect(RaptoCommandParser.parse(cliArguments: ["layouts"]) == .success(.listLayouts(json: false)))
         #expect(RaptoCommandParser.parse(cliArguments: ["workspaces"]) == .success(.listWorkspaces(json: false)))
 
@@ -48,7 +50,14 @@ struct RaptoCommandTests {
         #expect(RaptoCommandParser.parse(cliArguments: ["focus", "left"]) == .success(.focusDirection(.left)))
         #expect(RaptoCommandParser.parse(cliArguments: ["focus", "slot", "3"]) == .success(.focusSlot(3)))
         #expect(RaptoCommandParser.parse(cliArguments: ["swap", "right"]) == .success(.swap(.right)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["swap", "slot", "1"]) == .success(.swapSlot(slot: 1, otherSlot: nil, app: nil, windowID: nil)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["swap", "slot", "1", "3"]) == .success(.swapSlot(slot: 1, otherSlot: 3, app: nil, windowID: nil)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["swap", "slot", "2", "--app", "Terminal"]) == .success(.swapSlot(slot: 2, otherSlot: nil, app: "Terminal", windowID: nil)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["swap", "slot", "2", "--window", "808"]) == .success(.swapSlot(slot: 2, otherSlot: nil, app: nil, windowID: 808)))
         #expect(RaptoCommandParser.parse(cliArguments: ["move", "up"]) == .success(.move(.up)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["move", "slot", "2"]) == .success(.moveToSlot(slot: 2, app: nil, windowID: nil)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["move", "slot", "3", "--app", "Slack"]) == .success(.moveToSlot(slot: 3, app: "Slack", windowID: nil)))
+        #expect(RaptoCommandParser.parse(cliArguments: ["move", "--window", "515", "slot", "1"]) == .success(.moveToSlot(slot: 1, app: nil, windowID: 515)))
         #expect(RaptoCommandParser.parse(cliArguments: ["group", "next"]) == .success(.cycleGroup(next: true)))
         #expect(RaptoCommandParser.parse(cliArguments: ["group", "prev"]) == .success(.cycleGroup(next: false)))
 
@@ -82,6 +91,15 @@ struct RaptoCommandTests {
         if case .success = RaptoCommandParser.parse(cliArguments: ["move-to-space", "2", "--app", "Slack", "--window", "42"]) {
             Issue.record("Expected failure when both --app and --window are given")
         }
+        if case .success = RaptoCommandParser.parse(cliArguments: ["move", "slot", "0"]) {
+            Issue.record("Expected failure for move slot 0")
+        }
+        if case .success = RaptoCommandParser.parse(cliArguments: ["move", "slot", "1", "2"]) {
+            Issue.record("Expected failure when two slots are passed to move")
+        }
+        if case .success = RaptoCommandParser.parse(cliArguments: ["swap", "slot", "1", "3", "--app", "Slack"]) {
+            Issue.record("Expected failure when combining two slots and --app in swap")
+        }
     }
 
     @Test("Parses path-style and query-style rapto:// URLs and blocks config URLs for safety")
@@ -99,6 +117,13 @@ struct RaptoCommandTests {
         #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://focus/app/Rakuten%20Viber"))) == .success(.focusApp("Rakuten Viber")))
         #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://focus?window=777"))) == .success(.focusWindow(777)))
         #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://swap/right"))) == .success(.swap(.right)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://swap/slot/1"))) == .success(.swapSlot(slot: 1, otherSlot: nil, app: nil, windowID: nil)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://swap/slot/1/3"))) == .success(.swapSlot(slot: 1, otherSlot: 3, app: nil, windowID: nil)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://swap/slot/2?app=Terminal"))) == .success(.swapSlot(slot: 2, otherSlot: nil, app: "Terminal", windowID: nil)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://swap?slot=1&with=2"))) == .success(.swapSlot(slot: 1, otherSlot: 2, app: nil, windowID: nil)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://move/slot/2"))) == .success(.moveToSlot(slot: 2, app: nil, windowID: nil)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://move/slot/3?app=Slack"))) == .success(.moveToSlot(slot: 3, app: "Slack", windowID: nil)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://move?slot=1&window=42"))) == .success(.moveToSlot(slot: 1, app: nil, windowID: 42)))
         #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://group/prev"))) == .success(.cycleGroup(next: false)))
         #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://float"))) == .success(.toggleFloat))
         #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://flow"))) == .success(.openWindowFlow))
