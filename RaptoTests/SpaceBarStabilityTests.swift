@@ -8,6 +8,7 @@
 //
 
 import AppKit
+import SwiftUI
 import Testing
 import Foundation
 import CoreGraphics
@@ -451,5 +452,78 @@ struct SpaceBarStabilityTests {
         #expect(!SpaceBarController.shouldShowIndicator(isHoverOnly: true, hasNotch: true, isFullscreen: false))
         #expect(!SpaceBarController.shouldShowIndicator(isHoverOnly: true, hasNotch: false, isFullscreen: true))
         #expect(!SpaceBarController.shouldShowIndicator(isHoverOnly: false, hasNotch: false, isFullscreen: false))
+    }
+
+    // MARK: - Accessibility role for menu bar manager compatibility
+
+    @MainActor
+    @Test("Desktops Bar panel and hosting view report AXToolbar rather than AXGroup or AXWindow on padding and gaps")
+    func spaceBarAccessibilityRoleAvoidsGenericGroupOrWindow() {
+        let content = HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Text("1")
+                Image(systemName: "plus")
+                    .accessibilityAddTraits(.isButton)
+            }
+            .padding(.horizontal, 8)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Desktop 1")
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 200, height: 28)
+
+        let panel = SpaceBarPanel(
+            contentRect: NSRect(x: -5000, y: -5000, width: 200, height: 28),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        let host = SpaceBarHostingView(rootView: content)
+        host.frame = NSRect(x: 0, y: 0, width: 200, height: 28)
+        panel.contentView = host
+        panel.orderFrontRegardless()
+        defer { panel.close() }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        #expect(host.accessibilityRole() == .toolbar)
+
+        // Probe across the bar's padding, edges, and gaps — no point may resolve to AXGroup or AXWindow.
+        for dx in stride(from: 2.0, through: 198.0, by: 14.0) {
+            let point = NSPoint(x: -5000 + dx, y: -5000 + 14)
+            let hit = panel.accessibilityHitTest(point)
+            let role = (hit as? any NSAccessibilityProtocol)?.accessibilityRole()
+            #expect(role != nil)
+            #expect(role != .group)
+            #expect(role != .window)
+        }
+    }
+
+    @MainActor
+    @Test("SpaceBarAccessibility preserves leaf roles and falls back from generic AXGroup/AXWindow to toolbar")
+    func spaceBarAccessibilityHitResolverPreservesLeafRoles() {
+        let toolbar = NSAccessibilityElement()
+        toolbar.setAccessibilityRole(.toolbar)
+
+        let group = NSAccessibilityElement()
+        group.setAccessibilityRole(.group)
+
+        let window = NSAccessibilityElement()
+        window.setAccessibilityRole(.window)
+
+        let button = NSAccessibilityElement()
+        button.setAccessibilityRole(.button)
+
+        let image = NSAccessibilityElement()
+        image.setAccessibilityRole(.image)
+
+        let label = NSAccessibilityElement()
+        label.setAccessibilityRole(.staticText)
+
+        #expect((SpaceBarAccessibility.resolvedHit(nil, fallback: toolbar) as AnyObject) === toolbar)
+        #expect((SpaceBarAccessibility.resolvedHit(group, fallback: toolbar) as AnyObject) === toolbar)
+        #expect((SpaceBarAccessibility.resolvedHit(window, fallback: toolbar) as AnyObject) === toolbar)
+        #expect((SpaceBarAccessibility.resolvedHit(button, fallback: toolbar) as AnyObject) === button)
+        #expect((SpaceBarAccessibility.resolvedHit(image, fallback: toolbar) as AnyObject) === image)
+        #expect((SpaceBarAccessibility.resolvedHit(label, fallback: toolbar) as AnyObject) === label)
     }
 }

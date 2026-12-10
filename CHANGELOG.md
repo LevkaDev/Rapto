@@ -15,6 +15,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Registered the `rapto://` URL scheme (`CFBundleURLTypes` in `Rapto/Info.plist`, routed through `RaptoAppDelegate.application(_:open:)` with early-launch buffering) mapped onto the same `RaptoCommandParser` / `RaptoCommandExecutor` pipeline while rejecting `rapto://config/*` URLs for safety.
 - Added `CLIInstaller` (`Rapto/Services/CLIInstaller.swift`) and the **Command Line Tool** section in Settings → General (`Rapto/Views/Settings/CommandLineToolSettingsSection.swift`, indexed in `SettingsSearch` as `general.cli`) to link or unlink `Contents/Helpers/rapto` into `/opt/homebrew/bin/rapto` or `/usr/local/bin/rapto`.
 
+### Fixed
+- Exposed `SpaceBarHostingView` with Accessibility role `.toolbar` (`AXToolbar`) and resolved generic `AXGroup` / `AXWindow` hits on `SpaceBarPanel` and `SpaceBarHostingView` back to the toolbar (`SpaceBarAccessibility.resolvedHit`) while preserving leaf control roles (`AXButton`, `AXImage`, `AXStaticText`), preventing menu bar managers such as Dimble from mistaking Desktops Bar padding or gaps for empty menu bar space and intercepting right-clicks; also added `.isButton` traits to the Desktops Bar Add Desktop button and Auto-Hide compact indicator.
+
 ## [6.8] - 2026-12-07
 
 ### Added
