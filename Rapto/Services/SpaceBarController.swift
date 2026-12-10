@@ -4746,9 +4746,39 @@ final class SpaceBarController: ObservableObject {
 
 /// A pill that must not become key. Becoming key makes Rapto active and
 /// leaves two apps drawing their menus into the menu bar at once.
-private final class SpaceBarPanel: NSPanel {
+final class SpaceBarPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        let hit = super.accessibilityHitTest(point)
+        if let contentView, contentView.accessibilityRole() == .toolbar {
+            return SpaceBarAccessibility.resolvedHit(hit, fallback: contentView)
+        }
+        return hit
+    }
+}
+
+// MARK: - Workaround: Menu bar managers mistaking AXGroup/AXWindow hits for empty menu bar
+// Cause: Menu bar managers (such as Dimble) inspect the Accessibility role under the pointer
+//        to decide whether a point in the menu bar is empty space where their own context menu
+//        should intercept right-clicks. SwiftUI hosting views and `.accessibilityElement(children: .contain)`
+//        containers default to generic `AXGroup`, so right-clicking padding or gaps inside the
+//        Desktops Bar could be swallowed before reaching Rapto.
+// Context: Exposing the Desktops Bar hosting view as `AXToolbar` and falling back from generic
+//          `AXGroup`/`AXWindow` hits to that toolbar preserves leaf element roles (`AXButton`,
+//          `AXImage`, `AXStaticText`) for VoiceOver while ensuring every pixel of the bar is
+//          identified as an interactive toolbar rather than empty menu bar backdrop.
+enum SpaceBarAccessibility {
+    @MainActor
+    static func resolvedHit(_ hit: Any?, fallback: Any) -> Any {
+        guard let hit else { return fallback }
+        if let role = (hit as? any NSAccessibilityProtocol)?.accessibilityRole(),
+           role != .group, role != .window {
+            return hit
+        }
+        return fallback
+    }
 }
 
 // MARK: - Workaround: Hiding synthetic cursor travel during desktop moves
@@ -4957,8 +4987,20 @@ private final class DesktopMoveCursorMask {
 }
 
 /// SwiftUI has no right-click gesture, so the pill catches it here.
-private final class SpaceBarHostingView<Content: View>: NSHostingView<Content> {
+final class SpaceBarHostingView<Content: View>: NSHostingView<Content> {
     var onRightClick: ((NSEvent) -> Void)?
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .toolbar
+    }
+
+    override func accessibilityLabel() -> String? {
+        "Rapto Desktops Bar"
+    }
+
+    override func accessibilityHitTest(_ point: NSPoint) -> Any? {
+        SpaceBarAccessibility.resolvedHit(super.accessibilityHitTest(point), fallback: self)
+    }
 
     override func rightMouseDown(with event: NSEvent) {
         onRightClick?(event)

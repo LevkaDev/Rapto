@@ -10,7 +10,7 @@
 - 
 
 ### Fixes
-- 
+- Right-clicking anywhere on the Desktops Bar now reliably opens Rapto's menu instead of being intercepted by menu bar manager apps.
 
 ---
 

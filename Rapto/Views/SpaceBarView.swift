@@ -172,6 +172,7 @@ struct SpaceBarView: View {
             )
             .help("Add a desktop. Drop an app here to move its window to a new desktop.")
             .accessibilityLabel("Add desktop")
+            .accessibilityAddTraits(.isButton)
     }
 
     private func spaceSegment(_ space: SpaceBarSpace) -> some View {
@@ -506,7 +507,9 @@ struct SpaceBarIndicatorView: View {
         .onPreferenceChange(SpaceBarIndicatorSizeKey.self) { size in
             controller.updateIndicatorSize(size, for: displayID)
         }
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(currentSpaceNumber.map { "Desktop \($0), hover to show Desktops Bar" } ?? "Desktops Bar")
+        .accessibilityAddTraits(.isButton)
     }
 }
 
