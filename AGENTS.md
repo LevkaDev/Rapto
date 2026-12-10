@@ -24,10 +24,12 @@ it (the `"gridsnap"` shortcut preset, the old Application Support folder that is
 launch). Do not "finish" the rename there.
 
 - `Rapto/`: the app. `Services/` control windows (Accessibility), read window lists (Core
-  Graphics), run the modes (Manual, Auto Tiling, Drag to Snap), hotkeys, desktops (Spaces)
-  and AppleScript. `Models/` hold layouts, zones, windows, hotkeys and Settings search/mode
-  models. `Views/` hold the overlay, Settings (`SettingsView.swift` and `Views/Settings/`),
-  the Desktops Bar and onboarding (`Views/Onboarding/`).
+  Graphics), run the modes (Manual, Auto Tiling, Drag to Snap), hotkeys, desktops (Spaces),
+  AppleScript, `rapto://` URLs, and the local control socket (`RaptoControlServer`). `CLI/`
+  holds the standalone `rapto` command-line tool target, embedded into
+  `Rapto.app/Contents/Helpers/rapto`. `Models/` hold layouts, zones, windows, hotkeys and
+  Settings search/mode models. `Views/` hold the overlay, Settings (`SettingsView.swift` and
+  `Views/Settings/`), the Desktops Bar and onboarding (`Views/Onboarding/`).
   `AppState.swift` holds the app's shared state: every stored property and the
   initializer. Its behaviour lives in extensions, one file per area (`AppState+Modes.swift`,
   `AppState+Hotkeys.swift`, `AppState+WindowMonitoring.swift` and so on). New stored

@@ -234,6 +234,7 @@ resign_nested_components() {
   
   [ -d "$APP_PATH/Contents/Frameworks" ] && find "$APP_PATH/Contents/Frameworks" -maxdepth 1 -name "*.framework" -type d -print0 2>/dev/null | while IFS= read -r -d '' fw; do codesign_bundle "$fw"; done
   [ -d "$APP_PATH/Contents/XPCServices" ] && find "$APP_PATH/Contents/XPCServices" -name "*.xpc" -type d -print0 2>/dev/null | while IFS= read -r -d '' xpc; do codesign_bundle "$xpc"; done
+  [ -f "$APP_PATH/Contents/Helpers/rapto" ] && codesign_bundle "$APP_PATH/Contents/Helpers/rapto"
   
   codesign_bundle "$APP_PATH" "$PROJECT_DIR/Rapto/Rapto.entitlements"
 }

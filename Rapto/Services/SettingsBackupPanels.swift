@@ -36,6 +36,25 @@ enum SettingsBackupPanels {
         try SettingsBackup.export(from: .standard, templatesFile: templatesFile, appVersion: appVersion)
     }
 
+    static func exportData() throws -> Data {
+        try currentSettings()
+    }
+
+    /// Validates, backs up current settings, and applies an archive from disk without modal dialogs.
+    /// Callers must call `relaunchApp()` right after replying to the user.
+    static func importSettingsFileSilently(from url: URL) throws -> Int {
+        let archive = try SettingsBackup.read(Data(contentsOf: url))
+        try saveSafetyCopy()
+        try SettingsBackup.apply(archive, to: .standard, templatesFile: templatesFile)
+        debugLog("SettingsBackup", "Imported \(archive.settings.count) settings via CLI from Rapto \(archive.appVersion)")
+        UserDefaults.standard.synchronize()
+        return archive.settings.count
+    }
+
+    static func relaunchApp() -> Never {
+        relaunch()
+    }
+
     // MARK: - Export
 
     static func exportSettings() {

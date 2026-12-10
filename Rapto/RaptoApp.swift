@@ -27,7 +27,45 @@ struct TestHostApp: App {
     }
 }
 
+@MainActor
+final class RaptoAppDelegate: NSObject, NSApplicationDelegate {
+    static weak var shared: RaptoAppDelegate?
+
+    private weak var appState: AppState?
+    private var pendingURLs: [URL] = []
+
+    override init() {
+        super.init()
+        Self.shared = self
+    }
+
+    func attach(appState: AppState) {
+        self.appState = appState
+        guard !pendingURLs.isEmpty else { return }
+        let queued = pendingURLs
+        pendingURLs.removeAll()
+        for url in queued {
+            RaptoCommandExecutor.handleURL(url, appState: appState)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let appState else {
+            pendingURLs.append(contentsOf: urls)
+            return
+        }
+        for url in urls {
+            RaptoCommandExecutor.handleURL(url, appState: appState)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        appState?.controlServer?.stop()
+    }
+}
+
 struct RaptoApp: App {
+    @NSApplicationDelegateAdaptor(RaptoAppDelegate.self) private var appDelegate
     @StateObject private var appState = AppState()
     @StateObject private var overlayCoordinator = OverlayCoordinator()
     init() {

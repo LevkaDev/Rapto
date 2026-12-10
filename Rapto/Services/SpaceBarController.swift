@@ -486,6 +486,45 @@ final class SpaceBarController: ObservableObject {
         startSwitch(spaceID: spaceID, displayID: displayID)
     }
 
+    /// Current desktop number (1-based) and regular desktop count for a display,
+    /// reading live Spaces state even when the Desktops Bar is turned off.
+    func desktopSummary(forDisplayID displayID: String) -> (currentNumber: Int, totalCount: Int)? {
+        guard let display = makeSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
+            return nil
+        }
+        let desktops = display.spaces.filter { !$0.isFullScreen }
+        guard let current = desktops.first(where: \.isCurrent) else {
+            return nil
+        }
+        return (currentNumber: current.number, totalCount: desktops.count)
+    }
+
+    /// Switch to a numbered, next, or previous regular desktop on `displayID`.
+    /// Works even when the Desktops Bar is hidden.
+    @discardableResult
+    func switchDesktop(to target: SpaceBarMoveTarget, onDisplayID displayID: String) -> Bool {
+        guard let display = makeSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
+            return false
+        }
+        let desktops = display.spaces.filter { !$0.isFullScreen }
+        let destination: SpaceBarSpace?
+        switch target {
+        case .number(let number):
+            destination = desktops.first { $0.number == number }
+        case .next, .previous:
+            let step = target == .next ? 1 : -1
+            let currentIndex = desktops.firstIndex(where: \.isCurrent)
+            destination = currentIndex
+                .map { $0 + step }
+                .flatMap { desktops.indices.contains($0) ? desktops[$0] : nil }
+        }
+        guard let destination else { return false }
+        if !destination.isCurrent {
+            switchTo(spaceID: destination.id, displayID: displayID)
+        }
+        return true
+    }
+
     /// Toggles Window Flow for the display owning this bar.
     func openWindowFlow(displayID: String) {
         onWindowFlowClicked?(displayID)
@@ -538,8 +577,13 @@ final class SpaceBarController: ObservableObject {
     /// Move the front window to another desktop of its display, the way a drag on the pill does.
     /// Works with the pill turned off too, so it reads the desktops itself.
     func moveFrontWindow(to target: SpaceBarMoveTarget) {
+        _ = moveFrontWindow(to: target, followOverride: nil)
+    }
+
+    @discardableResult
+    func moveFrontWindow(to target: SpaceBarMoveTarget, followOverride: Bool?) -> Bool {
         guard !isMovingWindow,
-              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
         let focusedID = focusedWindowID(pid: pid)
         // Windows come front to back, so without a focused window the app's first one is the front one
         var found: (display: SpaceBarDisplay, source: SpaceBarSpace, glyph: SpaceBarGlyph, window: SpaceBarWindowRef)?
@@ -555,7 +599,7 @@ final class SpaceBarController: ObservableObject {
         guard let found, !found.source.isFullScreen else {
             logger.notice("Move by shortcut: no front window on a desktop")
             NSSound.beep()
-            return
+            return false
         }
         let desktops = found.display.spaces.filter { !$0.isFullScreen }
         let destination: SpaceBarSpace?
@@ -570,11 +614,124 @@ final class SpaceBarController: ObservableObject {
         guard let destination else {
             logger.notice("Move by shortcut: no such desktop on this display")
             NSSound.beep()
-            return
+            return false
         }
         let glyph = SpaceBarGlyph(pid: pid, appName: found.glyph.appName, icon: found.glyph.icon, windows: [found.window])
         move(glyph, from: found.source.id, to: destination.id, displayID: found.display.id,
-             follow: movesFollowWindow, spaces: found.display.spaces)
+             follow: followOverride ?? movesFollowWindow, spaces: found.display.spaces)
+        return true
+    }
+
+    /// Move a specific app (by name or bundle identifier) or window ID to another desktop on its display,
+    /// even if that app is currently on a different desktop or not frontmost.
+    func moveWindow(
+        matchingApp appQuery: String?,
+        windowID: CGWindowID?,
+        to target: SpaceBarMoveTarget,
+        followOverride: Bool?
+    ) -> Result<String, RaptoCommandError> {
+        guard !isMovingWindow else {
+            return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
+        }
+
+        let snapshot = makeSnapshot(rememberOrder: false)
+        typealias Match = (display: SpaceBarDisplay, source: SpaceBarSpace, glyph: SpaceBarGlyph, window: SpaceBarWindowRef)
+
+        var match: Match?
+        var fullScreenAppName: String?
+
+        if let windowID {
+            outer: for display in snapshot {
+                for space in display.spaces {
+                    for glyph in space.glyphs {
+                        if let window = glyph.windows.first(where: { $0.windowID == windowID }) {
+                            if space.isFullScreen {
+                                fullScreenAppName = glyph.appName
+                            } else {
+                                match = (display, space, glyph, window)
+                            }
+                            break outer
+                        }
+                    }
+                }
+            }
+        } else if let appQuery {
+            let needle = appQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            // Prefer exact match on current desktop -> exact on any desktop -> substring on current -> substring on any.
+            let passes: [(exact: Bool, currentOnly: Bool)] = [
+                (true, true),
+                (true, false),
+                (false, true),
+                (false, false)
+            ]
+            for pass in passes where match == nil {
+                outer: for display in snapshot {
+                    for space in display.spaces {
+                        if pass.currentOnly && !space.isCurrent { continue }
+                        for glyph in space.glyphs {
+                            let nameLower = glyph.appName.lowercased()
+                            let bundleLower = glyph.bundleIdentifier?.lowercased() ?? ""
+                            let matchesName = pass.exact
+                                ? (nameLower == needle || bundleLower == needle)
+                                : (nameLower.contains(needle) || bundleLower.contains(needle))
+                            guard matchesName, let window = glyph.windows.first else { continue }
+                            if space.isFullScreen {
+                                if fullScreenAppName == nil { fullScreenAppName = glyph.appName }
+                                continue
+                            }
+                            match = (display, space, glyph, window)
+                            break outer
+                        }
+                    }
+                }
+            }
+        }
+
+        guard let found = match else {
+            if let fullScreenAppName {
+                return .failure(RaptoCommandError("\(fullScreenAppName) is in full screen and cannot be moved to a desktop.", exitCode: 1))
+            }
+            if let windowID {
+                return .failure(RaptoCommandError("Window \(windowID) was not found on any desktop.", exitCode: 1))
+            }
+            return .failure(RaptoCommandError("No open window found for app '\(appQuery ?? "")'.", exitCode: 1))
+        }
+
+        let desktops = found.display.spaces.filter { !$0.isFullScreen }
+        let destination: SpaceBarSpace?
+        switch target {
+        case .number(let number):
+            destination = desktops.first { $0.number == number }
+        case .next, .previous:
+            let step = target == .next ? 1 : -1
+            let index = desktops.firstIndex { $0.id == found.source.id }.map { $0 + step }
+            destination = index.flatMap { desktops.indices.contains($0) ? desktops[$0] : nil }
+        }
+
+        guard let destination else {
+            return .failure(RaptoCommandError("No matching desktop on \(found.glyph.appName)'s display.", exitCode: 1))
+        }
+
+        if destination.id == found.source.id {
+            return .success("\(found.glyph.appName) is already on Desktop \(destination.number)")
+        }
+
+        let singleGlyph = SpaceBarGlyph(
+            pid: found.glyph.pid,
+            bundleIdentifier: found.glyph.bundleIdentifier,
+            appName: found.glyph.appName,
+            icon: found.glyph.icon,
+            windows: [found.window]
+        )
+        move(
+            singleGlyph,
+            from: found.source.id,
+            to: destination.id,
+            displayID: found.display.id,
+            follow: followOverride ?? movesFollowWindow,
+            spaces: found.display.spaces
+        )
+        return .success("Moving \(found.glyph.appName) to Desktop \(destination.number)")
     }
 
     /// Whether that desktop is the one shown on its display right now.

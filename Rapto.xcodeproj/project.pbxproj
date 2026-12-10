@@ -11,9 +11,18 @@
 		0FD1A0022F1B000000A1B2C3 /* RELEASE_NOTES.md in Resources */ = {isa = PBXBuildFile; fileRef = 0FD1A0012F1B000000A1B2C3 /* RELEASE_NOTES.md */; };
 		0FD1A0042F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = 0FD1A0032F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md */; };
 		0FD1A0062F1B000000A1B2C3 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 0FD1A0052F1B000000A1B2C3 /* LICENSE */; };
+		0FC110012F99000000A1B2C3 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110022F99000000A1B2C3 /* main.swift */; };
+		0FC110032F99000000A1B2C3 /* rapto in Embed CLI */ = {isa = PBXBuildFile; fileRef = 0FC110042F99000000A1B2C3 /* rapto */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		0FC110082F99000000A1B2C3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 0FE875882EFF01EF00855E5B /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 0FC1100A2F99000000A1B2C3;
+			remoteInfo = RaptoCLI;
+		};
 		0FE8759E2EFF01F000855E5B /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 0FE875882EFF01EF00855E5B /* Project object */;
@@ -30,7 +39,23 @@
 		};
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		0FC110052F99000000A1B2C3 /* Embed CLI */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = Contents/Helpers;
+			dstSubfolderSpec = 1;
+			files = (
+				0FC110032F99000000A1B2C3 /* rapto in Embed CLI */,
+			);
+			name = "Embed CLI";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
+		0FC110022F99000000A1B2C3 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/main.swift; sourceTree = "<group>"; };
+		0FC110042F99000000A1B2C3 /* rapto */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = rapto; sourceTree = BUILT_PRODUCTS_DIR; };
 		0FD1A0012F1B000000A1B2C3 /* RELEASE_NOTES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = RELEASE_NOTES.md; sourceTree = "<group>"; };
 		0FD1A0032F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
 		0FD1A0052F1B000000A1B2C3 /* LICENSE */ = {isa = PBXFileReference; lastKnownFileType = text; path = LICENSE; sourceTree = "<group>"; };
@@ -44,6 +69,7 @@
 		0FCA4C182F0AB115007FDFB1 /* Exceptions for "Rapto" folder in "Rapto" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				CLI/main.swift,
 				Info.plist,
 			);
 			target = 0FE8758F2EFF01EF00855E5B /* Rapto */;
@@ -94,6 +120,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		0FC110072F99000000A1B2C3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -123,6 +156,7 @@
 			isa = PBXGroup;
 			children = (
 				0FE875902EFF01EF00855E5B /* Rapto.app */,
+				0FC110042F99000000A1B2C3 /* rapto */,
 				0FE8759D2EFF01F000855E5B /* RaptoTests.xctest */,
 				0FE875A72EFF01F000855E5B /* RaptoUITests.xctest */,
 			);
@@ -139,10 +173,12 @@
 				0FE8758C2EFF01EF00855E5B /* Sources */,
 				0FE8758D2EFF01EF00855E5B /* Frameworks */,
 				0FE8758E2EFF01EF00855E5B /* Resources */,
+				0FC110052F99000000A1B2C3 /* Embed CLI */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				0FC110092F99000000A1B2C3 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				0FE875922EFF01EF00855E5B /* Rapto */,
@@ -201,6 +237,24 @@
 			productReference = 0FE875A72EFF01F000855E5B /* RaptoUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		0FC1100A2F99000000A1B2C3 /* RaptoCLI */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 0FC1100D2F99000000A1B2C3 /* Build configuration list for PBXNativeTarget "RaptoCLI" */;
+			buildPhases = (
+				0FC110062F99000000A1B2C3 /* Sources */,
+				0FC110072F99000000A1B2C3 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = RaptoCLI;
+			packageProductDependencies = (
+			);
+			productName = rapto;
+			productReference = 0FC110042F99000000A1B2C3 /* rapto */;
+			productType = "com.apple.product-type.tool";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -222,6 +276,9 @@
 						CreatedOnToolsVersion = 26.0.1;
 						TestTargetID = 0FE8758F2EFF01EF00855E5B;
 					};
+					0FC1100A2F99000000A1B2C3 = {
+						CreatedOnToolsVersion = 26.0.1;
+					};
 				};
 			};
 			buildConfigurationList = 0FE8758B2EFF01EF00855E5B /* Build configuration list for PBXProject "Rapto" */;
@@ -242,6 +299,7 @@
 			projectRoot = "";
 			targets = (
 				0FE8758F2EFF01EF00855E5B /* Rapto */,
+				0FC1100A2F99000000A1B2C3 /* RaptoCLI */,
 				0FE8759C2EFF01F000855E5B /* RaptoTests */,
 				0FE875A62EFF01F000855E5B /* RaptoUITests */,
 			);
@@ -297,9 +355,22 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		0FC110062F99000000A1B2C3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0FC110012F99000000A1B2C3 /* main.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		0FC110092F99000000A1B2C3 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 0FC1100A2F99000000A1B2C3 /* RaptoCLI */;
+			targetProxy = 0FC110082F99000000A1B2C3 /* PBXContainerItemProxy */;
+		};
 		0FE8759F2EFF01F000855E5B /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 0FE8758F2EFF01EF00855E5B /* Rapto */;
@@ -591,6 +662,50 @@
 			};
 			name = Release;
 		};
+		0FC1100B2F99000000A1B2C3 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 96;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 6.8;
+				PRODUCT_BUNDLE_IDENTIFIER = app.rapto.mac.debug.cli;
+				PRODUCT_MODULE_NAME = RaptoCLI;
+				PRODUCT_NAME = rapto;
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		0FC1100C2F99000000A1B2C3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Developer ID Application";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 96;
+				DEAD_CODE_STRIPPING = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 6.8;
+				PRODUCT_BUNDLE_IDENTIFIER = app.rapto.mac.cli;
+				PRODUCT_MODULE_NAME = RaptoCLI;
+				PRODUCT_NAME = rapto;
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -626,6 +741,15 @@
 			buildConfigurations = (
 				0FE875B82EFF01F000855E5B /* Debug */,
 				0FE875B92EFF01F000855E5B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		0FC1100D2F99000000A1B2C3 /* Build configuration list for PBXNativeTarget "RaptoCLI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0FC1100B2F99000000A1B2C3 /* Debug */,
+				0FC1100C2F99000000A1B2C3 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

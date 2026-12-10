@@ -965,6 +965,9 @@ class AppState: ObservableObject {
     /// Whether this instance runs live system services and persists user preferences.
     let startsServices: Bool
 
+    /// Local Unix socket server used by the bundled `rapto` CLI.
+    var controlServer: RaptoControlServer?
+
     // MARK: - Initialization
     
     /// `startServices` defaults to `false` under `XCTest` so tests calling `AppState()` work
@@ -1265,12 +1268,30 @@ class AppState: ObservableObject {
         }
         UpdaterManager.shared.appState = self
         Scripting.appState = self
+        startControlServer()
+        RaptoAppDelegate.shared?.attach(appState: self)
         ReleaseNotes.showIfUpdated(appState: self)
         _ = oneTimeHints
         hasFinishedLaunchSetup = true
     }
 
+    private func startControlServer() {
+        let server = RaptoControlServer { [weak self] request in
+            guard let self else {
+                return RaptoControlResponse.failure("Rapto is shutting down.")
+            }
+            return RaptoCommandExecutor.handleCLI(arguments: request.argv, appState: self)
+        }
+        if server.start() {
+            controlServer = server
+            debugLog("ControlServer", "Listening at \(server.socketPath)")
+        } else {
+            debugLog("ControlServer", "Failed to start control server at \(server.socketPath)")
+        }
+    }
+
     deinit {
+        controlServer?.stop()
         accessibilityPollTask?.cancel()
     }
     

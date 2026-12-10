@@ -55,7 +55,10 @@ brew install --cask levkadev/tap/rapto
 - **Window Flow & Window Switcher**, resizing neighbours together, swapping by drag, floating
   windows and a focus mode.
 - **Multiple displays** with independent settings.
-- **AppleScript commands**, used by the Rapto extension for Raycast.
+- **CLI, `rapto://` links and AppleScript.** Control desktops, windows, layouts, workspaces,
+  and settings export/import from Terminal, scripts, AI agents, Apple Shortcuts, Stream Deck,
+  BetterTouchTool, or Raycast (`rapto --help`; install from Settings → General → Command Line
+  Tool, or automatically via Homebrew).
 
 ## Requirements
 
