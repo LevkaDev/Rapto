@@ -822,6 +822,8 @@ struct GeneralSettingsView: View {
                     .padding(.vertical, 4)
             }
 
+            CommandLineToolSettingsSection()
+
             SettingsSection("Updates", icon: "arrow.triangle.2.circlepath") {
                 SettingsRow("Automatically Check for Updates") {
                     Toggle("", isOn: Binding(

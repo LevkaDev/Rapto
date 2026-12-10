@@ -92,12 +92,12 @@ extension AppState {
         groupIndicatorManager?.updateIndicators()
     }
     
-    private func toggleGroupIndicatorsVisibility() {
+    func toggleGroupIndicatorsVisibility() {
         groupIndicatorsHidden.toggle()
         debugLog("AppState", "Group indicators \(groupIndicatorsHidden ? "hidden" : "visible")")
     }
     
-    private func cycleActiveWindowGroup(direction: CycleDirection) {
+    func cycleActiveWindowGroup(direction: CycleDirection) {
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             logger.warning("Cannot cycle - no focused window")
             return
@@ -212,7 +212,7 @@ extension AppState {
         registerMoveHotkeys(from: preset)
     }
     
-    private func swapWithAdjacentSlot(direction: HotkeyManager.SwapDirection) {
+    func swapWithAdjacentSlot(direction: HotkeyManager.SwapDirection) {
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState"," Swap ignored - no frontmost application")
             return
@@ -330,7 +330,7 @@ extension AppState {
     }
     
     /// Move the focused window to an adjacent slot without swapping (Option+Shift+Arrows in the default preset)
-    private func moveToAdjacentSlot(direction: HotkeyManager.SwapDirection) {
+    func moveToAdjacentSlot(direction: HotkeyManager.SwapDirection) {
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState"," Move ignored - no frontmost application")
             return
@@ -1239,7 +1239,7 @@ extension AppState {
         debugLog("AppState", " Resized slot \(slotIndex) on screen \(screenID) \(direction)")
     }
     
-    private func focusWindowInDirection(_ direction: HotkeyManager.SwapDirection) {
+    func focusWindowInDirection(_ direction: HotkeyManager.SwapDirection) {
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState", " Focus ignored - no frontmost application")
             return
@@ -1285,7 +1285,7 @@ extension AppState {
     
     /// Focus the window in a specific slot by index (0-based)
     /// Used by Focus Slot 1-9 hotkeys
-    private func focusWindowInSlot(_ slotIndex: Int) {
+    func focusWindowInSlot(_ slotIndex: Int) {
         let activeScreen = screenManager.activeScreen()
         let screenID = screenManager.identifier(for: activeScreen)
         let screenState = layoutManager.state(forScreenID: screenID)
@@ -1427,7 +1427,7 @@ extension AppState {
         debugLog("AppState", " Switched to Drag-to-Snap mode")
     }
     
-    private func toggleFullscreen() {
+    func toggleFullscreen() {
         focusModeService?.toggleFocusMode()
     }
     

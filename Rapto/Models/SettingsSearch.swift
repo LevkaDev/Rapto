@@ -101,6 +101,14 @@ enum SettingsSearch {
             keywords: ["backup", "restore", "json", "export", "import", "sync", "transfer"]
         ),
         SettingsSearchEntry(
+            id: "general.cli",
+            title: "Command Line Tool & URL Scheme",
+            subtitle: "Install the rapto CLI for scripts, dotfiles, Shortcuts, Stream Deck and rapto:// links",
+            section: "Command Line Tool",
+            tab: .general,
+            keywords: ["cli", "terminal", "command line", "shell", "url", "rapto://", "script", "shortcuts", "stream deck", "bettertouchtool", "dotfiles", "sketchybar", "skhd"]
+        ),
+        SettingsSearchEntry(
             id: "general.updates",
             title: "Software Updates",
             subtitle: "Check for new Rapto versions automatically or manually",
