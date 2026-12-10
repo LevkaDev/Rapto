@@ -10,6 +10,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+## [6.9] - 2026-12-11
+
 ### Added
 - Added a standalone Foundation/Darwin `RaptoCLI` target (`Rapto/CLI/main.swift`, embedded into `Rapto.app/Contents/Helpers/rapto` and codesigned in `build.sh`), an owner-only (`0600`) local Unix domain socket server (`Rapto/Services/RaptoControlServer.swift`, separating Release `control.sock` and Debug `control-debug.sock` with a `/tmp` fallback when `$HOME` exceeds `sun_path`), a shared command model/parser (`Rapto/Services/RaptoCommand.swift`), and a main-actor executor (`Rapto/Services/RaptoCommandExecutor.swift`) covering `status`, `doctor`, `windows`, `slots`, `layouts`, `workspaces`, `mode`, `layout`, `workspace`, `space`, `move-to-space` (frontmost window or `--app <name>` / `--window <id>` across desktops with `--follow` / `--stay`), `focus` (window ID, direction, slot, or `--app <name>`), `swap` (direction, numbered slot with optional `--app`/`--window`, or two slots directly via shared `AppState.swapSlots`), `move` (direction or numbered slot across Manual, Auto Tiling, and Drag to Snap via `DragSnapService.snapWindow`), `group`, `float`, `focus-mode`, `flow`, `overlay`, `indicators`, `pause` / `resume`, and `config export` / `import` over `SettingsBackup`.
 - Registered the `rapto://` URL scheme (`CFBundleURLTypes` in `Rapto/Info.plist`, routed through `RaptoAppDelegate.application(_:open:)` with early-launch buffering) mapped onto the same `RaptoCommandParser` / `RaptoCommandExecutor` pipeline while rejecting `rapto://config/*` URLs for safety.

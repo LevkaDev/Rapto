@@ -1,13 +1,23 @@
 # Release Notes
 
+## Version 6.10
+
+### New
+- 
+
+### Improvements
+- 
+
+### Fixes
+- 
+
+---
+
 ## Version 6.9
 
 ### New
 - Control Rapto from Terminal, scripts, AI coding agents, Apple Shortcuts, Stream Deck, and BetterTouchTool with the built-in `rapto` command and `rapto://` links: switch desktops, move any app to another desktop or numbered slot by name, swap slots, focus apps and windows, apply layouts, open workspaces, toggle pause/float/focus mode, and export or import your settings file.
 - Install or remove the `rapto` command in one click from Settings → General → Command Line Tool (Homebrew installs link it automatically).
-
-### Improvements
-- 
 
 ### Fixes
 - Right-clicking anywhere on the Desktops Bar now reliably opens Rapto's menu instead of being intercepted by menu bar manager apps.
