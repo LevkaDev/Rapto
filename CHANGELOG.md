@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Fixed
+- Hardened `CLIInstaller` (`Rapto/Services/CLIInstaller.swift`) and Settings → General → Command Line Tool (`CommandLineToolSettingsSection.swift`) against overwriting or deleting existing files, directories, or foreign symlinks: `CLIInstaller.status()` scans candidate directories in `PATH` order via `lstat`, classifies regular files, directories, and non-Rapto symlinks as `.conflict` (surfaced as a warning in `rapto doctor`), requires explicit `replaceExistingRaptoLink` opt-in to update another verified Rapto symlink, and verifies target identity without pre-deletion in both writable and privileged shell paths.
+
 ## [6.9] - 2026-12-11
 
 ### Added

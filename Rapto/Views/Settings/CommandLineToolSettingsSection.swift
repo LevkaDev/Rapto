@@ -26,7 +26,7 @@ struct CommandLineToolSettingsSection: View {
 
                     case .pointsElsewhere:
                         Button("Update Link") {
-                            performInstall()
+                            performInstall(replaceExistingRaptoLink: true)
                         }
                         .buttonStyle(.neuPrimary)
 
@@ -35,9 +35,16 @@ struct CommandLineToolSettingsSection: View {
                         }
                         .buttonStyle(.neu)
 
+                    case .conflict:
+                        Button("Recheck") {
+                            installState = CLIInstaller.status()
+                            feedbackMessage = nil
+                        }
+                        .buttonStyle(.neu)
+
                     case .notInstalled:
                         Button("Install…") {
-                            performInstall()
+                            performInstall(replaceExistingRaptoLink: false)
                         }
                         .buttonStyle(.neu)
 
@@ -72,6 +79,17 @@ struct CommandLineToolSettingsSection: View {
             return "Installed at \(path)"
         case .pointsElsewhere(let path, let destination):
             return "Linked at \(path) to \(destination)"
+        case .conflict(let path, let kind):
+            switch kind {
+            case .regularFile:
+                return "Another file already exists at \(path). Remove or rename it first."
+            case .directory:
+                return "A folder already exists at \(path). Remove or rename it first."
+            case .foreignSymlink(let destination):
+                return "Another link at \(path) points to \(destination). Remove or rename it first."
+            case .other:
+                return "Another item already exists at \(path). Remove or rename it first."
+            }
         case .notInstalled(let suggested):
             return "Links the bundled CLI to \(suggested)"
         case .binaryMissing:
@@ -79,8 +97,8 @@ struct CommandLineToolSettingsSection: View {
         }
     }
 
-    private func performInstall() {
-        switch CLIInstaller.install() {
+    private func performInstall(replaceExistingRaptoLink: Bool) {
+        switch CLIInstaller.install(replaceExistingRaptoLink: replaceExistingRaptoLink) {
         case .success(let linkPath):
             installState = CLIInstaller.status()
             feedbackIsError = false

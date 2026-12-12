@@ -245,6 +245,312 @@ struct RaptoCommandTests {
         #expect(CLIInstaller.status(bundledBinary: fakeBinary, candidateDirectories: dirs) == .notInstalled(suggestedPath: expectedLink))
     }
 
+    @Test("CLIInstaller never deletes or overwrites an existing file, folder, or foreign symlink")
+    func cliInstallerProtectsExistingItems() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("rapto-cli-safety-\(UUID().uuidString)", isDirectory: true)
+        let fakeBinary = tempRoot.appendingPathComponent("Rapto.app/Contents/Helpers/rapto")
+        try fm.createDirectory(at: fakeBinary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        try Data("#!/bin/sh\n".utf8).write(to: fakeBinary)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBinary.path)
+
+        // 1. Existing regular file
+        let fileBinDir = tempRoot.appendingPathComponent("bin-file", isDirectory: true)
+        try fm.createDirectory(at: fileBinDir, withIntermediateDirectories: true)
+        let existingFile = fileBinDir.appendingPathComponent("rapto")
+        let sentinel = Data("keep-me".utf8)
+        try sentinel.write(to: existingFile)
+
+        #expect(
+            CLIInstaller.status(bundledBinary: fakeBinary, candidateDirectories: [fileBinDir.path])
+                == .conflict(linkPath: existingFile.path, kind: .regularFile)
+        )
+        if case .success = CLIInstaller.install(bundledBinary: fakeBinary, candidateDirectories: [fileBinDir.path], replaceExistingRaptoLink: true) {
+            Issue.record("install() must not overwrite an existing regular file")
+        }
+        if case .success = CLIInstaller.uninstall(bundledBinary: fakeBinary, candidateDirectories: [fileBinDir.path]) {
+            Issue.record("uninstall() must not remove an existing regular file")
+        }
+        #expect(try Data(contentsOf: existingFile) == sentinel)
+
+        // 2. Existing non-empty directory
+        let dirBinDir = tempRoot.appendingPathComponent("bin-dir", isDirectory: true)
+        let existingDir = dirBinDir.appendingPathComponent("rapto", isDirectory: true)
+        let nestedFile = existingDir.appendingPathComponent("important.txt")
+        try fm.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        try sentinel.write(to: nestedFile)
+
+        #expect(
+            CLIInstaller.status(bundledBinary: fakeBinary, candidateDirectories: [dirBinDir.path])
+                == .conflict(linkPath: existingDir.path, kind: .directory)
+        )
+        if case .success = CLIInstaller.install(bundledBinary: fakeBinary, candidateDirectories: [dirBinDir.path], replaceExistingRaptoLink: true) {
+            Issue.record("install() must not delete an existing directory")
+        }
+        if case .success = CLIInstaller.uninstall(bundledBinary: fakeBinary, candidateDirectories: [dirBinDir.path]) {
+            Issue.record("uninstall() must not delete an existing directory")
+        }
+        #expect(try Data(contentsOf: nestedFile) == sentinel)
+        #expect(!fm.fileExists(atPath: existingDir.appendingPathComponent("rapto").path))
+
+        // 3. Existing foreign symlink (non-Rapto executable)
+        let foreignBinDir = tempRoot.appendingPathComponent("bin-foreign", isDirectory: true)
+        try fm.createDirectory(at: foreignBinDir, withIntermediateDirectories: true)
+        let foreignTarget = tempRoot.appendingPathComponent("other-tool")
+        try Data("#!/bin/sh\n".utf8).write(to: foreignTarget)
+        let foreignLink = foreignBinDir.appendingPathComponent("rapto")
+        try fm.createSymbolicLink(atPath: foreignLink.path, withDestinationPath: foreignTarget.path)
+
+        #expect(
+            CLIInstaller.status(bundledBinary: fakeBinary, candidateDirectories: [foreignBinDir.path])
+                == .conflict(linkPath: foreignLink.path, kind: .foreignSymlink(destination: foreignTarget.standardizedFileURL.path))
+        )
+        if case .success = CLIInstaller.install(bundledBinary: fakeBinary, candidateDirectories: [foreignBinDir.path], replaceExistingRaptoLink: true) {
+            Issue.record("install() must not overwrite a foreign symlink")
+        }
+        if case .success = CLIInstaller.uninstall(bundledBinary: fakeBinary, candidateDirectories: [foreignBinDir.path]) {
+            Issue.record("uninstall() must not remove a foreign symlink")
+        }
+        #expect((try? fm.destinationOfSymbolicLink(atPath: foreignLink.path)) == foreignTarget.path)
+
+        // 4. Existing foreign app bundle symlink with another CFBundleIdentifier
+        let impostorBinDir = tempRoot.appendingPathComponent("bin-impostor", isDirectory: true)
+        try fm.createDirectory(at: impostorBinDir, withIntermediateDirectories: true)
+        let impostorBinary = tempRoot.appendingPathComponent("Impostor/Rapto.app/Contents/Helpers/rapto")
+        try fm.createDirectory(at: impostorBinary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: impostorBinary)
+        let impostorPlist = tempRoot.appendingPathComponent("Impostor/Rapto.app/Contents/Info.plist")
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleIdentifier": "com.example.notrapto"],
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: impostorPlist)
+        let impostorLink = impostorBinDir.appendingPathComponent("rapto")
+        try fm.createSymbolicLink(atPath: impostorLink.path, withDestinationPath: impostorBinary.path)
+
+        #expect(
+            CLIInstaller.status(bundledBinary: fakeBinary, candidateDirectories: [impostorBinDir.path])
+                == .conflict(linkPath: impostorLink.path, kind: .foreignSymlink(destination: impostorBinary.standardizedFileURL.path))
+        )
+
+        // 5. Existing dangling foreign symlink
+        let danglingBinDir = tempRoot.appendingPathComponent("bin-dangling", isDirectory: true)
+        try fm.createDirectory(at: danglingBinDir, withIntermediateDirectories: true)
+        let missingTarget = tempRoot.appendingPathComponent("missing-other-tool").path
+        let danglingLink = danglingBinDir.appendingPathComponent("rapto")
+        try fm.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: missingTarget)
+
+        #expect(
+            CLIInstaller.status(bundledBinary: fakeBinary, candidateDirectories: [danglingBinDir.path])
+                == .conflict(linkPath: danglingLink.path, kind: .foreignSymlink(destination: URL(fileURLWithPath: missingTarget).standardizedFileURL.path))
+        )
+        if case .success = CLIInstaller.install(bundledBinary: fakeBinary, candidateDirectories: [danglingBinDir.path], replaceExistingRaptoLink: true) {
+            Issue.record("install() must not overwrite a dangling foreign symlink")
+        }
+        if case .success = CLIInstaller.uninstall(bundledBinary: fakeBinary, candidateDirectories: [danglingBinDir.path]) {
+            Issue.record("uninstall() must not remove a dangling foreign symlink")
+        }
+        #expect((try? fm.destinationOfSymbolicLink(atPath: danglingLink.path)) == missingTarget)
+    }
+
+    @Test("CLIInstaller updates verified Rapto symlinks only with opt-in, surfaces PATH shadowing, and guards TOCTOU")
+    func cliInstallerVerifiedLinksShadowingAndTOCTOU() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("rapto-cli-toctou-\(UUID().uuidString)", isDirectory: true)
+        let releaseBinary = tempRoot.appendingPathComponent("Rapto.app/Contents/Helpers/rapto")
+        let debugBinary = tempRoot.appendingPathComponent("Rapto Debug.app/Contents/Helpers/rapto")
+        let dir1 = tempRoot.appendingPathComponent("dir1", isDirectory: true)
+        let dir2 = tempRoot.appendingPathComponent("dir2", isDirectory: true)
+        try fm.createDirectory(at: releaseBinary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: debugBinary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: dir1, withIntermediateDirectories: true)
+        try fm.createDirectory(at: dir2, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        try Data("#!/bin/sh\n".utf8).write(to: releaseBinary)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: releaseBinary.path)
+        try Data("#!/bin/sh\n".utf8).write(to: debugBinary)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: debugBinary.path)
+
+        // Verified dangling Rapto symlink (moved/deleted old Rapto.app) requires explicit opt-in to replace
+        let staleRaptoPath = tempRoot.appendingPathComponent("Moved/Rapto.app/Contents/Helpers/rapto").standardizedFileURL.path
+        let link1 = dir1.appendingPathComponent("rapto")
+        try fm.createSymbolicLink(atPath: link1.path, withDestinationPath: staleRaptoPath)
+
+        #expect(
+            CLIInstaller.status(bundledBinary: releaseBinary, candidateDirectories: [dir1.path])
+                == .pointsElsewhere(linkPath: link1.path, destination: staleRaptoPath)
+        )
+        if case .success = CLIInstaller.install(bundledBinary: releaseBinary, candidateDirectories: [dir1.path], replaceExistingRaptoLink: false) {
+            Issue.record("install() must require replaceExistingRaptoLink to replace another Rapto link")
+        }
+        #expect((try? fm.destinationOfSymbolicLink(atPath: link1.path)) == staleRaptoPath)
+
+        #expect(
+            CLIInstaller.install(bundledBinary: releaseBinary, candidateDirectories: [dir1.path], replaceExistingRaptoLink: true)
+                == .success(link1.path)
+        )
+        #expect(
+            CLIInstaller.status(bundledBinary: releaseBinary, candidateDirectories: [dir1.path])
+                == .installed(linkPath: link1.path)
+        )
+
+        // PATH shadowing: conflict in dir1 must not be hidden by matching link in dir2
+        let link2 = dir2.appendingPathComponent("rapto")
+        try fm.removeItem(at: link1)
+        try Data("other".utf8).write(to: link1)
+        try fm.createSymbolicLink(atPath: link2.path, withDestinationPath: releaseBinary.standardizedFileURL.path)
+
+        #expect(
+            CLIInstaller.status(bundledBinary: releaseBinary, candidateDirectories: [dir1.path, dir2.path])
+                == .conflict(linkPath: link1.path, kind: .regularFile)
+        )
+
+        // TOCTOU 1: regular file appears between status() and fresh install
+        try fm.removeItem(at: link1)
+        try fm.removeItem(at: link2)
+        let racedContent = Data("appeared-mid-flight".utf8)
+        let raceFresh = CLIInstaller.install(bundledBinary: releaseBinary, candidateDirectories: [dir1.path]) {
+            try? racedContent.write(to: link1)
+        }
+        if case .success = raceFresh {
+            Issue.record("Fresh install must fail if a file appears before symlink creation")
+        }
+        #expect(try Data(contentsOf: link1) == racedContent)
+
+        // TOCTOU 2: verified Rapto link replaced by a regular file right before update
+        try fm.removeItem(at: link1)
+        try fm.createSymbolicLink(atPath: link1.path, withDestinationPath: debugBinary.standardizedFileURL.path)
+        let raceUpdate = CLIInstaller.install(
+            bundledBinary: releaseBinary,
+            candidateDirectories: [dir1.path],
+            replaceExistingRaptoLink: true
+        ) {
+            try? fm.removeItem(at: link1)
+            try? racedContent.write(to: link1)
+        }
+        if case .success = raceUpdate {
+            Issue.record("Update must fail if target changes to a file before replacement")
+        }
+        #expect(try Data(contentsOf: link1) == racedContent)
+
+        // TOCTOU 3: verified Rapto link replaced by a foreign symlink right before uninstall
+        try fm.removeItem(at: link1)
+        try fm.createSymbolicLink(atPath: link1.path, withDestinationPath: releaseBinary.standardizedFileURL.path)
+        let foreignPath = tempRoot.appendingPathComponent("foreign-bin").path
+        let raceUninstall = CLIInstaller.uninstall(bundledBinary: releaseBinary, candidateDirectories: [dir1.path]) {
+            try? fm.removeItem(at: link1)
+            try? fm.createSymbolicLink(atPath: link1.path, withDestinationPath: foreignPath)
+        }
+        if case .success = raceUninstall {
+            Issue.record("Uninstall must fail if target changes to a foreign link before unlink")
+        }
+        #expect((try? fm.destinationOfSymbolicLink(atPath: link1.path)) == foreignPath)
+    }
+
+    @Test("CLIInstaller privileged shell commands protect files, folders, foreign links, and races")
+    func cliInstallerPrivilegedShellCommands() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("rapto-cli-priv-\(UUID().uuidString)", isDirectory: true)
+        let releaseBinary = tempRoot.appendingPathComponent("Rapto.app/Contents/Helpers/rapto")
+        let debugBinary = tempRoot.appendingPathComponent("Rapto Debug.app/Contents/Helpers/rapto")
+        try fm.createDirectory(at: releaseBinary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: debugBinary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        try Data("#!/bin/sh\n".utf8).write(to: releaseBinary)
+        try Data("#!/bin/sh\n".utf8).write(to: debugBinary)
+
+        func runShell(_ command: String) throws -> Int32 {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", command]
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
+
+        // Fresh install creates missing parent dir and symlink
+        let freshLink = tempRoot.appendingPathComponent("nested/bin/rapto")
+        let freshCmd = try #require(
+            CLIInstaller.privilegedInstallShellCommand(
+                binaryPath: releaseBinary.path,
+                linkPath: freshLink.path,
+                expectedRawTarget: nil
+            )
+        )
+        #expect(try runShell(freshCmd) == 0)
+        #expect((try? fm.destinationOfSymbolicLink(atPath: freshLink.path)) == releaseBinary.path)
+
+        // Fresh install refuses regular file and leaves contents intact
+        let fileLink = tempRoot.appendingPathComponent("priv-file/rapto")
+        try fm.createDirectory(at: fileLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let sentinel = Data("do-not-delete".utf8)
+        try sentinel.write(to: fileLink)
+        let fileCmd = try #require(
+            CLIInstaller.privilegedInstallShellCommand(
+                binaryPath: releaseBinary.path,
+                linkPath: fileLink.path,
+                expectedRawTarget: nil
+            )
+        )
+        #expect(try runShell(fileCmd) != 0)
+        #expect(try Data(contentsOf: fileLink) == sentinel)
+
+        // Fresh install refuses non-empty directory and does not create a nested link inside it
+        let dirLink = tempRoot.appendingPathComponent("priv-dir/rapto", isDirectory: true)
+        let nested = dirLink.appendingPathComponent("keep.txt")
+        try fm.createDirectory(at: dirLink, withIntermediateDirectories: true)
+        try sentinel.write(to: nested)
+        let dirCmd = try #require(
+            CLIInstaller.privilegedInstallShellCommand(
+                binaryPath: releaseBinary.path,
+                linkPath: dirLink.path,
+                expectedRawTarget: nil
+            )
+        )
+        #expect(try runShell(dirCmd) != 0)
+        #expect(try Data(contentsOf: nested) == sentinel)
+        #expect(!fm.fileExists(atPath: dirLink.appendingPathComponent("rapto").path))
+
+        // Verified update succeeds on matching Rapto link (with space in path) and refuses swapped file
+        let updateLink = tempRoot.appendingPathComponent("priv-update/rapto")
+        try fm.createDirectory(at: updateLink.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: updateLink.path, withDestinationPath: debugBinary.path)
+        let updateCmd = try #require(
+            CLIInstaller.privilegedInstallShellCommand(
+                binaryPath: releaseBinary.path,
+                linkPath: updateLink.path,
+                expectedRawTarget: debugBinary.path
+            )
+        )
+        #expect(try runShell(updateCmd) == 0)
+        #expect((try? fm.destinationOfSymbolicLink(atPath: updateLink.path)) == releaseBinary.path)
+
+        // Re-running with stale expected target fails cleanly
+        #expect(try runShell(updateCmd) != 0)
+        #expect((try? fm.destinationOfSymbolicLink(atPath: updateLink.path)) == releaseBinary.path)
+
+        // Verified uninstall succeeds on matching link and refuses non-symlink
+        let uninstallCmd = try #require(
+            CLIInstaller.privilegedUninstallShellCommand(
+                linkPath: updateLink.path,
+                expectedRawTarget: releaseBinary.path
+            )
+        )
+        #expect(try runShell(uninstallCmd) == 0)
+        #expect(!fm.fileExists(atPath: updateLink.path))
+
+        try sentinel.write(to: updateLink)
+        #expect(try runShell(uninstallCmd) != 0)
+        #expect(try Data(contentsOf: updateLink) == sentinel)
+    }
+
     @Test("SettingsSearch finds Command Line Tool section by CLI, URL scheme, and dotfiles terms")
     func settingsSearchIncludesCLI() {
         for query in ["cli", "terminal", "rapto://", "dotfiles"] {
