@@ -286,9 +286,7 @@ class FocusModeService: ObservableObject {
         if let setFrameHandler {
             expanded = setFrameHandler(window, cgFrame)
         } else {
-            let posSuccess = accessibilityService.setWindowPosition(window, position: cgFrame.origin)
-            let sizeSuccess = accessibilityService.setWindowSize(window, size: cgFrame.size)
-            expanded = posSuccess && sizeSuccess
+            expanded = accessibilityService.setWindowFrame(window, frame: cgFrame)
         }
         
         if expanded {
@@ -387,9 +385,7 @@ class FocusModeService: ObservableObject {
             if let setFrameHandler {
                 restored = setFrameHandler(window, focused.slotFrame)
             } else {
-                let posSuccess = accessibilityService.setWindowPosition(window, position: focused.slotFrame.origin)
-                let sizeSuccess = accessibilityService.setWindowSize(window, size: focused.slotFrame.size)
-                restored = posSuccess && sizeSuccess
+                restored = accessibilityService.setWindowFrame(window, frame: focused.slotFrame)
             }
             if restored {
                 pendingReturns.removeValue(forKey: window.windowID)
@@ -423,8 +419,7 @@ class FocusModeService: ObservableObject {
         if let setFrameHandler {
             _ = setFrameHandler(window, focusFrame)
         } else {
-            accessibilityService.setWindowPosition(window, position: focusFrame.origin)
-            accessibilityService.setWindowSize(window, size: focusFrame.size)
+            accessibilityService.setWindowFrame(window, frame: focusFrame)
         }
     }
 
@@ -494,9 +489,7 @@ class FocusModeService: ObservableObject {
             if let setFrameHandler = self.setFrameHandler {
                 restored = setFrameHandler(window, frameToRestore)
             } else {
-                let posSuccess = self.accessibilityService.setWindowPosition(window, position: frameToRestore.origin)
-                let sizeSuccess = self.accessibilityService.setWindowSize(window, size: frameToRestore.size)
-                restored = posSuccess && sizeSuccess
+                restored = self.accessibilityService.setWindowFrame(window, frame: frameToRestore)
             }
 
             if restored {

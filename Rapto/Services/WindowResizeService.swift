@@ -155,6 +155,13 @@ class WindowResizeService: ObservableObject {
     func swapManagedWindows(window1ID: CGWindowID, window2ID: CGWindowID) {
         // Handled by layoutManager
     }
+
+    /// The two mouse-up observers can run in either order. If a drop acts first, its own
+    /// resize must not change the source slot or push that slot's neighbours.
+    func ignoreDropResize(of windowID: CGWindowID) {
+        guard resizingWindowID == windowID, !resizeInProgress else { return }
+        resetResizeState()
+    }
     
     // MARK: - Event Monitoring
     
@@ -1020,33 +1027,23 @@ nonisolated final class WindowMover: @unchecked Sendable {
         if let applyHandler {
             applyHandler(job.windowID, job.frame)
         } else {
-            var origin = job.frame.origin
-            var size = job.frame.size
-            func setPosition() {
-                guard isCancelGenerationCurrent(cancelGeneration), known?.origin != origin else { return }
+            // The drag owns the app's animation setting until finish/cancel. Don't
+            // toggle it per frame, and keep checking for Pause before every write.
+            WindowFrameWriter.apply(from: known, to: job.frame, threshold: .leastNonzeroMagnitude, position: { origin in
+                guard isCancelGenerationCurrent(cancelGeneration) else { return }
                 if let setPositionHandler {
                     setPositionHandler(job.windowID, origin)
-                } else if let value = AXValueCreate(.cgPoint, &origin) {
-                    AXUIElementSetAttributeValue(job.element, kAXPositionAttribute as CFString, value)
+                } else {
+                    WindowFrameWriter.setPosition(origin, of: job.element)
                 }
-            }
-            func setSize() {
-                guard isCancelGenerationCurrent(cancelGeneration), known?.size != size else { return }
+            }, size: { size in
+                guard isCancelGenerationCurrent(cancelGeneration) else { return }
                 if let setSizeHandler {
                     setSizeHandler(job.windowID, size)
-                } else if let value = AXValueCreate(.cgSize, &size) {
-                    AXUIElementSetAttributeValue(job.element, kAXSizeAttribute as CFString, value)
+                } else {
+                    WindowFrameWriter.setSize(size, of: job.element)
                 }
-            }
-            // The step in between is on screen for a moment. A window that gets smaller shrinks first, so
-            // it never reaches over the border; one that grows moves first and never leaves its slot.
-            if let known, size.width < known.width || size.height < known.height {
-                setSize()
-                setPosition()
-            } else {
-                setPosition()
-                setSize()
-            }
+            })
         }
 
         state.lock()

@@ -234,7 +234,7 @@ class AccessibilityService {
             let cacheCheck = AppResponsiveness.shared.ask(window.ownerPID) {
                 AXUIElementCopyAttributeValue(cachedElement, kAXPositionAttribute as CFString, &positionRef)
             }
-            if cacheCheck == .success {
+            if cacheCheck == .success, axWindowID(of: cachedElement).map({ $0 == window.windowID }) ?? true {
                 return cachedElement
             } else if !AppResponsiveness.isResponding(window.ownerPID) {
                 // The element is not stale, the app just did not answer. It is needed again
@@ -254,32 +254,31 @@ class AccessibilityService {
         }
         
         guard result == .success,
-              let windows = windowsRef as? [AXUIElement] else {
+              let appWindows = windowsRef as? [AXUIElement] else {
             logger.error("Failed to get windows for PID \(window.ownerPID): \(result.rawValue)")
             return nil
         }
-        
-        let windowCount = windows.count
-        logger.debug("Found \(windowCount) AX windows for PID \(window.ownerPID)")
-        
-        // PRIORITY 1: Try to match by CGWindowID via _AXUIElementGetWindow or _AXWindowID
-        // (most reliable for same-app windows stacked at the same position)
+
+        logger.debug("Found \(appWindows.count) AX windows for PID \(window.ownerPID)")
+
+        // Only windows without an ID can participate in position and title matching.
+        // Another identified window is never a substitute, even at the same origin.
+        var windows: [AXUIElement] = []
         var axWindowIDsFound: [CGWindowID] = []
-        for axWindow in windows {
-            if let axWindowID = axWindowID(of: axWindow) {
-                axWindowIDsFound.append(axWindowID)
-                if axWindowID == window.windowID {
-                    if let exclude = excludeElements, exclude.contains(ObjectIdentifier(axWindow)) {
-                        logger.debug("⚠️ Matched by window ID but element already used, skipping")
-                        continue
-                    }
-                    debugLog("AccessibilityService", "✅ Matched by window ID: \(window.windowID)")
-                    axElementCache[window.windowID] = axWindow
-                    return axWindow
-                }
+        for axWindow in appWindows {
+            guard let id = axWindowID(of: axWindow) else {
+                windows.append(axWindow)
+                continue
             }
+            axWindowIDsFound.append(id)
+            guard id == window.windowID else { continue }
+            guard excludeElements?.contains(ObjectIdentifier(axWindow)) != true else { return nil }
+            debugLog("AccessibilityService", "✅ Matched by window ID: \(window.windowID)")
+            axElementCache[window.windowID] = axWindow
+            return axWindow
         }
-        
+        guard !windows.isEmpty else { return nil }
+
         if !axWindowIDsFound.isEmpty {
             debugLog("AccessibilityService", "⚠️ _AXWindowID available but no match. Looking for: \(window.windowID), found: \(axWindowIDsFound)")
         } else {
@@ -341,7 +340,7 @@ class AccessibilityService {
         
         // PRIORITY 3: Try to match by window title (fallback for single-window apps)
         // Only a title no other window of the app has: two "zsh" terminals would both take the first one
-        let titles = windows.map { axWindow -> String? in
+        let titles = appWindows.map { axWindow -> String? in
             var titleRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success else { return nil }
             return titleRef as? String
@@ -442,7 +441,7 @@ class AccessibilityService {
         
         // If only one window AND window title is empty (can't verify by title), use it
         // This is a safe fallback because we can't verify identity without a title
-        if windows.count == 1 && window.title.isEmpty {
+        if appWindows.count == 1 && window.title.isEmpty {
             if let first = windows.first {
                 if let exclude = excludeElements, exclude.contains(ObjectIdentifier(first)) {
                     logger.debug("Single window fallback but element already used, skipping")
@@ -471,17 +470,11 @@ class AccessibilityService {
             return false
         }
         
-        var point = position
-        guard let positionValue = AXValueCreate(.cgPoint, &point) else {
-            logger.error("Failed to create AXValue for position")
-            return false
+        return WindowFrameWriter.withoutAnimations(pid: window.ownerPID) {
+            WindowFrameWriter.setPosition(position, of: axWindow)
         }
-        
-        let result = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, positionValue)
-        logger.info("Set position result: \(result.rawValue) (success=\(result == .success))")
-        return result == .success
     }
-    
+
     @discardableResult
     func setWindowSize(_ window: WindowInfo, size: CGSize) -> Bool {
         guard allowsWindowControl else { return false }
@@ -492,57 +485,17 @@ class AccessibilityService {
             return false
         }
         
-        var sizeValue = size
-        guard let axSize = AXValueCreate(.cgSize, &sizeValue) else {
-            logger.error("Failed to create AXValue for size")
-            return false
+        return WindowFrameWriter.withoutAnimations(pid: window.ownerPID) {
+            WindowFrameWriter.setSize(size, of: axWindow)
         }
-        
-        let result = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, axSize)
-        logger.info("Set size result: \(result.rawValue) (success=\(result == .success))")
-        return result == .success
     }
-    
-    /// Set both position and size of a window atomically (single AXWindow lookup)
-    /// This avoids race conditions where position change invalidates the lookup for size.
+
+    /// Snap Back should only update its saved frame once the whole move is confirmed.
     func setWindowPositionAndSize(_ window: WindowInfo, position: CGPoint, size: CGSize) -> (position: Bool, size: Bool) {
-        guard allowsWindowControl else { return (false, false) }
-        if TourSandboxWindows.contains(window.windowID) {
-            let ok = MainActor.assumeIsolated {
-                TourSandboxWindows.shared.setCGFrame(CGRect(origin: position, size: size), for: window.windowID)
-            }
-            return (ok, ok)
-        }
-        debugLog("AccessibilityService", "setWindowPositionAndSize '\(window.title)' to (\(position.x), \(position.y)), size=\(size.width)x\(size.height)")
-        
-        guard let axWindow = getAXWindow(for: window) else {
-            logger.error("Could not find AXWindow for window \(window.windowID)")
-            return (false, false)
-        }
-        
-        var point = position
-        guard let positionValue = AXValueCreate(.cgPoint, &point) else {
-            logger.error("Failed to create AXValue for position")
-            return (false, false)
-        }
-        
-        let posResult = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, positionValue)
-        let positionSuccess = posResult == .success
-        logger.info("Set position result: \(posResult.rawValue) (success=\(positionSuccess))")
-        
-        var sizeValue = size
-        guard let axSize = AXValueCreate(.cgSize, &sizeValue) else {
-            logger.error("Failed to create AXValue for size")
-            return (positionSuccess, false)
-        }
-        
-        let sizeResult = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, axSize)
-        let sizeSuccess = sizeResult == .success
-        logger.info("Set size result: \(sizeResult.rawValue) (success=\(sizeSuccess))")
-        
-        return (positionSuccess, sizeSuccess)
+        let placed = setWindowFrame(window, frame: CGRect(origin: position, size: size))
+        return (placed, placed)
     }
-    
+
     /// Pre-cache AXWindow references for a batch of windows
     /// This should be called BEFORE moving any windows, as position-based matching
     /// will fail after windows move to positions where other windows were.
@@ -591,9 +544,88 @@ class AccessibilityService {
         let frame: CGRect
     }
 
-    private struct UncheckedAXBox: @unchecked Sendable {
+    /// Resolve both windows before moving either. After a partial swap they can
+    /// overlap, so a second lookup by position could select the wrong sibling.
+    @MainActor
+    func swapWindowFrames(
+        source: WindowInfo?, target: WindowInfo?, sourceFrame: CGRect, targetFrame: CGRect,
+        sourceAX: AXUIElement? = nil, targetAX: AXUIElement? = nil,
+        sourceWasDragged: Bool = false, recoverUnresponsiveTarget: Bool = false,
+        transition: ((Bool) -> Void)? = nil,
+        apply: (([BatchFrameTarget]) -> [CGWindowID: Bool])? = nil
+    ) -> Bool {
+        guard source != nil || target != nil else { return false }
+        var moves: [BatchFrameTarget] = []
+        var originals: [BatchFrameTarget] = []
+        func prepare(_ window: WindowInfo?, _ cached: AXUIElement?, from: CGRect, to: CGRect) -> Bool {
+            guard let window else { return true }
+            var element = cached
+            if apply == nil && !TourSandboxWindows.contains(window.windowID) {
+                guard AppResponsiveness.isResponding(window.ownerPID) else { return false }
+                let used = Set(moves.compactMap { $0.axWindow.map(ObjectIdentifier.init) })
+                element = cached ?? getAXWindow(for: window, excludeElements: used)
+                guard let element, !used.contains(ObjectIdentifier(element)) else { return false }
+            }
+            moves.append(BatchFrameTarget(window: window, axWindow: element, frame: to))
+            originals.append(BatchFrameTarget(window: window, axWindow: element, frame: from))
+            return true
+        }
+        let sourceReady = prepare(source, sourceAX, from: sourceFrame, to: targetFrame)
+        let targetReady = prepare(target, targetAX, from: targetFrame, to: sourceFrame)
+        func canRecoverTarget() -> Bool {
+            guard recoverUnresponsiveTarget, let target else { return false }
+            return !AppResponsiveness.isResponding(target.ownerPID)
+        }
+        var started = false
+        defer { if started { transition?(false) } }
+        func place(_ batch: [BatchFrameTarget]) -> [CGWindowID: Bool] {
+            if let apply { return apply(batch) }
+            return batchSetWindowFrames(batch) {
+                if !started {
+                    started = true
+                    transition?(true)
+                }
+            }
+        }
+        guard sourceReady && (targetReady || canRecoverTarget()) else {
+            // With a mouse gesture only the source has moved so far.
+            if sourceWasDragged, sourceReady, let original = originals.first { _ = place([original]) }
+            return false
+        }
+        let result = place(moves)
+        let sourceOK = source.map { result[$0.windowID] == true } ?? true
+        let targetOK = target.map { result[$0.windowID] == true } ?? true
+        if sourceOK && targetOK { return true }
+        // A managed drag can finish when the target app starts responding again.
+        if sourceOK && canRecoverTarget() {
+            debugLog("WindowSwapService", "Swap target will move when its app responds")
+            return true
+        }
+        // Even a failed write may have moved or resized its window. The batch
+        // skips windows already in place, including the untouched half.
+        let restored = place(originals)
+        let restoredCount = restored.values.filter { $0 }.count
+        debugLog("WindowSwapService", "Swap cancelled, restored \(restoredCount)/\(originals.count) resolved window(s)")
+        return false
+    }
+
+    /// One worker owns each box during concurrentPerform. The calling thread
+    /// reads the outcome only after all app buckets have finished.
+    private nonisolated final class PendingMove: @unchecked Sendable {
+        let id: CGWindowID
+        let pid: pid_t
         let element: AXUIElement
         let frame: CGRect
+        var current: CGRect?
+        var accepted = false
+
+        init(id: CGWindowID, pid: pid_t, element: AXUIElement, frame: CGRect, current: CGRect?) {
+            self.id = id
+            self.pid = pid
+            self.element = element
+            self.frame = frame
+            self.current = current
+        }
     }
 
     /// Whether two frames already match within `tolerance` points on every edge.
@@ -634,13 +666,6 @@ class AccessibilityService {
         var results: [CGWindowID: Bool] = [:]
         let initialCGFrames = onScreenCGFramesByWindowID()
 
-        struct PendingMove {
-            let window: WindowInfo
-            let axWindow: AXUIElement
-            let frame: CGRect
-            let expected: CGRect
-        }
-
         var pending: [PendingMove] = []
         for target in targets {
             let wid = target.window.windowID
@@ -651,93 +676,68 @@ class AccessibilityService {
                 results[wid] = ok
                 continue
             }
-            guard let axWindow = target.axWindow ?? getAXWindow(for: target.window) else {
+            guard AppResponsiveness.isResponding(target.window.ownerPID),
+                  let axWindow = target.axWindow ?? getAXWindow(for: target.window),
+                  axWindowID(of: axWindow).map({ $0 == wid }) ?? true else {
                 debugLog("AccessibilityService", "❌ batchSetWindowFrames could not find AXWindow for '\(target.window.title)' windowID=\(wid)")
                 results[wid] = false
                 continue
             }
             let expected = expectedFrame(target.frame, windowID: wid)
-            if let current = initialCGFrames[wid] ?? axFrame(of: axWindow),
-               Self.framesMatch(current, expected, tolerance: 1.5) {
+            let current = initialCGFrames[wid] ?? axFrame(of: axWindow)
+            if let current, Self.framesMatch(current, expected) {
                 debugLog("AccessibilityService", "🎯 batchSetWindowFrames '\(target.window.title)' windowID=\(wid) already in place")
                 results[wid] = true
                 continue
             }
-            pending.append(PendingMove(window: target.window, axWindow: axWindow, frame: target.frame, expected: expected))
+            pending.append(PendingMove(id: wid, pid: target.window.ownerPID, element: axWindow, frame: target.frame, current: current))
         }
 
         guard !pending.isEmpty else { return results }
         onWillMove?()
 
         func applyBatch(_ items: [PendingMove]) {
-            let boxes = items.map { UncheckedAXBox(element: $0.axWindow, frame: $0.frame) }
-            let buckets = Self.groupTargetsByPID(items.enumerated().map { ($0.offset, $0.element.window.ownerPID) })
-            let sendableBoxes = boxes
-            let sendableBuckets = buckets
-            DispatchQueue.concurrentPerform(iterations: sendableBuckets.count) { bucketIdx in
-                for itemIdx in sendableBuckets[bucketIdx] {
-                    let box = sendableBoxes[itemIdx]
-                    var point = box.frame.origin
-                    var size = box.frame.size
-                    guard let posVal = AXValueCreate(.cgPoint, &point),
-                          let sizeVal = AXValueCreate(.cgSize, &size) else { continue }
-                    // Size, position, size: prevents large windows moving to smaller edge slots from clamping
-                    AXUIElementSetAttributeValue(box.element, kAXSizeAttribute as CFString, sizeVal)
-                    AXUIElementSetAttributeValue(box.element, kAXPositionAttribute as CFString, posVal)
-                    AXUIElementSetAttributeValue(box.element, kAXSizeAttribute as CFString, sizeVal)
+            guard !items.isEmpty else { return }
+            let buckets = Self.groupTargetsByPID(items.enumerated().map { ($0.offset, $0.element.pid) })
+            DispatchQueue.concurrentPerform(iterations: buckets.count) { bucket in
+                let indices = buckets[bucket]
+                guard let first = indices.first else { return }
+                WindowFrameWriter.withoutAnimations(pid: items[first].pid) {
+                    for index in indices {
+                        let item = items[index]
+                        let result = WindowFrameWriter.write(item.element, from: item.current, to: item.frame)
+                        item.accepted = result.position && result.size
+                    }
                 }
             }
         }
 
         applyBatch(pending)
-
-        var unverified = pending
         for attempt in 1...3 {
-            usleep(20000) // One shared 20ms settle window for the whole batch
+            usleep(20_000) // One shared settle window for the whole batch
             let liveFrames = onScreenCGFramesByWindowID()
-            var stillMismatched: [PendingMove] = []
-
-            for item in unverified {
-                let wid = item.window.windowID
-                let actualFrame = liveFrames[wid] ?? axFrame(of: item.axWindow)
-                guard let actualFrame else {
-                    if attempt == 3 { results[wid] = true } else { stillMismatched.append(item) }
-                    continue
-                }
-                func sizeMatches(_ target: CGRect) -> Bool {
-                    abs(actualFrame.size.width - target.size.width) < 10 && abs(actualFrame.size.height - target.size.height) < 10
-                }
-                let positionMatch = abs(actualFrame.origin.x - item.frame.origin.x) < 10 && abs(actualFrame.origin.y - item.frame.origin.y) < 10
-
-                if positionMatch && sizeMatches(item.frame) {
-                    if let minimum = minimumSizes[wid],
-                       item.frame.width < minimum.width - 10 || item.frame.height < minimum.height - 10 {
-                        minimumSizes.removeValue(forKey: wid)
-                    }
+            var retry: [PendingMove] = []
+            for item in pending {
+                let wid = item.id
+                let actual = liveFrames[wid] ?? axFrame(of: item.element)
+                if let actual, verifiedPlacement(
+                    actual, target: item.frame, windowID: wid,
+                    previous: item.accepted && attempt == 3 ? item.current : nil
+                ) {
                     results[wid] = true
-                } else if positionMatch && item.expected != item.frame && sizeMatches(item.expected) {
-                    results[wid] = true
-                } else if attempt < 3 {
-                    stillMismatched.append(item)
-                } else if positionMatch,
-                          actualFrame.width > item.frame.width + 1 || actualFrame.height > item.frame.height + 1,
-                          actualFrame.width > item.frame.width - 10, actualFrame.height > item.frame.height - 10 {
-                    let known = minimumSizes[wid] ?? .zero
-                    minimumSizes[wid] = CGSize(
-                        width: actualFrame.width > item.frame.width + 1 ? max(known.width, actualFrame.width) : known.width,
-                        height: actualFrame.height > item.frame.height + 1 ? max(known.height, actualFrame.height) : known.height
-                    )
-                    results[wid] = true
-                } else {
+                } else if attempt == 3 {
                     results[wid] = false
+                    debugLog("AccessibilityService", "Batch mismatch windowID=\(wid) actual=\(String(describing: actual)) target=\(item.frame)")
+                } else {
+                    // A completed resize may only need a position correction.
+                    item.current = actual
+                    retry.append(item)
                 }
             }
-
-            unverified = stillMismatched
-            if unverified.isEmpty { break }
-            if attempt < 3 {
-                applyBatch(unverified)
-            }
+            pending = retry
+            if pending.isEmpty { break }
+            // An unmeasurable window may have disappeared. Read again before writing.
+            applyBatch(pending.filter { $0.current != nil })
         }
 
         debugLog("AccessibilityService", "🎯 batchSetWindowFrames placed \(results.values.filter { $0 }.count)/\(targets.count) window(s)")
@@ -758,104 +758,126 @@ class AccessibilityService {
         return frames
     }
 
+    /// Read the dragged window's live bounds. Its stored frame is from mouse down.
+    /// Only the first drop has a cached element. Retries look up the same ID again.
+    func applySlotDrop(
+        _ window: WindowInfo, frame: CGRect, cached: AXUIElement? = nil, learnMinimum: Bool = false
+    ) {
+        guard allowsWindowControl else { return }
+        let id = window.windowID
+        if TourSandboxWindows.contains(id) {
+            setWindowFrame(window, frame: frame)
+            return
+        }
+        guard AppResponsiveness.isResponding(window.ownerPID),
+              let element = cached ?? getAXWindow(for: window),
+              axWindowID(of: element).map({ $0 == id }) ?? true,
+              let current = getWindowFrameFromCGWindowList(for: id) else { return }
+        debugLog("AccessibilityService", "Drop windowID=\(id) from=\(current) target=\(frame)")
+        let written = WindowFrameWriter.withoutAnimations(pid: window.ownerPID) {
+            WindowFrameWriter.write(element, from: current, to: frame)
+        }
+        // Observe the next frames without restarting the motion. Only WindowSwapService
+        // can decide to write again after rechecking the desktop, slots and gesture.
+        _ = verifyFrameAfterWrite(
+            frame, windowID: id, writesSucceeded: written.position && written.size, learnMinimum: learnMinimum,
+            measure: {
+                usleep(20_000)
+                return getWindowFrameFromCGWindowList(for: id)
+            }, retry: {}
+        )
+    }
+
     /// Set window frame using a pre-cached AXUIElement reference
     /// Use this when moving multiple windows to avoid position matching issues.
-    /// - Parameters:
-    ///   - windowID: Optional CGWindowID for precise verification (critical for same-title windows)
     @discardableResult
-    func setWindowFrame(axWindow: AXUIElement, frame: CGRect, windowTitle: String = "", windowID: CGWindowID? = nil) -> Bool {
+    func setWindowFrame(
+        axWindow: AXUIElement, frame: CGRect, windowTitle: String = "",
+        windowID: CGWindowID
+    ) -> Bool {
         guard allowsWindowControl else { return false }
-        let expected = windowID.map { expectedFrame(frame, windowID: $0) } ?? frame
-        // Setting a frame the window already has still makes some apps redraw, which shows as a flicker
-        if let current = axFrame(of: axWindow),
-           abs(current.minX - expected.minX) < 1, abs(current.minY - expected.minY) < 1,
-           abs(current.width - expected.width) < 1, abs(current.height - expected.height) < 1 {
-            debugLog("AccessibilityService", "🎯 setWindowFrame '\(windowTitle)' windowID=\(windowID ?? 0) already in place")
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(axWindow, &pid) == .success, pid > 0,
+              AppResponsiveness.isResponding(pid),
+              axWindowID(of: axWindow).map({ $0 == windowID }) ?? true else { return false }
+        let expected = expectedFrame(frame, windowID: windowID)
+        var current = getWindowFrameFromCGWindowList(for: windowID) ?? axFrame(of: axWindow)
+        if let current, Self.framesMatch(current, expected, tolerance: 0.99) { return true }
+        debugLog("AccessibilityService", "setWindowFrame windowID=\(windowID) from=\(String(describing: current)) target=\(frame)")
+
+        func write() -> Bool {
+            let result = WindowFrameWriter.withoutAnimations(pid: pid) {
+                WindowFrameWriter.write(axWindow, from: current, to: frame)
+            }
+            return result.position && result.size
+        }
+        var accepted = write()
+        return verifyFrameAfterWrite(
+            frame, windowID: windowID, windowTitle: windowTitle, writesSucceeded: accepted,
+            measure: {
+                usleep(20_000)
+                current = getWindowFrameFromCGWindowList(for: windowID) ?? axFrame(of: axWindow)
+                return current
+            },
+            retry: { accepted = write() }
+        )
+    }
+
+    /// Single and batch moves use the same criteria. Only a stable, larger frame
+    /// at the requested origin can establish a new minimum size.
+    private func verifiedPlacement(
+        _ actual: CGRect, target frame: CGRect, windowID: CGWindowID, previous: CGRect?
+    ) -> Bool {
+        if Self.framesMatch(actual, frame, tolerance: 10) {
+            if let minimum = minimumSizes[windowID],
+               frame.width < minimum.width - 10 || frame.height < minimum.height - 10 {
+                minimumSizes.removeValue(forKey: windowID)
+            }
             return true
         }
-        debugLog("AccessibilityService", "🎯 setWindowFrame '\(windowTitle)' windowID=\(windowID ?? 0) target=(\(frame.origin.x),\(frame.origin.y) \(frame.size.width)x\(frame.size.height))")
-        
-        var point = frame.origin
-        guard let positionValue = AXValueCreate(.cgPoint, &point) else {
-            logger.error("Failed to create AXValue for position")
-            debugLog("AccessibilityService", "❌ Failed to create AXValue for position")
-            return false
-        }
-        var sizeValue = frame.size
-        guard let axSize = AXValueCreate(.cgSize, &sizeValue) else {
-            logger.error("Failed to create AXValue for size")
-            debugLog("AccessibilityService", "❌ Failed to create AXValue for size")
-            return false
-        }
-        
-        // Size, position, size: moved first at its old size, a large window going to a smaller slot
-        // near the screen edge gets pushed back by macOS and lands off target
-        AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, axSize)
-        let posResult = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, positionValue)
-        let positionSuccess = posResult == .success
-        let sizeResult = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, axSize)
-        let sizeSuccess = sizeResult == .success
-        
-        // WORKAROUND: Retry mechanism for windows that don't apply frame immediately
-        // Some apps (iTerm2, Terminal) may not respond to single AX commands in Release builds
-        // We verify using CGWindowList (real coordinates) and retry if needed
-        for attempt in 1...3 {
-            usleep(20000)  // 20ms delay between attempts
-            
-            // Verify using CGWindowList (real coordinates, not AX cache)
-            // Use windowID for precise matching when available (same-title windows)
-            let actualFrame: CGRect?
-            if let wid = windowID {
-                actualFrame = getWindowFrameFromCGWindowList(for: wid)
-            } else {
-                actualFrame = getWindowFrameFromCGWindowList(axWindow: axWindow)
-            }
-            
-            if let actualFrame = actualFrame {
-                func sizeMatches(_ target: CGRect) -> Bool {
-                    abs(actualFrame.size.width - target.size.width) < 10 && abs(actualFrame.size.height - target.size.height) < 10
-                }
-                let positionMatch = abs(actualFrame.origin.x - frame.origin.x) < 10 && abs(actualFrame.origin.y - frame.origin.y) < 10
-                
-                if positionMatch && sizeMatches(frame) {
-                    // A window that got smaller than its known minimum can shrink further now
-                    if let wid = windowID, let minimum = minimumSizes[wid],
-                       frame.width < minimum.width - 10 || frame.height < minimum.height - 10 {
-                        minimumSizes.removeValue(forKey: wid)
-                    }
-                    debugLog("AccessibilityService", "✅ VERIFIED '\(windowTitle)' (attempt \(attempt))")
-                    return true
-                } else if positionMatch && expected != frame && sizeMatches(expected) {
-                    debugLog("AccessibilityService", "✅ VERIFIED '\(windowTitle)' at its smallest size \(Int(expected.width))x\(Int(expected.height)) (attempt \(attempt))")
-                    return true
-                } else if attempt < 3 {
-                    debugLog("AccessibilityService", "⚠️ RETRY \(attempt) '\(windowTitle)': mismatch")
-                    AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, axSize)
-                    AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, positionValue)
-                    AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, axSize)
-                } else if let wid = windowID, positionMatch,
-                          actualFrame.width > frame.width + 1 || actualFrame.height > frame.height + 1,
-                          actualFrame.width > frame.width - 10, actualFrame.height > frame.height - 10 {
-                    let known = minimumSizes[wid] ?? .zero
-                    minimumSizes[wid] = CGSize(
-                        width: actualFrame.width > frame.width + 1 ? max(known.width, actualFrame.width) : known.width,
-                        height: actualFrame.height > frame.height + 1 ? max(known.height, actualFrame.height) : known.height
-                    )
-                    debugLog("AccessibilityService", "📏 '\(windowTitle)' windowID=\(wid) won't get smaller than \(Int(actualFrame.width))x\(Int(actualFrame.height)) (asked \(Int(frame.width))x\(Int(frame.height)))")
-                } else {
-                    debugLog("AccessibilityService", "❌ FAILED '\(windowTitle)' windowID=\(windowID ?? 0) after 3 attempts")
-                }
-            } else {
-                debugLog("AccessibilityService", "⚠️ Could not verify frame for '\(windowTitle)' (attempt \(attempt))")
-                if attempt == 3 {
-                    return positionSuccess && sizeSuccess  // Fallback to AX result
-                }
-            }
-        }
-        
-        return positionSuccess && sizeSuccess
+        let expected = expectedFrame(frame, windowID: windowID)
+        if expected != frame && Self.framesMatch(actual, expected, tolerance: 10) { return true }
+        guard let previous, Self.framesMatch(previous, actual),
+              abs(actual.minX - frame.minX) < 10, abs(actual.minY - frame.minY) < 10,
+              actual.width > frame.width + 1 || actual.height > frame.height + 1,
+              actual.width > frame.width - 10, actual.height > frame.height - 10 else { return false }
+        let known = minimumSizes[windowID] ?? .zero
+        minimumSizes[windowID] = CGSize(
+            width: actual.width > frame.width + 1 ? max(known.width, actual.width) : known.width,
+            height: actual.height > frame.height + 1 ? max(known.height, actual.height) : known.height
+        )
+        debugLog("AccessibilityService", "Window \(windowID) reached its minimum size \(actual.size)")
+        return true
     }
-    
+
+    /// A successful AX write only means the request was accepted. An observed mismatch
+    /// takes precedence even if the window disappears from the next on-screen list.
+    func verifyFrameAfterWrite(
+        _ frame: CGRect, windowID: CGWindowID, windowTitle: String = "", writesSucceeded: @autoclosure () -> Bool,
+        learnMinimum: Bool = true, measure: () -> CGRect?, retry: () -> Void
+    ) -> Bool {
+        var lastMismatch: CGRect?
+        for attempt in 1...3 {
+            guard let actual = measure() else { continue }
+            if verifiedPlacement(actual, target: frame, windowID: windowID,
+                                 previous: learnMinimum && writesSucceeded() && attempt == 3 ? lastMismatch : nil) {
+                debugLog("AccessibilityService", "✅ VERIFIED '\(windowTitle)' windowID=\(windowID) (attempt \(attempt))")
+                return true
+            }
+            lastMismatch = actual
+            if attempt < 3 {
+                debugLog("AccessibilityService", "Mismatch \(attempt) windowID=\(windowID) actual=\(actual) target=\(frame)")
+                retry()
+            }
+        }
+        if let lastMismatch {
+            debugLog("AccessibilityService", "FAILED windowID=\(windowID) actual=\(lastMismatch) target=\(frame)")
+            return false
+        }
+        // Off-screen windows may never appear in the CG list.
+        return writesSucceeded()
+    }
+
     private func axFrame(of axWindow: AXUIElement) -> CGRect? {
         var positionRef: CFTypeRef?
         var sizeRef: CFTypeRef?
@@ -1007,50 +1029,6 @@ class AccessibilityService {
                 width: bounds["Width"] ?? 0,
                 height: bounds["Height"] ?? 0
             )
-        }
-        
-        return nil
-    }
-    
-    /// Get window frame from CGWindowList by AXUIElement (legacy, less reliable for same-title windows)
-    private func getWindowFrameFromCGWindowList(axWindow: AXUIElement) -> CGRect? {
-        var pid: pid_t = 0
-        AXUIElementGetPid(axWindow, &pid)
-        
-        var titleRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef)
-        let axTitle = titleRef as? String ?? ""
-        
-        var positionRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &positionRef)
-        var axPosition = CGPoint.zero
-        if let posValue = positionRef {
-            AXValueGetValue(posValue as! AXValue, .cgPoint, &axPosition)
-        }
-        
-        let windowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        
-        for info in windowList {
-            guard let windowPID = info[kCGWindowOwnerPID as String] as? pid_t,
-                  windowPID == pid,
-                  let bounds = info[kCGWindowBounds as String] as? [String: CGFloat] else {
-                continue
-            }
-            
-            let windowTitle = info[kCGWindowName as String] as? String ?? ""
-            let frame = CGRect(
-                x: bounds["X"] ?? 0,
-                y: bounds["Y"] ?? 0,
-                width: bounds["Width"] ?? 0,
-                height: bounds["Height"] ?? 0
-            )
-            
-            let titleMatch = !axTitle.isEmpty && windowTitle == axTitle
-            let positionMatch = abs(frame.origin.x - axPosition.x) < 50 && abs(frame.origin.y - axPosition.y) < 50
-            
-            if titleMatch || positionMatch {
-                return frame
-            }
         }
         
         return nil

@@ -157,68 +157,37 @@ class SnapBackService: ObservableObject {
 
         let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
 
-        for screenID in activeScreenIDs {
-            let state = layoutManager.state(forScreenID: screenID)
-            
-            for slot in state.slots {
-                let slotFrame = slot.frame
-                
-                for slotWindow in slot.windows {
-                    if floatingWindowService?.isFloating(windowID: slotWindow.windowID) == true {
-                        continue
-                    }
-                    focusModeService?.updateSlotFrame(slotFrame, for: slotWindow.windowID)
-                    if focusModeService?.isFocusedWindow(slotWindow.windowID) == true {
-                        continue
-                    }
-                    guard let window = currentWindows.first(where: { $0.windowID == slotWindow.windowID }) else {
-                        continue
-                    }
-                    
-                    logger.debug("Repositioning window \(window.windowID) to slot \(slot.index + 1) on screen \(screenID)")
-                    // Use atomic method to avoid race condition
-                    if let setFrameHandler {
-                        _ = setFrameHandler(window, slotFrame)
-                    } else {
-                        _ = accessibilityService.setWindowPositionAndSize(window, position: slotFrame.origin, size: slotFrame.size)
-                    }
-                }
-            }
-        }
+        moveToSlots(on: activeScreenIDs, windows: currentWindows)
     }
-    
-    /// Puts the windows of a screen's layout into their slot frames as they are now
+
+    /// Puts the windows of a screen's layout into their slot frames as they are now.
     func moveWindowsToSlots(forScreenID screenID: String) {
-        guard let layoutManager = layoutManager else { return }
-        let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
-        let refreshedState = layoutManager.state(forScreenID: screenID)
-        
-        for slot in refreshedState.slots {
-            let slotFrame = slot.frame
-            
-            for slotWindow in slot.windows {
-                if floatingWindowService?.isFloating(windowID: slotWindow.windowID) == true {
-                    continue
-                }
-                focusModeService?.updateSlotFrame(slotFrame, for: slotWindow.windowID)
-                if focusModeService?.isFocusedWindow(slotWindow.windowID) == true {
-                    continue
-                }
-                guard let window = currentWindows.first(where: { $0.windowID == slotWindow.windowID }) else {
-                    continue
-                }
-                
-                logger.debug("Repositioning window \(window.windowID) to slot \(slot.index + 1)")
-                // Use atomic method to avoid race condition
-                if let setFrameHandler {
-                    _ = setFrameHandler(window, slotFrame)
-                } else {
-                    _ = accessibilityService.setWindowPositionAndSize(window, position: slotFrame.origin, size: slotFrame.size)
+        guard layoutManager != nil else { return }
+        moveToSlots(on: [screenID], windows: enumerateWindowsProvider?() ?? windowManager.enumerateWindows())
+    }
+
+    private func moveToSlots(on screens: [String], windows: [WindowInfo]) {
+        guard let layoutManager else { return }
+        var targets: [AccessibilityService.BatchFrameTarget] = []
+        for screenID in screens {
+            for slot in layoutManager.state(forScreenID: screenID).slots {
+                for member in slot.windows {
+                    let id = member.windowID
+                    guard floatingWindowService?.isFloating(windowID: id) != true else { continue }
+                    focusModeService?.updateSlotFrame(slot.frame, for: id)
+                    guard focusModeService?.isFocusedWindow(id) != true,
+                          let window = windows.first(where: { $0.windowID == id }) else { continue }
+                    if let setFrameHandler {
+                        _ = setFrameHandler(window, slot.frame)
+                    } else {
+                        targets.append(.init(window: window, axWindow: nil, frame: slot.frame))
+                    }
                 }
             }
         }
+        if !targets.isEmpty { accessibilityService.batchSetWindowFrames(targets) }
     }
-    
+
     // MARK: - Private Methods
     
     private func setupMouseMonitor() {

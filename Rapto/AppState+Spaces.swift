@@ -143,6 +143,8 @@ extension AppState {
 
         let oldSpaceID = previousDisplaySpaceIDs[displayID] ?? ""
         guard oldSpaceID != newSpaceID else { return }
+        // Keep the dragged window excluded while saving the previous desktop's slot frames.
+        defer { windowSwapService?.cancelPendingMove(forScreenID: screenIDForDisplay) }
         previousDisplaySpaceIDs[displayID] = newSpaceID
 
         if let pending = pendingWorkspaceOpen,
@@ -769,7 +771,8 @@ extension AppState {
             //        switches, and the real mouse still drags it: it is off its place by however
             //        far the hand moved. Taken as the slot's frame, that shift was saved with
             //        the layout and every later window in that slot was put there.
-            if primaryWindow.windowID == SpaceBarController.movingWindowID { continue }
+            if primaryWindow.windowID == SpaceBarController.movingWindowID
+                || primaryWindow.windowID == windowSwapService?.pendingMoveWindowID { continue }
 
             let windowFrame = currentWindow.frame
             let slotFrame = slot.frame

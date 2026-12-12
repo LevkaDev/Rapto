@@ -491,6 +491,42 @@ struct GroupCyclingAndCLIResultsTests {
         #expect(restored.ok && restored.exitCode == 0)
     }
 
+    @Test("A partially applied swap restores both original slot frames without reordering a group",
+          arguments: [false, true])
+    func partialSwap(chooseBackgroundWindow: Bool) throws {
+        let appState = AppState(startServices: false)
+        let ctx = activeScreenFrame(for: appState)
+        let manager = try #require(appState.layoutManager)
+        let left = CGRect(x: 8, y: 34, width: 1342, height: 753)
+        let right = CGRect(x: 1374, y: 34, width: 2461, height: 1544)
+        appState.setMode(.manualAssignment, for: ctx.screen)
+        manager.setLayout(template: PredefinedTemplates.halvesVertical, windows: [],
+                          forScreenID: ctx.screenID, spaceID: ctx.spaceID)
+        manager.updateSlotFrame(0, frame: left, forScreenID: ctx.screenID)
+        manager.updateSlotFrame(1, frame: right, forScreenID: ctx.screenID)
+        for id: CGWindowID in [531, 532, 533, 534] {
+            manager.addWindowToSlot(makeWindow(id: id), slotIndex: id == 534 ? 1 : 0, forScreenID: ctx.screenID)
+        }
+        func groups() -> [[CGWindowID]] {
+            manager.state(forScreenID: ctx.screenID).slots.map { $0.windows.map(\.windowID) }
+        }
+        let original = groups()
+        let source = chooseBackgroundWindow ? original[0].last! : original[0][0]
+        var batches: [[CGWindowID: CGRect]] = []
+        appState.actionSetWindowFramesHandler = { targets in
+            #expect(groups() == original)
+            batches.append(Dictionary(uniqueKeysWithValues: targets.map { ($0.window.windowID, $0.frame) }))
+            return [source: batches.count > 1, 534: true]
+        }
+        let command: RaptoCommand = chooseBackgroundWindow
+            ? .swapSlot(slot: 2, otherSlot: nil, app: nil, windowID: source)
+            : .swapSlot(slot: 1, otherSlot: 2, app: nil, windowID: nil)
+        let result = RaptoCommandExecutor.execute(command, appState: appState)
+        #expect(!result.ok)
+        #expect(groups() == original)
+        #expect(batches == [[source: right, 534: left], [source: left, 534: right]])
+    }
+
     @Test("swap and move commands fail honestly when impossible or when AX fails, preserving layout integrity")
     func swapAndMoveHonestResults() {
         let appState = AppState(startServices: false)

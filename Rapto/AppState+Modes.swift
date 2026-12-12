@@ -1150,6 +1150,7 @@ extension AppState {
             return
         }
         let screenID = screenManager.identifier(for: screen)
+        windowSwapService?.cancelPendingMove(forScreenID: screenID)
         let screenName = screenManager.displayName(for: screen)
         logger.info("Tiling mode changed to: \(mode.displayName) for screen: \(screenName) (ID: \(screenID))")
         
