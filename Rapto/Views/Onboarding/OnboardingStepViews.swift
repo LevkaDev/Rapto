@@ -570,8 +570,19 @@ struct PermissionsStepView: View {
 // MARK: - macOS Tiling
 
 struct MacTilingStepView: View {
+    let options: [MacOSTiling.Option]
     let enabled: [MacOSTiling.Option]
     let onOpenSettings: () -> Void
+
+    init(
+        options: [MacOSTiling.Option] = MacOSTiling.Option.allCases,
+        enabled: [MacOSTiling.Option],
+        onOpenSettings: @escaping () -> Void
+    ) {
+        self.options = options
+        self.enabled = enabled
+        self.onOpenSettings = onOpenSettings
+    }
 
     var body: some View {
         VStack(spacing: 20) {
@@ -583,7 +594,7 @@ struct MacTilingStepView: View {
             )
 
             OnboardingCard {
-                ForEach(Array(MacOSTiling.Option.allCases.enumerated()), id: \.element) { index, option in
+                ForEach(Array(options.enumerated()), id: \.element) { index, option in
                     if index > 0 {
                         Rectangle().fill(Color.white.opacity(0.10)).frame(height: 0.5)
                     }

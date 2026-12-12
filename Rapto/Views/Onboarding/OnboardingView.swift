@@ -12,13 +12,106 @@
 import Combine
 import SwiftUI
 
-enum OnboardingStep: Int, CaseIterable, Identifiable {
+nonisolated enum OnboardingStep: Int, CaseIterable, Identifiable {
     case welcomePermissions
     case setup
     case macTiling
     case quickStart
 
     var id: Int { rawValue }
+}
+
+/// Pure navigation and mode-application state for first-run onboarding.
+nonisolated struct OnboardingFlow: Equatable {
+    enum FinishScreenPlan: Equatable {
+        case applyToAllScreens
+        case applyToOtherScreensOnly
+        case keepActiveScreenAsUndone
+    }
+
+    var currentStep: OnboardingStep = .welcomePermissions
+    var chosenMode: TilingMode = .dragSnap
+    var macTilingOptions: [MacOSTiling.Option] = []
+    /// The mode applied on the active screen when the user clicked "Arrange Now".
+    var arrangedMode: TilingMode? = nil
+    /// The mode explicitly undone via "Put Back" without changing to another mode afterward.
+    var undoneMode: TilingMode? = nil
+
+    /// Only show switches that actually fight `chosenMode`:
+    /// Stage Manager fights every mode; macOS edge tiling fights Drag to Snap.
+    var relevantMacTilingOptions: [MacOSTiling.Option] {
+        chosenMode == .dragSnap ? MacOSTiling.Option.allCases : [.stageManager]
+    }
+
+    var conflictingMacTilingOptions: [MacOSTiling.Option] {
+        macTilingOptions.filter { relevantMacTilingOptions.contains($0) }
+    }
+
+    var showsMacTilingStep: Bool {
+        !conflictingMacTilingOptions.isEmpty
+    }
+
+    /// Keeps `.macTiling` in `steps` while the user is viewing it so turning off the last
+    /// conflicting macOS switch shows "All set" and both Continue and Back remain functional.
+    var steps: [OnboardingStep] {
+        OnboardingStep.allCases.filter {
+            $0 != .macTiling || showsMacTilingStep || currentStep == .macTiling
+        }
+    }
+
+    var currentStepIndex: Int {
+        steps.firstIndex(of: currentStep) ?? 0
+    }
+
+    var showsSkipMacTilingButton: Bool {
+        currentStep == .macTiling && !conflictingMacTilingOptions.isEmpty
+    }
+
+    var isArrangedForChosenMode: Bool {
+        arrangedMode == chosenMode
+    }
+
+    mutating func goForward() {
+        guard let index = steps.firstIndex(of: currentStep), index + 1 < steps.count else { return }
+        currentStep = steps[index + 1]
+    }
+
+    mutating func goBack() {
+        guard let index = steps.firstIndex(of: currentStep), index > 0 else { return }
+        currentStep = steps[index - 1]
+    }
+
+    mutating func recordArrangeSucceeded() {
+        arrangedMode = chosenMode
+        undoneMode = nil
+    }
+
+    mutating func recordUndo() {
+        undoneMode = arrangedMode ?? chosenMode
+        arrangedMode = nil
+    }
+
+    func doneScreenPlan() -> FinishScreenPlan {
+        if arrangedMode == chosenMode {
+            return .applyToOtherScreensOnly
+        }
+        if undoneMode == chosenMode {
+            // Drag to Snap never moves existing windows, so enabling it after undoing the preview
+            // arrange still respects the restored window positions.
+            return chosenMode == .dragSnap ? .applyToAllScreens : .keepActiveScreenAsUndone
+        }
+        return .applyToAllScreens
+    }
+
+    func tourLaunchPlan() -> (screenPlan: FinishScreenPlan, alreadyArranged: Bool) {
+        if arrangedMode == chosenMode {
+            return (.applyToOtherScreensOnly, true)
+        }
+        if chosenMode == .dragSnap {
+            return (.applyToAllScreens, false)
+        }
+        return (.keepActiveScreenAsUndone, false)
+    }
 }
 
 struct OnboardingView: View {
@@ -28,30 +121,15 @@ struct OnboardingView: View {
     var onStartTour: ((TilingMode, Bool) -> Void)? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var currentStep: OnboardingStep = .welcomePermissions
+    @State private var flow = OnboardingFlow(macTilingOptions: MacOSTiling.enabledOptions())
     @State private var hasAccessibilityPermission = AXIsProcessTrusted()
     @State private var didAskAccessibility = false
-    @State private var chosenMode: TilingMode = .dragSnap
     @State private var hoveredMode: TilingMode?
     @State private var autoTilingMaxWindows = OnboardingView.suggestedMaxWindows()
     @State private var shortcuts = OnboardingShortcuts()
-    @State private var macTilingOptions = MacOSTiling.enabledOptions()
-    @State private var didArrangeDuringOnboarding = false
-    @State private var didUndoArrange = false
 
     private var dominantProfile: DisplayProfile {
         DisplayProfile.dominant(for: appState.screenManager.allScreens())
-    }
-
-    /// Only warn about macOS tiling when it actually fights the chosen setup:
-    /// Stage Manager fights every mode; macOS edge tiling fights Drag to Snap.
-    private var showsMacTilingStep: Bool {
-        if macTilingOptions.contains(.stageManager) { return true }
-        return chosenMode == .dragSnap && !macTilingOptions.isEmpty
-    }
-
-    private var steps: [OnboardingStep] {
-        OnboardingStep.allCases.filter { $0 != .macTiling || showsMacTilingStep }
     }
 
     static let stageHeight: CGFloat = 200
@@ -70,7 +148,7 @@ struct OnboardingView: View {
                     .padding(.horizontal, 28)
                     .padding(.top, 20)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .id(currentStep)
+                    .id(flow.currentStep)
                     .transition(stepTransition)
 
                 Rectangle()
@@ -87,9 +165,9 @@ struct OnboardingView: View {
         .onAppear {
             shortcuts = OnboardingShortcuts()
             if appState.currentMode != .none {
-                chosenMode = appState.currentMode
+                flow.chosenMode = appState.currentMode
             } else {
-                chosenMode = .dragSnap
+                flow.chosenMode = .dragSnap
             }
             if appState.hasCompletedOnboarding {
                 autoTilingMaxWindows = appState.autoTilingPreferences.maxWindows
@@ -97,10 +175,10 @@ struct OnboardingView: View {
                 autoTilingMaxWindows = dominantProfile.suggestedMaxWindows
             }
         }
-        .task(id: currentStep) {
-            guard currentStep == .welcomePermissions || currentStep == .macTiling else { return }
+        .task(id: flow.currentStep) {
+            guard flow.currentStep == .welcomePermissions || flow.currentStep == .macTiling else { return }
             while !Task.isCancelled {
-                if currentStep == .welcomePermissions { checkPermissions() } else { checkMacTiling() }
+                if flow.currentStep == .welcomePermissions { checkPermissions() } else { checkMacTiling() }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
@@ -113,25 +191,28 @@ struct OnboardingView: View {
     // MARK: - Stage
 
     private var clip: OnboardingClip? {
-        switch currentStep {
+        switch flow.currentStep {
         case .welcomePermissions:
             return hasAccessibilityPermission ? .welcome : nil
         case .setup:
-            return .forMode(hoveredMode ?? chosenMode)
+            return .forMode(hoveredMode ?? flow.chosenMode)
         case .macTiling:
             return nil
         case .quickStart:
-            return .forMode(chosenMode)
+            return .forMode(flow.chosenMode)
         }
     }
 
     @ViewBuilder
     private var stage: some View {
-        switch currentStep {
+        switch flow.currentStep {
         case .welcomePermissions:
             PermissionDemo(isGranted: hasAccessibilityPermission)
         case .macTiling:
-            MacTilingDemo(enabled: macTilingOptions)
+            MacTilingDemo(
+                options: flow.relevantMacTilingOptions,
+                enabled: flow.conflictingMacTilingOptions
+            )
         default:
             EmptyView()
         }
@@ -141,7 +222,7 @@ struct OnboardingView: View {
 
     @ViewBuilder
     private var stepContent: some View {
-        switch currentStep {
+        switch flow.currentStep {
         case .welcomePermissions:
             WelcomeAccessibilityStepView(
                 hasAccessibility: hasAccessibilityPermission,
@@ -149,7 +230,7 @@ struct OnboardingView: View {
             )
         case .setup:
             AutoTunedModeStepView(
-                selection: $chosenMode,
+                selection: $flow.chosenMode,
                 hovered: $hoveredMode,
                 maxWindows: $autoTilingMaxWindows,
                 suggestedMaxWindows: Self.suggestedMaxWindows(),
@@ -160,24 +241,36 @@ struct OnboardingView: View {
                 )
             )
         case .macTiling:
-            MacTilingStepView(enabled: macTilingOptions, onOpenSettings: { MacOSTiling.openSettings() })
+            MacTilingStepView(
+                options: flow.relevantMacTilingOptions,
+                enabled: flow.conflictingMacTilingOptions,
+                onOpenSettings: { MacOSTiling.openSettings() }
+            )
         case .quickStart:
             QuickStartStepView(
-                mode: chosenMode,
-                didArrange: $didArrangeDuringOnboarding,
+                mode: flow.chosenMode,
+                didArrange: Binding(
+                    get: { flow.isArrangedForChosenMode },
+                    set: { isArranged in
+                        if isArranged {
+                            flow.recordArrangeSucceeded()
+                        } else {
+                            flow.arrangedMode = nil
+                        }
+                    }
+                ),
                 onArrange: {
                     applyAutoTilingPreferencesIfNeeded()
-                    let arranged = appState.arrangeWindowsForFirstRun(mode: chosenMode)
+                    let arranged = appState.arrangeWindowsForFirstRun(mode: flow.chosenMode)
                     if arranged {
-                        didUndoArrange = false
+                        flow.recordArrangeSucceeded()
                     }
-                    appState.defaultModeForNewSpaces = chosenMode
+                    appState.defaultModeForNewSpaces = flow.chosenMode
                     return arranged
                 },
                 onUndo: {
                     appState.undoFirstRunArrange()
-                    didArrangeDuringOnboarding = false
-                    didUndoArrange = true
+                    flow.recordUndo()
                 }
             )
         }
@@ -200,7 +293,7 @@ struct OnboardingView: View {
 
             Spacer()
 
-            if currentStep == .macTiling && !macTilingOptions.isEmpty {
+            if flow.showsSkipMacTilingButton {
                 Button("Skip for Now", action: goForward)
                     .buttonStyle(.plain)
                     .font(.system(size: 12.5, weight: .medium))
@@ -208,7 +301,7 @@ struct OnboardingView: View {
                     .padding(.horizontal, 8)
             }
 
-            if currentStep == .quickStart {
+            if flow.currentStep == .quickStart {
                 Button("Done") {
                     finishOnboardingWithoutTour()
                 }
@@ -218,7 +311,7 @@ struct OnboardingView: View {
                 .padding(.horizontal, 8)
             }
 
-            if currentStep != .welcomePermissions {
+            if flow.currentStep != .welcomePermissions {
                 Button("Back", action: goBack)
                     .buttonStyle(WindowFlowSecondaryButtonStyle())
                     .keyboardShortcut(.leftArrow, modifiers: [])
@@ -233,22 +326,22 @@ struct OnboardingView: View {
 
     private var progressDots: some View {
         HStack(spacing: 6) {
-            ForEach(steps) { step in
+            ForEach(flow.steps) { step in
                 Capsule()
-                    .fill(step == currentStep
+                    .fill(step == flow.currentStep
                           ? Color.white
-                          : Color.white.opacity(step.rawValue < currentStep.rawValue ? 0.50 : 0.22))
-                    .frame(width: step == currentStep ? 20 : 6, height: 6)
-                    .shadow(color: step == currentStep ? Color.white.opacity(0.4) : .clear, radius: 4)
+                          : Color.white.opacity(step.rawValue < flow.currentStep.rawValue ? 0.50 : 0.22))
+                    .frame(width: step == flow.currentStep ? 20 : 6, height: 6)
+                    .shadow(color: step == flow.currentStep ? Color.white.opacity(0.4) : .clear, radius: 4)
             }
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: currentStep)
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: flow.currentStep)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Step \((steps.firstIndex(of: currentStep) ?? 0) + 1) of \(steps.count)")
+        .accessibilityLabel("Step \(flow.currentStepIndex + 1) of \(flow.steps.count)")
     }
 
     private var primaryTitle: String {
-        switch currentStep {
+        switch flow.currentStep {
         case .welcomePermissions: return hasAccessibilityPermission ? "Continue" : "Allow Accessibility…"
         case .quickStart: return "Start Short Tour"
         default: return "Continue"
@@ -260,7 +353,7 @@ struct OnboardingView: View {
     }
 
     private func primaryAction() {
-        switch currentStep {
+        switch flow.currentStep {
         case .welcomePermissions:
             if hasAccessibilityPermission {
                 goForward()
@@ -280,43 +373,42 @@ struct OnboardingView: View {
 
     private func finishOnboardingWithoutTour() {
         applyAutoTilingPreferencesIfNeeded()
-        if !didArrangeDuringOnboarding && !didUndoArrange {
-            applyChosenModeToAllScreens()
-        }
-        appState.defaultModeForNewSpaces = chosenMode
+        applyChosenMode(using: flow.doneScreenPlan())
+        appState.defaultModeForNewSpaces = flow.chosenMode
         onComplete()
     }
 
     private func startShortTour() {
         applyAutoTilingPreferencesIfNeeded()
         // For Drag to Snap, activate immediately (it never moves existing windows).
-        // For Manual / Auto-tiling, if the user didn't click Arrange Now yet, the tour's own
-        // first task ("Arrange your open windows") activates it on demand with Undo support.
-        if chosenMode == .dragSnap || didArrangeDuringOnboarding {
-            applyChosenModeToAllScreens()
-        }
-        appState.defaultModeForNewSpaces = chosenMode
+        // For Manual / Auto-tiling, if the user didn't click Arrange Now for this mode yet,
+        // the tour's first task ("Arrange your open windows") activates it on demand with Undo support.
+        let launch = flow.tourLaunchPlan()
+        applyChosenMode(using: launch.screenPlan)
+        appState.defaultModeForNewSpaces = flow.chosenMode
         if let onStartTour {
-            onStartTour(chosenMode, didArrangeDuringOnboarding)
+            onStartTour(flow.chosenMode, launch.alreadyArranged)
         } else {
             onComplete()
         }
     }
 
     private func goForward() {
-        guard let index = steps.firstIndex(of: currentStep), index + 1 < steps.count else { return }
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { currentStep = steps[index + 1] }
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+            flow.goForward()
+        }
     }
 
     private func goBack() {
-        guard let index = steps.firstIndex(of: currentStep), index > 0 else { return }
-        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { currentStep = steps[index - 1] }
+        withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
+            flow.goBack()
+        }
     }
 
     private func checkMacTiling() {
         let options = MacOSTiling.enabledOptions()
-        guard options != macTilingOptions else { return }
-        macTilingOptions = options
+        guard options != flow.macTilingOptions else { return }
+        flow.macTilingOptions = options
         debugLog("Onboarding", "macOS tiling options on: \(options.map(\.rawValue))")
     }
 
@@ -324,7 +416,7 @@ struct OnboardingView: View {
 
     /// Saves Auto-tiling limits without mutating `defaultModeForNewSpaces` before screens are activated.
     private func applyAutoTilingPreferencesIfNeeded() {
-        let mode = chosenMode
+        let mode = flow.chosenMode
         if mode == .autoTiling {
             let dominant = DisplayProfile.dominant(for: appState.screenManager.allScreens())
             var prefs = appState.autoTilingPreferences
@@ -341,11 +433,23 @@ struct OnboardingView: View {
         debugLog("Onboarding", "Chose mode \(mode.rawValue)")
     }
 
-    /// Ensures the chosen mode is explicitly configured and its service is running on every screen.
-    private func applyChosenModeToAllScreens() {
-        let mode = chosenMode
-        for screen in appState.screenManager.allScreens() {
-            appState.ensureModeActive(mode, on: screen)
+    /// Ensures the chosen mode is configured and running according to the onboarding completion plan.
+    private func applyChosenMode(using plan: OnboardingFlow.FinishScreenPlan) {
+        let mode = flow.chosenMode
+        switch plan {
+        case .applyToAllScreens:
+            for screen in appState.screenManager.allScreens() {
+                appState.ensureModeActive(mode, on: screen)
+            }
+        case .applyToOtherScreensOnly:
+            let activeID = appState.screenManager.identifier(for: appState.screenManager.activeScreen())
+            for screen in appState.screenManager.allScreens() {
+                if appState.screenManager.identifier(for: screen) != activeID {
+                    appState.ensureModeActive(mode, on: screen)
+                }
+            }
+        case .keepActiveScreenAsUndone:
+            break
         }
     }
 
@@ -361,7 +465,7 @@ struct OnboardingView: View {
 
         if !hadAccessibility && hasAccessibilityPermission {
             appState.refreshAccessibilityPermission()
-            if currentStep == .welcomePermissions {
+            if flow.currentStep == .welcomePermissions {
                 NSApp.activate()
             }
         }
