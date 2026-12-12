@@ -111,7 +111,9 @@ open Rapto.xcodeproj
 
 Select the `Rapto` scheme and run. The Debug configuration builds **Rapto Debug**
 (bundle ID `app.rapto.mac.debug`), which has its own settings and permissions and can be
-installed next to the released app.
+installed next to the released app. Rapto Debug keeps custom layouts and settings backups
+in `~/Library/Application Support/Rapto Debug/`. Existing layouts and backups stay with
+the released app in `~/Library/Application Support/Rapto/`.
 
 - **Signing.** Your Apple Developer Team ID goes in `Config/Signing.local.xcconfig`, which
   git ignores; the project file itself holds no team, so do not set one in Xcode's

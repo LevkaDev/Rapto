@@ -30,6 +30,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Save Layout and Save Zone now commit the active zone’s live frame using the same conversion as the checkmark. Custom layout changes are published only after the atomic write succeeds, with the draft preserved on failure.
 - Validate two- and three-part versions before publishing, align the bundled notes before archiving, and prepare the next minor version in advance. Dry runs leave the notes untouched and retries reuse the exact version block.
 - Restore the imported Manual layout per desktop and display. Reuse local window positions only for matching layout IDs, including legacy snapshots, and keep named arrangements for explicit layout switches.
+- Isolate custom layouts and pre-import backups by build, use temporary storage for tests, and reserve migration from GridSnap for the release build.
 
 ## [6.9] - 2026-12-11
 

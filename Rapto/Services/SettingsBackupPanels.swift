@@ -14,40 +14,27 @@ enum SettingsBackupPanels {
 
     private static let keptSafetyCopies = 5
 
-    private static var supportDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Rapto", isDirectory: true)
-    }
-
-    /// The same file `CustomTemplateStorage` reads
-    private static var templatesFile: URL {
-        supportDirectory.appendingPathComponent("custom_templates.json")
-    }
-
     static var safetyCopiesDirectory: URL {
-        supportDirectory.appendingPathComponent("Settings Backups", isDirectory: true)
+        RaptoStoragePaths.current.safetyCopiesDirectory
     }
 
     private static var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     }
 
-    private static func currentSettings() throws -> Data {
-        try SettingsBackup.export(from: .standard, templatesFile: templatesFile, appVersion: appVersion)
-    }
-
-    static func exportData() throws -> Data {
-        try currentSettings()
+    static func exportData(from defaults: UserDefaults = .standard, paths: RaptoStoragePaths = .current) throws -> Data {
+        try SettingsBackup.export(from: defaults, templatesFile: paths.templatesFile, appVersion: appVersion)
     }
 
     /// Validates, backs up current settings, and applies an archive from disk without modal dialogs.
     /// Callers must call `relaunchApp()` right after replying to the user.
-    static func importSettingsFileSilently(from url: URL) throws -> Int {
+    static func importSettingsFileSilently(
+        from url: URL, defaults: UserDefaults = .standard, paths: RaptoStoragePaths = .current
+    ) throws -> Int {
         let archive = try SettingsBackup.read(Data(contentsOf: url))
-        try saveSafetyCopy()
-        try SettingsBackup.apply(archive, to: .standard, templatesFile: templatesFile)
+        try applyWithSafetyCopy(archive, defaults: defaults, paths: paths)
         debugLog("SettingsBackup", "Imported \(archive.settings.count) settings via CLI from Rapto \(archive.appVersion)")
-        UserDefaults.standard.synchronize()
+        defaults.synchronize()
         return archive.settings.count
     }
 
@@ -64,7 +51,7 @@ enum SettingsBackupPanels {
         panel.message = "Saves your settings, shortcuts, layouts and workspaces to one file"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            try currentSettings().write(to: url, options: .atomic)
+            try exportData().write(to: url, options: .atomic)
             debugLog("SettingsBackup", "Exported settings to \(url.lastPathComponent)")
             // The save panel closes without a word, so show the file where it landed
             NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -112,8 +99,7 @@ enum SettingsBackupPanels {
         do {
             // Nothing else runs between here and the restart, so the running app
             // cannot write its own values over the imported ones
-            try saveSafetyCopy()
-            try SettingsBackup.apply(archive, to: .standard, templatesFile: templatesFile)
+            try applyWithSafetyCopy(archive, defaults: .standard, paths: .current)
         } catch let error as SettingsBackup.ExportError {
             showExportErrorAlert(title: "Could Not Back Up Current Settings", error: error)
             return
@@ -146,15 +132,17 @@ enum SettingsBackupPanels {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    /// The settings as they are now, in a file that Import reads, so an import can be undone.
-    private static func saveSafetyCopy() throws {
-        let directory = safetyCopiesDirectory
+    /// Settings and the CLI must back up the same store they are about to replace.
+    private static func applyWithSafetyCopy(
+        _ archive: SettingsBackup.Archive, defaults: UserDefaults, paths: RaptoStoragePaths
+    ) throws {
+        let directory = paths.safetyCopiesDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
         let file = directory.appendingPathComponent("\(safetyCopyPrefix)\(formatter.string(from: Date())).json")
-        try currentSettings().write(to: file, options: .atomic)
+        try exportData(from: defaults, paths: paths).write(to: file, options: .atomic)
 
         // Names sort by date, so the oldest come first
         let copies = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
@@ -163,6 +151,7 @@ enum SettingsBackupPanels {
         for old in copies.dropLast(keptSafetyCopies) {
             try? FileManager.default.removeItem(at: old)
         }
+        try SettingsBackup.apply(archive, to: defaults, templatesFile: paths.templatesFile)
     }
 
     private static let safetyCopyPrefix = "Before Import "
@@ -207,6 +196,7 @@ enum SettingsBackupPanels {
     }
 
     private static func showExportErrorAlert(title: String, error: SettingsBackup.ExportError) {
+        let templatesFile = RaptoStoragePaths.current.templatesFile
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
