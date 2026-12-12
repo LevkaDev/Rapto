@@ -340,6 +340,11 @@ extension AppState {
         let windows = windowManager.enumerateWindows()
         syncManualScreenSlots(forScreenID: screenID, visibleWindowIDs: Set(windows.map(\.windowID)))
         for windowID in pending {
+            // Floating windows (and hidden floating windows awaiting return) stay independent even when moved via Desktops Bar.
+            if isWindowFloatingOrPendingReturn(windowID: windowID) {
+                pending.remove(windowID)
+                continue
+            }
             // Only windows on the current desktop are listed. Others wait for the next visit.
             guard let window = windows.first(where: { $0.windowID == windowID }) else { continue }
             pending.remove(windowID)
@@ -474,10 +479,11 @@ extension AppState {
             snapBackService?.stop(forScreenID: screenID)
             return false
         }
+        let nonFloatingWindows = excludingFloatingWindows(windowsOnScreen)
         let restored = layoutManager.restoreLayout(
             from: loaded.info,
             template: template,
-            currentWindows: windowsOnScreen,
+            currentWindows: nonFloatingWindows,
             forScreenID: screenID,
             spaceID: spaceID,
             allowIdentityFallbackWithoutOverlap: allowIdentityFallbackWithoutOverlap
@@ -521,8 +527,7 @@ extension AppState {
         accessibilityService.clearAllAXCache()
         
         let currentWindows = windowManager.enumerateWindows()
-        let windowsOnScreen = filterWindowsOnScreen(currentWindows, screen: screen)
-            .filter { !isWindowFloating(windowID: $0.windowID) }
+        let windowsOnScreen = excludingFloatingWindows(filterWindowsOnScreen(currentWindows, screen: screen))
         debugLog("AppState", " Found \(windowsOnScreen.count) windows on screen for restore (resync=\(needsResync))")
         
         if restoreManualLayoutState(

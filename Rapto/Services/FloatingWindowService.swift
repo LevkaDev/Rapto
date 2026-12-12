@@ -46,11 +46,29 @@ enum FloatingModifierKey: String, CaseIterable, Codable {
 }
 
 /// A window's state before it was floated, used to restore it.
-struct FloatingWindowOrigin {
+nonisolated struct FloatingWindowOrigin: Equatable, Sendable {
     let frame: CGRect
     let slotIndex: Int?  // nil if the window wasn't in a slot
     let wasGrouped: Bool
     let screenID: String?
+    let spaceID: String?
+    let templateID: UUID?
+
+    init(
+        frame: CGRect,
+        slotIndex: Int?,
+        wasGrouped: Bool,
+        screenID: String?,
+        spaceID: String? = nil,
+        templateID: UUID? = nil
+    ) {
+        self.frame = frame
+        self.slotIndex = slotIndex
+        self.wasGrouped = wasGrouped
+        self.screenID = screenID
+        self.spaceID = spaceID
+        self.templateID = templateID
+    }
 }
 
 @MainActor
@@ -64,9 +82,26 @@ class FloatingWindowService {
     
     private var originalStates: [CGWindowID: FloatingWindowOrigin] = [:]
     
-    /// Restores a window to its slot. Set by AppState.
-    /// Parameters: window, slotIndex, wasGrouped, screenID
-    var onRestoreToSlot: ((WindowInfo, Int, Bool, String?) -> Void)?
+    /// Restores a window that stopped floating (or returned from minimize/fullscreen).
+    /// Set by AppState. Returns `true` when the delegate handled restoration (or intentionally kept
+    /// the current frame); returns `false` to fall back to restoring `origin.frame`.
+    var onRestoreWindow: ((WindowInfo, FloatingWindowOrigin) -> Bool)?
+
+    /// Test/dependency seam for enumerating on-screen windows (defaults to `windowManager.enumerateWindows()`).
+    var enumerateWindowsProvider: (() -> [WindowInfo])?
+
+    /// Test/dependency seam for raising windows. `activateApp` is `true` on explicit user float and
+    /// `false` on background raising (`kAXRaiseAction` only, preserving keyboard focus).
+    var raiseWindowHandler: ((WindowInfo, _ activateApp: Bool) -> Bool)?
+
+    /// Test/dependency seam for restoring a window to its pre-float frame.
+    var restoreFrameHandler: ((WindowInfo, CGRect) -> Void)?
+
+    /// Test/dependency seam for checking whether a returning window is still full screen.
+    var isWindowFullScreenChecker: ((WindowInfo) -> Bool)?
+
+    /// Test/dependency seam for checking whether a floating window still exists.
+    var windowExistsChecker: ((CGWindowID) -> Bool)?
     
     /// Takes the window out of its slot before floating it, as the hotkey does
     var onDoubleTap: ((WindowInfo) -> Void)?
@@ -108,12 +143,19 @@ class FloatingWindowService {
     
     // MARK: - Initialization
     
-    init(accessibilityService: AccessibilityService, windowManager: WindowManager, screenManager: ScreenManager) {
+    init(
+        accessibilityService: AccessibilityService,
+        windowManager: WindowManager,
+        screenManager: ScreenManager,
+        observeAppActivation: Bool = true
+    ) {
         self.accessibilityService = accessibilityService
         self.windowManager = windowManager
         self.screenManager = screenManager
-        
-        setupAppActivationObserver()
+
+        if observeAppActivation {
+            setupAppActivationObserver()
+        }
     }
     
     deinit {
@@ -160,30 +202,36 @@ class FloatingWindowService {
     }
     
     private func handleAppActivated(app: NSRunningApplication?) {
-        guard !floatingWindowIDs.isEmpty, !SpaceBarController.isDrivingMouse else { return }
-        
-        guard let activatedApp = app else {
-            return
-        }
-        
-        let activatedPID = activatedApp.processIdentifier
+        guard let activatedApp = app else { return }
+        handleApplicationActivated(pid: activatedApp.processIdentifier)
+    }
+
+    func handleApplicationActivated(pid activatedPID: pid_t) {
+        guard !floatingWindowIDs.isEmpty,
+              !SpaceBarController.isDrivingMouse,
+              activatedPID != ProcessInfo.processInfo.processIdentifier else { return }
+
         let floatingPIDsInActivatedApp = floatingWindowPIDs.filter { $0.value == activatedPID }
-        
+
         if floatingPIDsInActivatedApp.isEmpty {
             raiseAllFloatingWindows()
         }
     }
-    
+
     func raiseAllFloatingWindows() {
         guard !floatingWindowIDs.isEmpty else { return }
-        
-        let currentWindows = windowManager.enumerateWindows()
-        
-        for windowID in floatingWindowIDs {
-            if let window = currentWindows.first(where: { $0.windowID == windowID }) {
-                accessibilityService.raiseWindow(window)
-                logger.debug("Raised floating window '\(window.title, privacy: .public)' to front")
+
+        let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
+
+        // Raise back-to-front so multiple floating windows preserve their relative z-order,
+        // using silent kAXRaiseAction without activating their apps so keyboard focus stays intact.
+        for window in currentWindows.reversed() where floatingWindowIDs.contains(window.windowID) {
+            if let raiseWindowHandler {
+                _ = raiseWindowHandler(window, false)
+            } else {
+                _ = accessibilityService.raiseWindowSilently(window)
             }
+            logger.debug("Silently raised floating window \(window.windowID)")
         }
     }
     
@@ -202,20 +250,29 @@ class FloatingWindowService {
     }
     
     /// Floats a window: centers it on screen and raises it, remembering its slot to restore later.
-    func float(window: WindowInfo, slotIndex: Int? = nil, wasGrouped: Bool = false, screenID: String? = nil) {
+    func float(
+        window: WindowInfo,
+        slotIndex: Int? = nil,
+        wasGrouped: Bool = false,
+        screenID: String? = nil,
+        spaceID: String? = nil,
+        templateID: UUID? = nil
+    ) {
         guard !floatingWindowIDs.contains(window.windowID) else {
             logger.debug("Window already floating")
             return
         }
         onFloatStateChanging?(window.windowID)
         
-        logger.info("Floating window '\(window.title, privacy: .public)' from slot \(slotIndex?.description ?? "none"), grouped: \(wasGrouped), screen: \(screenID ?? "none")")
+        logger.info("Floating window \(window.windowID) from slot \(slotIndex?.description ?? "none"), grouped: \(wasGrouped), screen: \(screenID ?? "none"), space: \(spaceID ?? "none")")
         
         let origin = FloatingWindowOrigin(
             frame: window.frame,
             slotIndex: slotIndex,
             wasGrouped: wasGrouped,
-            screenID: screenID
+            screenID: screenID,
+            spaceID: spaceID,
+            templateID: templateID
         )
         originalStates[window.windowID] = origin
         pendingReturns.removeValue(forKey: window.windowID)
@@ -225,8 +282,12 @@ class FloatingWindowService {
         floatingWindows[window.windowID] = window
         
         centerWindow(window)
-        
-        accessibilityService.raiseWindow(window)
+
+        if let raiseWindowHandler {
+            _ = raiseWindowHandler(window, true)
+        } else {
+            accessibilityService.raiseWindow(window)
+        }
         
         debugLog("FloatingWindowService"," Floated '\(window.title)' - slot: \(slotIndex?.description ?? "none"), grouped: \(wasGrouped)")
     }
@@ -240,7 +301,7 @@ class FloatingWindowService {
         onFloatStateChanging?(window.windowID)
         
         let origin = originalStates[window.windowID]
-        logger.info("Unfloating window '\(window.title, privacy: .public)' to slot \(origin?.slotIndex?.description ?? "none")")
+        logger.info("Unfloating window \(window.windowID) to slot \(origin?.slotIndex?.description ?? "none")")
         
         forget(window.windowID)
         if let origin {
@@ -248,14 +309,32 @@ class FloatingWindowService {
         }
     }
 
-    private func restore(_ window: WindowInfo, to origin: FloatingWindowOrigin) {
-        if let slotIndex = origin.slotIndex {
-            onRestoreToSlot?(window, slotIndex, origin.wasGrouped, origin.screenID)
-            debugLog("FloatingWindowService"," Restoring '\(window.title)' to slot \(slotIndex), grouped: \(origin.wasGrouped), screen: \(origin.screenID ?? "default")")
-        } else {
-            restoreWindowFrame(window, to: origin.frame)
-            debugLog("FloatingWindowService"," Restored '\(window.title)' to original frame")
+    /// Stops tracking `windowID` as floating (and clears any pending Dock/fullscreen return)
+    /// without restoring its previous slot or frame.
+    /// Used when the user explicitly places a window into a layout (e.g., Manual overlay or `rapto move slot`).
+    @discardableResult
+    func unfloatWithoutRestoring(windowID: CGWindowID) -> Bool {
+        let wasFloating = floatingWindowIDs.contains(windowID)
+        let hadPendingReturn = pendingReturns.removeValue(forKey: windowID) != nil
+        guard wasFloating || hadPendingReturn else { return false }
+        if wasFloating {
+            onFloatStateChanging?(windowID)
         }
+        forget(windowID)
+        logger.info("Stopped floating window \(windowID) without restoring old slot (wasFloating=\(wasFloating), hadPendingReturn=\(hadPendingReturn))")
+        return wasFloating || hadPendingReturn
+    }
+
+    func hasPendingReturn(windowID: CGWindowID) -> Bool {
+        pendingReturns[windowID] != nil
+    }
+
+    private func restore(_ window: WindowInfo, to origin: FloatingWindowOrigin) {
+        if let onRestoreWindow, onRestoreWindow(window, origin) {
+            return
+        }
+        restoreWindowFrame(window, to: origin.frame)
+        debugLog("FloatingWindowService"," Restored '\(window.title)' to original frame")
     }
 
     private func forget(_ windowID: CGWindowID) {
@@ -291,14 +370,16 @@ class FloatingWindowService {
         return ended
     }
 
-    /// A window that stopped floating comes back from the Dock or from full screen; put it back in its slot.
+    /// A window that stopped floating comes back from the Dock or from full screen; put it back safely.
     func returnPendingWindows() {
         guard !pendingReturns.isEmpty else { return }
-        for window in windowManager.enumerateWindows() {
+        let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
+        let isFullScreen: (WindowInfo) -> Bool = isWindowFullScreenChecker ?? { self.accessibilityService.isWindowFullScreen($0) }
+        for window in currentWindows {
             guard let origin = pendingReturns[window.windowID],
-                  !accessibilityService.isWindowFullScreen(window) else { continue }
+                  !isFullScreen(window) else { continue }
             pendingReturns.removeValue(forKey: window.windowID)
-            debugLog("FloatingWindowService", "Window \(window.windowID) is back, returning it to its slot")
+            debugLog("FloatingWindowService", "Window \(window.windowID) is back, returning it safely")
             restore(window, to: origin)
         }
     }
@@ -306,12 +387,18 @@ class FloatingWindowService {
     func getFloatingWindowIDs() -> Set<CGWindowID> {
         floatingWindowIDs
     }
+
+    /// Floating windows plus hidden/minimized windows still waiting to return via `returnPendingWindows()`.
+    func getFloatingAndPendingReturnWindowIDs() -> Set<CGWindowID> {
+        floatingWindowIDs.union(pendingReturns.keys)
+    }
     
     /// Forget floating windows that were closed. Returns whether any were.
     @discardableResult
     func cleanupClosedWindows() -> Bool {
         // Some apps report a minimized or full screen window as closed
-        let closedFloating = floatingWindowIDs.filter { !windowManager.windowExists($0) }
+        let exists: (CGWindowID) -> Bool = windowExistsChecker ?? { self.windowManager.windowExists($0) }
+        let closedFloating = floatingWindowIDs.filter { !exists($0) }
         for windowID in closedFloating {
             leaveUntilWindowReturns(windowID)
         }
@@ -350,8 +437,11 @@ class FloatingWindowService {
     
     /// Restore a window to its original frame (CG coordinates, as `WindowInfo.frame`)
     private func restoreWindowFrame(_ window: WindowInfo, to frame: CGRect) {
-        _ = accessibilityService.setWindowPosition(window, position: frame.origin)
-        _ = accessibilityService.setWindowSize(window, size: frame.size)
+        if let restoreFrameHandler {
+            restoreFrameHandler(window, frame)
+            return
+        }
+        _ = accessibilityService.setWindowFrame(window, frame: frame)
     }
     
     // MARK: - Double-tap Detection

@@ -1078,7 +1078,10 @@ class DragSnapService: ObservableObject {
         }
 
         let sizeBefore = snappedWindows[window.windowID]?.sizeBefore ?? window.frame.size
-        setFrame(cgFrame, of: axWindow, pid: window.ownerPID)
+        guard setFrame(cgFrame, of: axWindow, pid: window.ownerPID) else {
+            logger.warning("Failed to snap window programmatically: AX frame update failed")
+            return false
+        }
 
         let actualFrame = frame(of: axWindow) ?? cgFrame
         let snapped = SnappedWindow(
@@ -1120,8 +1123,9 @@ class DragSnapService: ObservableObject {
     // While it is on (turned on by assistive apps), the window slides to its new frame slowly and
     // can stop short. Size, then position, then size again: the first size can be clamped by the
     // screen edge at the old position, and some apps resize only after they were moved.
-    private func setFrame(_ frame: CGRect, of axWindow: AXUIElement, pid: pid_t) {
-        guard AppResponsiveness.isResponding(pid) else { return }
+    @discardableResult
+    private func setFrame(_ frame: CGRect, of axWindow: AXUIElement, pid: pid_t) -> Bool {
+        guard accessibilityService.allowsWindowControl, AppResponsiveness.isResponding(pid) else { return false }
         let app = AXUIElementCreateApplication(pid)
         let enhancedAttribute = "AXEnhancedUserInterface" as CFString
         var enhancedValue: CFTypeRef?
@@ -1139,7 +1143,7 @@ class DragSnapService: ObservableObject {
         var size = frame.size
         var origin = frame.origin
         guard let sizeValue = AXValueCreate(.cgSize, &size),
-              let positionValue = AXValueCreate(.cgPoint, &origin) else { return }
+              let positionValue = AXValueCreate(.cgPoint, &origin) else { return false }
         
         AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeValue)
         let positionResult = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, positionValue)
@@ -1147,7 +1151,9 @@ class DragSnapService: ObservableObject {
         
         if positionResult != .success || sizeResult != .success {
             logger.warning("Failed to set frame: position=\(positionResult.rawValue), size=\(sizeResult.rawValue)")
+            return false
         }
+        return true
     }
     
     // MARK: - State Reset

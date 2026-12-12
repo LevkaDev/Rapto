@@ -378,6 +378,7 @@ struct WorkspaceOpenEnvironment {
     ) -> Void
     var setModeToManual: (_ screenID: String) -> Bool
     var enumerateWindows: () -> [WindowInfo]
+    var isWindowFloating: (CGWindowID) -> Bool = { _ in false }
     var screenIDForWindow: (WindowInfo) -> String
     var appKeyForWindow: (WindowInfo) -> String
     var launchMissingApps: (_ targets: [WorkspaceOpenTarget], _ parts: [Workspace.Screen], _ matched: [[[WindowInfo]]]) -> Set<String>
@@ -618,8 +619,9 @@ enum WorkspaceOpenCoordinator {
         let initialWindows = env.enumerateWindows()
         let baselineVisibleWindowIDs = prePrepVisibleWindowIDs.union(initialWindows.map(\.windowID))
         let initialEligibleWindows = initialWindows.filter { window in
-            targetScreenIDs.contains(env.screenIDForWindow(window))
-                || allowedNonTargetWindowIDs.contains(window.windowID)
+            !env.isWindowFloating(window.windowID)
+                && (targetScreenIDs.contains(env.screenIDForWindow(window))
+                    || allowedNonTargetWindowIDs.contains(window.windowID))
         }
         let initialSlotMatches = WorkspaceOpenGuard.matchWindowsBySlot(
             parts: parts,
@@ -685,8 +687,9 @@ enum WorkspaceOpenCoordinator {
         }
 
         let targetScreenIDs = Set(targets.map(\.screenID))
+        let nonFloatingWindows = env.enumerateWindows().filter { !env.isWindowFloating($0.windowID) }
         let eligibleWindows = WorkspaceOpenGuard.eligibleWindowsForPlacement(
-            env.enumerateWindows(),
+            nonFloatingWindows,
             targetScreenIDs: targetScreenIDs,
             initialMatchedWindowIDs: initialMatchedWindowIDs,
             initialVisibleWindowIDs: initialVisibleWindowIDs,
@@ -761,9 +764,10 @@ enum WorkspaceOpenCoordinator {
                     abort(generation: generation, workspaceName: workspace.name, reason: "post-launch settle: \(reason)", env: env)
                     return
                 }
+                let liveWindows = env.enumerateWindows().filter { !env.isWindowFloating($0.windowID) }
                 let stillEligible = WorkspaceOpenGuard.eligibleWindowsForPostLaunchSettle(
                     fresh,
-                    liveWindows: env.enumerateWindows(),
+                    liveWindows: liveWindows,
                     screenIDForWindow: env.screenIDForWindow
                 )
                 for item in stillEligible {
@@ -1431,7 +1435,7 @@ extension AppState {
         let currentWindows = windowManager.enumerateWindows()
         let baselineWindows = providedBaselineWindows ?? currentWindows
         let primary = displayID ?? initialActiveDisplayID
-        var busy = displaysWithOtherWindows(targets, windows: currentWindows)
+        var busy = displaysWithOtherWindows(targets, windows: excludingFloatingWindows(currentWindows))
         let sharesSingleDesktop = !NSScreen.screensHaveSeparateSpaces
         var isMultiDisplay = Set(targets.map(\.displayID)).count > 1
         // Without separate Spaces all displays share one desktop, so it is one question and one new desktop.
@@ -1502,7 +1506,7 @@ extension AppState {
     /// Displays that the workspace uses and whose desktop shows windows it does not
     /// include, in the order of the workspace.
     private func displaysWithOtherWindows(_ targets: [WorkspaceTarget], windows: [WindowInfo]? = nil) -> [(id: String, screen: NSScreen)] {
-        let windows = windows ?? windowManager.enumerateWindows()
+        let windows = excludingFloatingWindows(windows ?? windowManager.enumerateWindows())
         let matchedIDs = Set(matchWorkspaceWindows(targets, windows: windows).joined().joined().map(\.windowID))
         var result: [(id: String, screen: NSScreen)] = []
         for target in targets {
@@ -1713,6 +1717,7 @@ extension AppState {
                 return true
             },
             enumerateWindows: { [weak self] in self?.windowManager.enumerateWindows() ?? [] },
+            isWindowFloating: { [weak self] windowID in self?.isWindowFloatingOrPendingReturn(windowID: windowID) ?? false },
             screenIDForWindow: { [weak self] window in
                 guard let self else { return "" }
                 return self.screenManager.identifier(for: self.screenManager.screen(for: window))
@@ -1763,7 +1768,9 @@ extension AppState {
                let template = state.template, allTemplates.contains(where: { $0.id == template.id }) {
                 var screenWindowIDs = Set<CGWindowID>()
                 let slots = state.slots.sorted { $0.index < $1.index }.map { slot -> Workspace.Slot in
-                    let liveWindows = slot.windows.filter { liveIDs.contains($0.windowID) }
+                    let liveWindows = slot.windows.filter {
+                        liveIDs.contains($0.windowID) && !isWindowFloating(windowID: $0.windowID)
+                    }
                     screenWindowIDs.formUnion(liveWindows.map(\.windowID))
                     return Workspace.Slot(
                         frame: relative(slot.frame, in: visible),
@@ -1777,7 +1784,9 @@ extension AppState {
                 continue
             }
 
-            let onScreen = windows.filter { screenManager.identifier(for: screenManager.screen(for: $0)) == screenID }
+            let onScreen = excludingFloatingWindows(windows).filter {
+                screenManager.identifier(for: screenManager.screen(for: $0)) == screenID
+            }
             guard !onScreen.isEmpty else { continue }
             capturedWindowIDs.formUnion(onScreen.map(\.windowID))
             let slots = onScreen.map { Workspace.Slot(frame: relative($0.frame, in: visible), apps: [workspaceApp($0)]) }
@@ -1966,7 +1975,7 @@ extension AppState {
             let part = parts[targetIndex]
             let visible = cgVisibleFrame(of: screen)
             let frames = part.slots.map { absolute($0.frame, in: visible) }
-            let assignments = matched[targetIndex]
+            let assignments = matched[targetIndex].map { excludingFloatingWindows($0) }
             for (slotIndex, windows) in assignments.enumerated() {
                 placed += windows.map { ($0, frames[slotIndex], target.screenID) }
             }

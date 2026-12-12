@@ -1127,17 +1127,31 @@ class AccessibilityService {
     /// Raise a window to the front and activate its application
     @discardableResult
     func raiseWindow(_ window: WindowInfo) -> Bool {
+        raiseWindow(window, activateApp: true)
+    }
+
+    /// Raise a window via `kAXRaiseAction` without activating its application or stealing keyboard focus.
+    @discardableResult
+    func raiseWindowSilently(_ window: WindowInfo) -> Bool {
+        raiseWindow(window, activateApp: false)
+    }
+
+    private func raiseWindow(_ window: WindowInfo, activateApp: Bool) -> Bool {
         guard allowsWindowControl else { return false }
         if TourSandboxWindows.contains(window.windowID) {
             return MainActor.assumeIsolated {
                 TourSandboxWindows.shared.raise(windowID: window.windowID)
             }
         }
-        debugLog("AccessibilityService", "raiseWindow called for '\(window.title)' (windowID: \(window.windowID), PID: \(window.ownerPID))")
+        debugLog("AccessibilityService", "raiseWindow(activateApp: \(activateApp)) called for '\(window.title)' (windowID: \(window.windowID), PID: \(window.ownerPID))")
         
         guard let axWindow = getAXWindow(for: window) else {
             debugLog("AccessibilityService", "❌ Could not find AXWindow for '\(window.title)' (windowID: \(window.windowID))")
             return false
+        }
+
+        guard activateApp else {
+            return raiseWindow(axWindow: axWindow)
         }
         
         let raiseResult = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)

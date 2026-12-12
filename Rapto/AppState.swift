@@ -572,7 +572,9 @@ class AppState: ObservableObject {
     
     @Published var isGroupingEnabled: Bool = true {
         didSet {
-            UserDefaults.standard.set(isGroupingEnabled, forKey: "isGroupingEnabled")
+            if startsServices {
+                UserDefaults.standard.set(isGroupingEnabled, forKey: "isGroupingEnabled")
+            }
             windowSwapService?.isGroupingEnabled = isGroupingEnabled
             // Group membership itself lives in layoutManager.state.slots
         }
@@ -766,7 +768,7 @@ class AppState: ObservableObject {
     
     private(set) var focusModeService: FocusModeService?
     
-    private(set) var floatingWindowService: FloatingWindowService?
+    var floatingWindowService: FloatingWindowService?
     
     /// Keeps apps from also acting on Rapto's modifier + double-clicks
     let doubleClickGuard = DoubleClickGuard()
@@ -1381,11 +1383,12 @@ class AppState: ObservableObject {
                 continue
             }
             
-            let windowsOnScreen = currentWindows.filter { window in
-                let windowScreen = screenManager.screen(for: window)
-                return screenManager.identifier(for: windowScreen) == screenID
-                    && !isWindowFloating(windowID: window.windowID)
-            }
+            let windowsOnScreen = excludingFloatingWindows(
+                currentWindows.filter { window in
+                    let windowScreen = screenManager.screen(for: window)
+                    return screenManager.identifier(for: windowScreen) == screenID
+                }
+            )
             
             if layoutManager.restoreLayout(
                 from: savedInfo,

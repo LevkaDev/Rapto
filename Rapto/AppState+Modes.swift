@@ -237,6 +237,7 @@ extension AppState {
         let screenState = layoutManager.state(forScreenID: screenID)
         let allSlotWindows = screenState.slots.flatMap(\.windows).filter {
             focusModeService?.isFocusedWindow($0.windowID) != true
+                && !isWindowFloating(windowID: $0.windowID)
         }
         guard !allSlotWindows.isEmpty else { return }
 
@@ -246,7 +247,8 @@ extension AppState {
 
         for slot in screenState.slots {
             for window in slot.windows.reversed() {
-                guard focusModeService?.isFocusedWindow(window.windowID) != true else { continue }
+                guard focusModeService?.isFocusedWindow(window.windowID) != true,
+                      !isWindowFloating(windowID: window.windowID) else { continue }
                 batchTargets.append(
                     AccessibilityService.BatchFrameTarget(
                         window: window,
@@ -268,6 +270,7 @@ extension AppState {
         for slot in screenState.slots where slot.windows.count >= 2 {
             if let front = slot.primaryWindow,
                focusModeService?.isFocusedWindow(front.windowID) != true,
+               !isWindowFloating(windowID: front.windowID),
                let axWin = axCache[front.windowID] {
                 _ = accessibilityService.raiseWindow(axWindow: axWin)
             }
@@ -281,7 +284,9 @@ extension AppState {
     }
 
     private func putWindowsBack(_ snapshot: ManualLayoutSnapshot, template: GridTemplate, screen: NSScreen, screenID: String, spaceID: String) -> Bool {
-        let windowsOnScreen = filterWindowsOnScreen(windowManager.enumerateWindows(), screen: screen)
+        let windowsOnScreen = excludingFloatingWindows(
+            filterWindowsOnScreen(windowManager.enumerateWindows(), screen: screen)
+        )
         guard layoutManager.restoreManualLayout(snapshot, template: template, currentWindows: windowsOnScreen, forScreenID: screenID, spaceID: spaceID) else {
             return false
         }
@@ -452,7 +457,9 @@ extension AppState {
                 }
                 
                 let currentWindows = windowManager.enumerateWindows()
-                let windowsOnScreen = filterWindowsOnScreen(currentWindows, screen: screen)
+                let windowsOnScreen = excludingFloatingWindows(
+                    filterWindowsOnScreen(currentWindows, screen: screen)
+                )
                 
                 if layoutManager.restoreLayout(
                     from: savedInfo,
@@ -801,9 +808,9 @@ extension AppState {
         }
     }
     
-    /// Filter windows that are eligible for tiling (excludes dialogs, small windows, etc.)
+    /// Filter windows that are eligible for tiling (excludes floating windows, dialogs, small windows, etc.)
     private func filterEligibleWindowsForTiling(_ windows: [WindowInfo]) -> [WindowInfo] {
-        return windows.filter { window in
+        return excludingFloatingWindows(windows).filter { window in
             // Exclude small windows (likely dialogs, color pickers, popovers)
             let minSize = WindowManager.minimumTilableSize
             guard window.frame.width >= minSize && window.frame.height >= minSize else {

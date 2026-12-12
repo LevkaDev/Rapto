@@ -993,7 +993,7 @@ extension AppState {
         let unassignedWindows = allWindowsOnScreen.filter { window in
             !managedWindowIDs.contains(window.windowID) &&
             window.windowID != SpaceBarController.movingWindowID &&
-            !isWindowFloating(windowID: window.windowID) &&
+            !isWindowFloatingOrPendingReturn(windowID: window.windowID) &&
             window.frame.width >= minSize &&
             window.frame.height >= minSize &&
             WindowClassifier.shared.classify(window).decision == .tilable
@@ -1063,6 +1063,23 @@ extension AppState {
         groupIndicatorManager?.updateIndicators()
     }
     
+    /// Whether `newWindow` can replace `existingWindow` as a recreated (renewed) window ID.
+    /// Rejects renewal whenever `existingWindow` still exists (for example, minimized in the Dock)
+    /// or another same-title window of the app is already visible on screen.
+    static func canTreatAsRenewedWindow(
+        existingWindow: WindowInfo,
+        newWindow: WindowInfo,
+        hasSameTitleSiblingOnScreen: Bool,
+        existingWindowStillExists: Bool
+    ) -> Bool {
+        guard !existingWindowStillExists, !hasSameTitleSiblingOnScreen else { return false }
+        guard !existingWindow.title.isEmpty, !newWindow.title.isEmpty else { return false }
+        return existingWindow.ownerPID == newWindow.ownerPID
+            && existingWindow.windowID != newWindow.windowID
+            && existingWindow.ownerName == newWindow.ownerName
+            && existingWindow.title == newWindow.title
+    }
+
     /// Try to auto-group a new window with an existing slot, or fill empty slot
     /// - Parameters:
     ///   - screenID: Optional screen ID to use. If nil, determines from window position.
@@ -1160,8 +1177,8 @@ extension AppState {
             return
         }
         
-        if isWindowFloating(windowID: newWindow.windowID) {
-            debugLog("AppState"," Window is floating, skipping auto-group")
+        if isWindowFloatingOrPendingReturn(windowID: newWindow.windowID) {
+            debugLog("AppState"," Window is floating or awaiting floating return, skipping auto-group")
             return
         }
         
@@ -1218,7 +1235,7 @@ extension AppState {
                layoutManager.restoreLayout(
                    from: savedInfo,
                    template: savedTemplate,
-                   currentWindows: filterWindowsOnScreen(windowManager.enumerateWindows(), screen: targetScreen),
+                   currentWindows: excludingFloatingWindows(filterWindowsOnScreen(windowManager.enumerateWindows(), screen: targetScreen)),
                    forScreenID: targetScreenID,
                    spaceID: targetSpaceID
                ) {
@@ -1326,15 +1343,13 @@ extension AppState {
         }
         for (slotIndex, slot) in layoutState.slots.enumerated() {
             for existingWindow in slot.windows {
-                // Skip if either title is empty - can't reliably identify window by empty title
-                let hasValidTitle = !existingWindow.title.isEmpty && !newWindow.title.isEmpty
-                
-                if existingWindow.ownerPID == newWindow.ownerPID &&
-                   existingWindow.windowID != newWindow.windowID &&
-                   existingWindow.ownerName == newWindow.ownerName &&
-                   hasValidTitle &&
-                   existingWindow.title == newWindow.title &&
-                   !hasSameTitleSiblingOnScreen {  // Same title only counts if no sibling window is visible
+                let existingStillExists = windowManager.windowExists(existingWindow.windowID)
+                if Self.canTreatAsRenewedWindow(
+                    existingWindow: existingWindow,
+                    newWindow: newWindow,
+                    hasSameTitleSiblingOnScreen: hasSameTitleSiblingOnScreen,
+                    existingWindowStillExists: existingStillExists
+                ) {
                     debugLog("AppState"," Window '\(newWindow.title)' appears to be renewed (old ID: \(existingWindow.windowID), new ID: \(newWindow.windowID))")
                     
                     layoutManager.updateWindowInSlot(slotIndex: slotIndex, oldWindowID: existingWindow.windowID, newWindow: newWindow, forScreenID: targetScreenID)
@@ -1598,8 +1613,9 @@ extension AppState {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self else { return }
             let slots = self.layoutManager.state(forScreenID: screenID).slots
-            // Skip windows closed, moved to another slot or being dragged by the user meanwhile
+            // Skip windows closed, floated, awaiting floating return, moved to another slot or being dragged meanwhile
             guard NSEvent.pressedMouseButtons == 0,
+                  !self.isWindowFloatingOrPendingReturn(windowID: windowID),
                   zoneIndex < slots.count,
                   slots[zoneIndex].windows.contains(where: { $0.windowID == windowID }),
                   let window = self.windowManager.refreshWindowInfo(for: windowID) else {
@@ -1638,8 +1654,9 @@ extension AppState {
         let openWindows = Dictionary(windowManager.enumerateWindows().map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
         for (windowID, target) in pending {
             let slots = layoutManager.state(forScreenID: target.screenID).slots
-            // Skip windows closed, moved to another slot or left on another desktop meanwhile
-            guard let window = openWindows[windowID],
+            // Skip windows closed, floated, awaiting floating return, moved to another slot or left on another desktop meanwhile
+            guard !isWindowFloatingOrPendingReturn(windowID: windowID),
+                  let window = openWindows[windowID],
                   target.zoneIndex < slots.count,
                   slots[target.zoneIndex].windows.contains(where: { $0.windowID == windowID }) else {
                 pendingSlotPlacementWindowIDs.remove(windowID)

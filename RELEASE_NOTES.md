@@ -22,6 +22,9 @@
 - Minimized windows in Manual groups stay in their group when another window closes, opens, or moves onto that desktop.
 - Using Focus Mode on one display no longer blocks new or moved windows from tiling and grouping on your other displays.
 - Selecting multiple windows of the same app in the Manual layout overlay now moves every grouped window into its zone, keeps them open when Minimize Others is enabled, shows their zone badge, lets you click again to unselect, and clears pending groups if you switch layouts.
+- Unfloating a window now checks whether its old slot, layout, desktop, or mode has changed so another window that moved into that slot is never pushed out of your layout.
+- Floating windows stay floating when you switch layouts, restore layouts, change modes, or open Workspaces automatically; picking a floating window yourself in the Manual layout overlay cleanly unfloats it and places it into the chosen zone.
+- Floating windows no longer steal keyboard focus from the app you just switched to when Rapto raises them in the background.
 
 ---
 
