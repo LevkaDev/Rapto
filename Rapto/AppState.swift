@@ -128,6 +128,11 @@ class AppState: ObservableObject {
             screenID: screenID,
             in: &screenConfigurations
         )
+        if !isApplyingWorkspaceOpenMode,
+           let pending = pendingWorkspaceOpen,
+           WorkspaceOpenGuard.shouldCancel(pending: pending, onModeChangeForScreenID: screenID, newMode: mode) {
+            cancelPendingWorkspaceOpen(reason: "mode changed on \(screenID) to \(mode.rawValue)")
+        }
         debugLog("AppState", " setMode: screen=\(screenID), spaceID=\(screenSpaceID), mode=\(mode)")
         handleModeChange(to: mode, for: screen)
         if hasFinishedLaunchSetup {
@@ -952,6 +957,18 @@ class AppState: ObservableObject {
     var previousSpaceID: String = ""
 
     var previousDisplaySpaceIDs: [String: String] = [:]
+
+    /// Monotonic generation token invalidating stale Workspace open polling and post-launch retries.
+    var workspaceOpenGeneration: UInt64 = 0
+
+    /// Active targets of the currently pending Workspace open, used to cancel when a target desktop or mode changes.
+    var pendingWorkspaceOpen: PendingWorkspaceOpen?
+
+    /// True while `openWorkspace` itself switches a target screen to Manual so `setMode` does not self-cancel.
+    var isApplyingWorkspaceOpenMode: Bool = false
+
+    /// Navigation handle owned by the active Workspace open while `SpaceBarController` switches or creates desktops.
+    var workspaceOpenNavigationHandle: SpaceBarNavigationHandle?
 
     @Published var activeHotkeyPreset: HotkeyPresetType = .rapto
 

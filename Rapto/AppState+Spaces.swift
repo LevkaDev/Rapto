@@ -28,15 +28,11 @@ extension AppState {
         }
         
         spaceManager.onSpaceChanged = { [weak self] newSpaceID in
-            Task { @MainActor in
-                self?.handleSpaceChanged(to: newSpaceID)
-            }
+            self?.handleSpaceChanged(to: newSpaceID)
         }
         
         spaceManager.onDisplaySpaceChanged = { [weak self] displayID, newSpaceID in
-            Task { @MainActor in
-                self?.handleDisplaySpaceChanged(displayID: displayID, to: newSpaceID)
-            }
+            self?.handleDisplaySpaceChanged(displayID: displayID, to: newSpaceID)
         }
 
         spaceManager.onRegularSpacesOrderUpdated = { [weak self] displayID, regularSpaceIDs in
@@ -133,8 +129,16 @@ extension AppState {
         // The login window's desktop shows up here during a user switch; the return is reconciled in resyncWindowsAfterSessionReturn
         guard UserSession.isActive else { return }
         let oldSpaceID = previousDisplaySpaceIDs[displayID] ?? ""
+        guard oldSpaceID != newSpaceID else { return }
         previousDisplaySpaceIDs[displayID] = newSpaceID
-        
+
+        if let pending = pendingWorkspaceOpen,
+           WorkspaceOpenGuard.shouldCancel(pending: pending, onDisplaySpaceChange: displayID, newSpaceID: newSpaceID) {
+            cancelPendingWorkspaceOpen(reason: "desktop changed on \(displayID) (\(oldSpaceID) -> \(newSpaceID))")
+        }
+
+        guard startsServices else { return }
+
         guard !isPaused else {
             debugLog("AppState", " Display Space changed while paused: skipping restore")
             return

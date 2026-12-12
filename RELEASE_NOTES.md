@@ -16,6 +16,8 @@
 - The `rapto` command no longer sends a slow or interrupted command to another running copy of Rapto, and malformed `rapto://` links are rejected instead of acting on the active window.
 - Changing window or screen edge gaps now updates Auto Tiling windows right away while keeping manually resized proportions intact.
 - Auto Tiling now keeps respecting your maximum window limit after closing a window, and deleting a custom layout automatically falls back to a built-in layout instead of leaving broken selections behind.
+- Opening a Workspace now stops cleanly if you switch to another desktop, pause Rapto, change that desktop's mode, or open a different Workspace, so windows on another desktop are never rearranged.
+- Switching desktops while opening a Workspace or reordering desktops no longer misses the transition or delays restoring the new desktop's layout.
 
 ---
 
