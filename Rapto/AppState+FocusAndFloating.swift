@@ -346,7 +346,7 @@ extension AppState {
         floatingWindowService?.updateDoubleTapMonitoring()
 
         doubleClickGuard.ownsDoubleClick = { [weak self] flags in
-            guard let self else { return false }
+            guard let self, !self.isPaused else { return false }
             return self.floatingWindowService?.isDoubleTapModifierHeld(flags) == true
                 || self.focusModeService?.isDoubleTapModifierHeld(flags) == true
         }
@@ -359,6 +359,7 @@ extension AppState {
     }
     
     func toggleFloatingWindow() {
+        guard !isPaused else { return }
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState"," No frontmost application")
             return
@@ -373,6 +374,7 @@ extension AppState {
     }
     
     func toggleFloating(_ frontWindow: WindowInfo) {
+        guard !isPaused else { return }
         if floatingWindowService?.isFloating(windowID: frontWindow.windowID) == true {
             floatingWindowService?.unfloat(window: frontWindow)
             return

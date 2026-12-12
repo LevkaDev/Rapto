@@ -708,6 +708,26 @@ nonisolated enum DesktopMoveGrabPlanner {
         return point
     }
 
+    /// Returns a safe release point strictly outside `windowFrame`, or `nil` when the window fills the
+    /// display with no margin outside it (so releasing an unconfirmed probe grab could click a control).
+    static func safeOutsideReleasePoint(for point: CGPoint, windowFrame: CGRect, screenBounds: CGRect?) -> CGPoint? {
+        let candidate = releasePoint(for: point, windowFrame: windowFrame, screenBounds: screenBounds)
+        return candidate == point ? nil : candidate
+    }
+
+    /// Whether pressing at `point` to grab a window is safe: confirmed drags may press anywhere,
+    /// while unconfirmed grabs (cached, AX, or guessed) require a safe outside release point so
+    /// aborting on Pause never releases over the original control.
+    static func canPressGrab(
+        at point: CGPoint,
+        windowFrame: CGRect,
+        screenBounds: CGRect?,
+        confirmedDrag: Bool
+    ) -> Bool {
+        if confirmedDrag { return true }
+        return safeOutsideReleasePoint(for: point, windowFrame: windowFrame, screenBounds: screenBounds) != nil
+    }
+
     // MARK: - App Nap / Catalyst Wake Coordination
 
     /// Standard wait for an already-awake window to rise above its neighbors before grabbing.

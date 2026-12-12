@@ -132,25 +132,19 @@ struct MenuBarView: View {
     
     /// The active layout's template name, else the template configured for the current desktop
     private var currentTemplateName: String {
-        if let template = appState.layoutManager.state.template {
-            return template.name
-        }
-        let config = appState.configuration(forSpaceID: appState.spaceManager.currentSpaceID)
-        if let templateID = config.templateID,
-           let template = appState.allTemplates.first(where: { $0.id == templateID }) {
-            return template.name
-        }
-        return "None"
+        let screen = appState.screenManager.activeScreen()
+        let screenID = appState.screenManager.identifier(for: screen)
+        return templateName(forScreenID: screenID, screen: screen)
     }
     
     /// The active layout's template name on a screen, else the template configured for that screen's desktop
     private func templateName(forScreenID screenID: String, screen: NSScreen) -> String {
-        let layoutState = appState.layoutManager.state(forScreenID: screenID)
-        if let template = layoutState.template {
-            return template.name
-        }
         // Each screen has its own current desktop, so look up this screen's Space
         let screenSpaceID = appState.spaceID(for: screen)
+        let layoutState = appState.layoutManager.state(forScreenID: screenID)
+        if layoutState.belongsTo(spaceID: screenSpaceID), let template = layoutState.template {
+            return template.name
+        }
         let config = appState.configuration(
             forSpaceID: screenSpaceID,
             screenID: screenID
@@ -241,6 +235,7 @@ struct MenuBarView: View {
                             DragSnapLayoutMenu(appState: appState, screen: screenInfo.screen)
                         }
                     }
+                    .disabled(appState.isPaused)
                 }
             } else {
                 Menu("Mode: \(appState.currentMode.displayName)") {
@@ -250,6 +245,7 @@ struct MenuBarView: View {
                         }
                     }
                 }
+                .disabled(appState.isPaused)
                 
                 if appState.currentMode == .manualAssignment {
                     let partitioned = appState.partitionedTemplates(for: appState.screenManager.activeScreen())
@@ -270,8 +266,10 @@ struct MenuBarView: View {
                             }
                         }
                     }
+                    .disabled(appState.isPaused)
                 } else if appState.currentMode == .dragSnap {
                     DragSnapLayoutMenu(appState: appState, screen: appState.screenManager.activeScreen())
+                        .disabled(appState.isPaused)
                 }
             }
         }
@@ -288,18 +286,23 @@ struct MenuBarView: View {
                     systemImage: "rectangle.stack"
                 )
             }
+            .disabled(appState.isPaused)
 
             Button("Open Overlay") {
                 appState.toggleOverlay()
             }
             .keyboardShortcut("g", modifiers: [.control, .option])
-            .disabled(appState.currentMode == .autoTiling)
+            .disabled(appState.isPaused || appState.currentMode == .autoTiling)
             
             Button("Restore Layout") {
                 appState.restoreLayoutToOriginal()
             }
             .keyboardShortcut("r", modifiers: [.control, .option])
-            .disabled(!appState.layoutManager.state.isActive)
+            .disabled(
+                appState.isPaused
+                    || !appState.layoutManager.state.isActive
+                    || !appState.layoutManager.state.belongsTo(spaceID: appState.spaceID(for: appState.screenManager.activeScreen()))
+            )
             
             Button("Create Layout from Windows") {
                 appState.createLayoutFromWindowsAskingName()
@@ -315,6 +318,7 @@ struct MenuBarView: View {
                         Button(workspace.name) {
                             appState.requestOpenWorkspace(workspace)
                         }
+                        .disabled(appState.isPaused)
                     }
                     Menu("Close Workspace") {
                         ForEach(appState.workspaces) { workspace in
@@ -323,6 +327,7 @@ struct MenuBarView: View {
                             }
                         }
                     }
+                    .disabled(appState.isPaused)
                     Divider()
                     Menu("Rename Workspace") {
                         ForEach(appState.workspaces) { workspace in

@@ -104,6 +104,46 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
     case pause(RaptoPauseAction)
     case configExport(path: String?)
     case configImport(path: String)
+
+    /// While Rapto is paused, only read-only inspection, settings export, and pause/resume stay allowed.
+    /// Every command that arranges, focuses, moves, or restarts window management is blocked.
+    var isAllowedWhilePaused: Bool {
+        switch self {
+        case .help,
+             .version,
+             .status,
+             .doctor,
+             .listWindows,
+             .listSlots,
+             .listLayouts,
+             .listWorkspaces,
+             .pause,
+             .configExport:
+            return true
+        case .setMode,
+             .applyLayout,
+             .restoreLayout,
+             .openWorkspace,
+             .focusWindow,
+             .focusApp,
+             .focusDirection,
+             .focusSlot,
+             .swap,
+             .swapSlot,
+             .move,
+             .moveToSlot,
+             .cycleGroup,
+             .toggleFloat,
+             .toggleFocusMode,
+             .toggleOverlay,
+             .openWindowFlow,
+             .toggleGroupIndicators,
+             .switchSpace,
+             .moveWindowToSpace,
+             .configImport:
+            return false
+        }
+    }
 }
 
 nonisolated struct RaptoCommandError: Error, Equatable, Sendable {

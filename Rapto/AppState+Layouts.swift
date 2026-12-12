@@ -266,6 +266,10 @@ extension AppState {
     /// undoing any manual moves or resizes the user has made
     /// Only affects the screen where the focused window is located
     func restoreLayoutToOriginal() {
+        guard !isPaused else {
+            debugLog("AppState", " restoreLayoutToOriginal ignored while paused")
+            return
+        }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             logger.warning("No frontmost application for restore")
             return
@@ -493,6 +497,14 @@ extension AppState {
     }
     
     func toggleOverlay() {
+        if isOverlayVisible {
+            dismissOverlay()
+            return
+        }
+        guard !isPaused else {
+            debugLog("AppState", " Not opening the overlay while paused")
+            return
+        }
         refreshAccessibilityPermission()
         let screen = screenManager.activeScreen()
         switch Self.overlayToggleDecision(isOverlayVisible: isOverlayVisible, screenMode: mode(for: screen)) {
@@ -558,6 +570,11 @@ extension AppState {
     }
 
     func applyLayout() {
+        guard !isPaused else {
+            isOverlayVisible = false
+            reset()
+            return
+        }
         debugLog("AppState"," ===== APPLYLAYOUT v3 (slot-based) =====")
         let windowCount = overlaySelection.allWindows.count
         debugLog("AppState"," applyLayout: \(windowCount) windows across \(overlaySelection.filledZoneCount) zones, groupingEnabled=\(isGroupingEnabled)")
@@ -711,9 +728,10 @@ extension AppState {
         
         // Set up resize service to track these windows for adjacent resize
         // after a short delay that lets the windows settle
+        let capturedPauseGen = pauseGeneration
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 sec
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             let updatedWindows = self.windowManager.enumerateWindows().filter { window in
                 assignedWindowIDs.contains(window.windowID)
             }
@@ -770,7 +788,14 @@ extension AppState {
             UserDefaults.standard.set(gap, forKey: "windowGap")
         }
         logger.info("Window gap set to \(gap)px")
-        
+
+        if isPaused {
+            if pendingGapsBeforePause == nil {
+                pendingGapsBeforePause = previousGaps
+            }
+            return
+        }
+
         reapplyLayoutWithNewGaps(previousGaps: previousGaps)
     }
     
@@ -782,7 +807,21 @@ extension AppState {
             UserDefaults.standard.set(gap, forKey: "screenEdgeGap")
         }
         logger.info("Screen edge gap set to \(gap)px")
-        
+
+        if isPaused {
+            if pendingGapsBeforePause == nil {
+                pendingGapsBeforePause = previousGaps
+            }
+            return
+        }
+
+        reapplyLayoutWithNewGaps(previousGaps: previousGaps)
+    }
+
+    func applyDeferredGapChangesIfNeeded() {
+        guard !isPaused, let previousGaps = pendingGapsBeforePause else { return }
+        pendingGapsBeforePause = nil
+        guard previousGaps != screenManager.currentGaps else { return }
         reapplyLayoutWithNewGaps(previousGaps: previousGaps)
     }
     
@@ -812,8 +851,16 @@ extension AppState {
     }
 
     private func reapplyLayoutWithNewGaps(previousGaps: ScreenManager.GapSettings) {
-        let screenModes = screenManager.allScreens().map { screen in
-            (screenID: screenManager.identifier(for: screen), mode: mode(for: screen))
+        guard !isPaused else { return }
+        let screenModes: [(screenID: String, mode: TilingMode)] = screenManager.allScreens().compactMap { screen in
+            let screenID = screenManager.identifier(for: screen)
+            if isScreenPendingResume(screenID) {
+                if pendingGapsBeforePauseByScreen[screenID] == nil {
+                    pendingGapsBeforePauseByScreen[screenID] = previousGaps
+                }
+                return nil
+            }
+            return (screenID: screenID, mode: mode(for: screen))
         }
         let plan = Self.gapReapplyPlan(screenModes: screenModes)
 
@@ -821,6 +868,14 @@ extension AppState {
             if snapBackService.hasActiveLayout {
                 logger.info("Reapplying manual layout with new gaps (snapBack=\(self.snapBackEnabled))")
                 snapBackService.reapplyLayout(forScreenIDs: Set(plan.manualScreens))
+                if startsServices {
+                    for screenID in plan.manualScreens {
+                        if layoutManager.state(forScreenID: screenID).isActive,
+                           let screen = screenManager.screen(for: screenID) {
+                            layoutManager.saveLayoutInfo(forSpaceID: spaceID(for: screen), screenID: screenID)
+                        }
+                    }
+                }
             } else {
                 logger.debug("No active layout to reapply in manual mode")
             }
@@ -947,7 +1002,7 @@ extension AppState {
         let cleanedAutoPrefs = autoTilingPreferences.replacingDeletedTemplate(template.id)
         if cleanedAutoPrefs != autoTilingPreferences {
             autoTilingPreferences = cleanedAutoPrefs
-        } else if !affectedAutoScreens.isEmpty {
+        } else if !isPaused && !affectedAutoScreens.isEmpty {
             for screenID in affectedAutoScreens {
                 autoTilingService?.redistributeNow(forScreenID: screenID)
             }

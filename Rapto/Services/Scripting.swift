@@ -47,8 +47,12 @@ enum Scripting {
     }
 
     static func focusWindow(id: CGWindowID) -> Bool {
-        guard let spaceBar = appState?.spaceBarController,
-              let entry = spaceBar.switcherWindows().first(where: { $0.window.windowID == id }) else {
+        guard let appState, !appState.isPaused else {
+            debugLog("Scripting", "focus window \(id): blocked while paused")
+            return false
+        }
+        let spaceBar = appState.spaceBarController
+        guard let entry = spaceBar.switcherWindows().first(where: { $0.window.windowID == id }) else {
             debugLog("Scripting", "focus window \(id): not found")
             return false
         }
@@ -98,8 +102,11 @@ enum Scripting {
         switch mode {
         case .manualAssignment:
             let screenID = appState.screenManager.identifier(for: screen)
-            let config = appState.configuration(forSpaceID: appState.spaceID(for: screen), screenID: screenID)
-            currentLayoutID = appState.layoutManager.state(forScreenID: screenID).template?.id ?? config.templateID
+            let currentSpaceID = appState.spaceID(for: screen)
+            let config = appState.configuration(forSpaceID: currentSpaceID, screenID: screenID)
+            let screenState = appState.layoutManager.state(forScreenID: screenID)
+            let liveTemplateID = screenState.belongsTo(spaceID: currentSpaceID) ? screenState.template?.id : nil
+            currentLayoutID = liveTemplateID ?? config.templateID
         case .dragSnap:
             currentLayoutID = appState.dragSnapTemplate(for: screen)?.id
         case .autoTiling, .none:
@@ -129,6 +136,7 @@ enum Scripting {
     /// Other modes don't use layouts.
     static func applyLayout(id: String) -> Bool {
         guard let appState,
+              !appState.isPaused,
               let uuid = UUID(uuidString: id),
               let template = appState.template(withID: uuid) else { return false }
         let screen = appState.screenManager.activeScreen()
@@ -146,7 +154,7 @@ enum Scripting {
     }
 
     static func setMode(_ rawValue: String) -> Bool {
-        guard let appState, let mode = TilingMode(rawValue: rawValue) else { return false }
+        guard let appState, !appState.isPaused, let mode = TilingMode(rawValue: rawValue) else { return false }
         debugLog("Scripting", "set mode \(mode)")
         appState.setMode(mode, for: appState.screenManager.activeScreen())
         return true
@@ -174,6 +182,7 @@ enum Scripting {
 
     static func openWorkspace(id: String) -> Bool {
         guard let appState,
+              !appState.isPaused,
               let uuid = UUID(uuidString: id),
               let workspace = appState.workspaces.first(where: { $0.id == uuid }) else { return false }
         debugLog("Scripting", "open workspace '\(workspace.name)'")

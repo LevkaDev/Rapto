@@ -79,6 +79,9 @@ class SpaceManager: ObservableObject {
     /// Called when the ordered regular (non-fullscreen) desktop IDs change for a display.
     var onRegularSpacesOrderUpdated: ((String, [String]) -> Void)?
 
+    /// Called after an authoritative desktop snapshot has been applied (whether or not Spaces changed).
+    var onAuthoritativeSpaceSync: (() -> Void)?
+
     /// Optional test hook overriding the live CGS desktop query.
     var snapshotProvider: (() -> SpaceSnapshot?)?
 
@@ -223,20 +226,50 @@ class SpaceManager: ObservableObject {
     // Context: Rapto took them for windows that had just opened on the current desktop, moved them
     //          into its slots and raised them, which also switched the desktop. Ask macOS which
     //          desktop each window is on and leave out the ones no display shows.
-    /// The windows among `windowIDs` that are only on desktops no display shows now.
-    func windowsOnHiddenDesktops(among windowIDs: Set<CGWindowID>) -> Set<CGWindowID> {
-        guard !windowIDs.isEmpty else { return [] }
+    nonisolated struct HiddenDesktopWindowsResult: Equatable, Sendable {
+        let hiddenWindowIDs: Set<CGWindowID>
+        /// Display identifiers present in the exact CGS snapshot used to compute `hiddenWindowIDs`
+        /// (`nil` when shared Spaces `"Main"` covers all displays or CGS returned no snapshot).
+        let snapshotDisplayIDs: Set<String>?
+    }
+
+    /// Returns the windows among `windowIDs` on desktops no display currently shows, together with
+    /// the exact set of display identifiers reported by that CGS snapshot so callers can detect
+    /// displays transiently omitted from a partial snapshot.
+    func hiddenDesktopWindows(among windowIDs: Set<CGWindowID>) -> HiddenDesktopWindowsResult {
+        guard !windowIDs.isEmpty else {
+            return HiddenDesktopWindowsResult(hiddenWindowIDs: [], snapshotDisplayIDs: nil)
+        }
         let connection = CGSMainConnectionID()
-        guard let displays = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]] else { return [] }
-        let shownSpaces = Set(displays.compactMap { display -> UInt64? in
-            let current = display["Current Space"] as? [String: Any]
-            return (current?["id64"] as? NSNumber)?.uint64Value
-        })
-        return windowIDs.filter { windowID in
+        guard let displays = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]] else {
+            return HiddenDesktopWindowsResult(hiddenWindowIDs: [], snapshotDisplayIDs: nil)
+        }
+        var displayIDs = Set<String>()
+        var shownSpaces = Set<UInt64>()
+        for display in displays {
+            guard let current = display["Current Space"] as? [String: Any],
+                  let id64 = (current["id64"] as? NSNumber)?.uint64Value else {
+                continue
+            }
+            shownSpaces.insert(id64)
+            if let displayID = display["Display Identifier"] as? String {
+                displayIDs.insert(displayID)
+            }
+        }
+        let snapshotDisplayIDs: Set<String>? = (!NSScreen.screensHaveSeparateSpaces && displayIDs.contains("Main"))
+            ? nil
+            : displayIDs
+        let hidden = windowIDs.filter { windowID in
             let windows = [NSNumber(value: windowID)] as CFArray
             let spaces = CGSCopySpacesForWindows(connection, allSpacesSelector, windows) as? [NSNumber] ?? []
             return Self.isOnHiddenDesktop(windowSpaces: spaces.map(\.uint64Value), shownSpaces: shownSpaces)
         }
+        return HiddenDesktopWindowsResult(hiddenWindowIDs: hidden, snapshotDisplayIDs: snapshotDisplayIDs)
+    }
+
+    /// The windows among `windowIDs` that are only on desktops no display shows now.
+    func windowsOnHiddenDesktops(among windowIDs: Set<CGWindowID>) -> Set<CGWindowID> {
+        hiddenDesktopWindows(among: windowIDs).hiddenWindowIDs
     }
 
     /// A window with no known desktop counts as shown: leaving out a real new window is worse
@@ -357,6 +390,7 @@ class SpaceManager: ObservableObject {
                     anyChange = true
                 }
             }
+            onAuthoritativeSpaceSync?()
         }
 
         return anyChange

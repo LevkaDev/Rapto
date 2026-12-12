@@ -21,16 +21,26 @@ extension AppState {
 
     /// Mode and layout for one desktop, plus an optional `<App Name>` submenu when right-clicking an app icon.
     /// Everything else stays in Settings.
-    func makeSpaceBarMenu(for space: SpaceBarSpace, glyph: SpaceBarGlyph? = nil, displayID: String) -> NSMenu? {
-        refreshAccessibilityPermission()
+    func makeSpaceBarMenu(
+        for space: SpaceBarSpace,
+        glyph: SpaceBarGlyph? = nil,
+        displayID: String,
+        availableUpdateVersion: String? = nil,
+        switcherSnapshotProvider: (() -> [WindowSwitcherEntry])? = nil
+    ) -> NSMenu? {
+        if startsServices {
+            refreshAccessibilityPermission()
+        }
         guard let screen = screenManager.screen(forDisplayID: displayID) else { return nil }
         let screenID = screenManager.identifier(for: screen)
         let isOnScreen = space.isCurrent && spaceID(for: screen) == space.key
         let config = configuration(forSpaceID: space.key, screenID: screenID)
         let mode = config.mode
-        let templateID = isOnScreen
-            ? (layoutManager.state(forScreenID: screenID).template?.id ?? config.templateID)
-            : config.templateID
+        let screenState = layoutManager.state(forScreenID: screenID)
+        let liveTemplateID = (isOnScreen && screenState.belongsTo(spaceID: space.key))
+            ? screenState.template?.id
+            : nil
+        let templateID = liveTemplateID ?? config.templateID
 
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -64,6 +74,7 @@ extension AppState {
             systemSymbolName: "rectangle.stack",
             accessibilityDescription: "Window Flow"
         )
+        flowItem.isEnabled = !isPaused
         menu.addItem(flowItem)
         menu.addItem(.separator())
 
@@ -81,6 +92,7 @@ extension AppState {
         }
         let modeItem = NSMenuItem(title: "Mode: \(mode.displayName)", action: nil, keyEquivalent: "")
         modeItem.submenu = modeMenu
+        modeItem.isEnabled = !isPaused
         menu.addItem(modeItem)
 
         if mode == .manualAssignment {
@@ -116,6 +128,7 @@ extension AppState {
             let templateName = allTemplates.first { $0.id == templateID }?.name ?? "None"
             let layoutItem = NSMenuItem(title: "Layout: \(templateName)", action: nil, keyEquivalent: "")
             layoutItem.submenu = layoutMenu
+            layoutItem.isEnabled = !isPaused
             menu.addItem(layoutItem)
         } else if mode == .dragSnap {
             let current = dragSnapTemplate(forSpaceKey: space.key, screenID: screenID)
@@ -150,10 +163,18 @@ extension AppState {
             }
             let layoutItem = NSMenuItem(title: "Layout: \(current?.name ?? DragSnapLayoutName.standard)", action: nil, keyEquivalent: "")
             layoutItem.submenu = layoutMenu
+            layoutItem.isEnabled = !isPaused
             menu.addItem(layoutItem)
         }
 
-        menu.addItem(workspacesItem(for: space, displayID: displayID, isOnScreen: isOnScreen))
+        menu.addItem(
+            workspacesItem(
+                for: space,
+                displayID: displayID,
+                isOnScreen: isOnScreen,
+                switcherSnapshotProvider: switcherSnapshotProvider
+            )
+        )
 
         if let glyph,
            let appItem = appRulesSubmenuItem(for: glyph) {
@@ -168,7 +189,7 @@ extension AppState {
             }
             overlay.keyEquivalent = "g"
             overlay.keyEquivalentModifierMask = [.control, .option]
-            overlay.isEnabled = mode != .autoTiling
+            overlay.isEnabled = !isPaused && mode != .autoTiling
             menu.addItem(overlay)
 
             let restore = SpaceBarMenuItem(title: "Restore Layout") { [weak self] in
@@ -176,7 +197,7 @@ extension AppState {
             }
             restore.keyEquivalent = "r"
             restore.keyEquivalentModifierMask = [.control, .option]
-            restore.isEnabled = layoutManager.state(forScreenID: screenID).isActive
+            restore.isEnabled = !isPaused && screenState.isActive && screenState.belongsTo(spaceID: space.key)
             menu.addItem(restore)
 
             let fromWindows = SpaceBarMenuItem(title: "Create Layout from Windows") { [weak self] in
@@ -188,7 +209,8 @@ extension AppState {
         }
 
         menu.addItem(.separator())
-        if let version = UpdaterManager.shared.availableUpdateVersion {
+        let updateVersion = availableUpdateVersion ?? (startsServices ? UpdaterManager.shared.availableUpdateVersion : nil)
+        if let version = updateVersion {
             menu.addItem(SpaceBarMenuItem(title: "Install Rapto \(version)…") {
                 UpdaterManager.shared.checkForUpdates()
             })
@@ -206,7 +228,12 @@ extension AppState {
     }
 
     /// Open a saved workspace on this desktop or a new one, or save what is on screen.
-    private func workspacesItem(for space: SpaceBarSpace, displayID: String, isOnScreen: Bool) -> NSMenuItem {
+    private func workspacesItem(
+        for space: SpaceBarSpace,
+        displayID: String,
+        isOnScreen: Bool,
+        switcherSnapshotProvider: (() -> [WindowSwitcherEntry])? = nil
+    ) -> NSMenuItem {
         let submenu = NSMenu()
         submenu.autoenablesItems = false
 
@@ -222,9 +249,11 @@ extension AppState {
         if !workspaces.isEmpty {
             submenu.addItem(.separator())
             for workspace in workspaces {
-                submenu.addItem(SpaceBarMenuItem(title: workspace.name) { [weak self] in
+                let openItem = SpaceBarMenuItem(title: workspace.name) { [weak self] in
                     self?.requestOpenWorkspaceOnDesktop(workspace, space: space, displayID: displayID)
-                })
+                }
+                openItem.isEnabled = !isPaused
+                submenu.addItem(openItem)
             }
             let newDesktop = NSMenu()
             for workspace in workspaces {
@@ -234,21 +263,23 @@ extension AppState {
             }
             let newDesktopItem = NSMenuItem(title: "Open in New Desktop", action: nil, keyEquivalent: "")
             newDesktopItem.submenu = newDesktop
+            newDesktopItem.isEnabled = !isPaused
             submenu.addItem(newDesktopItem)
 
             let close = NSMenu()
             close.autoenablesItems = false
-            let switcherSnapshot = spaceBarController.switcherWindows()
+            let switcherSnapshot = switcherSnapshotProvider?() ?? (startsServices ? spaceBarController.switcherWindows() : [])
             let appKeyLookup = WorkspaceSession.makeAppKeyLookup(for: switcherSnapshot)
             for workspace in workspaces {
                 let item = SpaceBarMenuItem(title: workspace.name) { [weak self] in
                     self?.closeWorkspace(workspace)
                 }
-                item.isEnabled = hasWindowsToClose(workspace, in: switcherSnapshot, appKey: appKeyLookup)
+                item.isEnabled = !isPaused && hasWindowsToClose(workspace, in: switcherSnapshot, appKey: appKeyLookup)
                 close.addItem(item)
             }
             let closeItem = NSMenuItem(title: "Close Workspace", action: nil, keyEquivalent: "")
             closeItem.submenu = close
+            closeItem.isEnabled = !isPaused
             submenu.addItem(closeItem)
 
             submenu.addItem(.separator())

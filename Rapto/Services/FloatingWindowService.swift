@@ -97,11 +97,18 @@ class FloatingWindowService {
     /// Test/dependency seam for restoring a window to its pre-float frame.
     var restoreFrameHandler: ((WindowInfo, CGRect) -> Void)?
 
+    /// Test/dependency seam for checking whether a floating window is minimized.
+    var isWindowMinimizedChecker: ((WindowInfo) -> Bool)?
+
     /// Test/dependency seam for checking whether a returning window is still full screen.
     var isWindowFullScreenChecker: ((WindowInfo) -> Bool)?
 
     /// Test/dependency seam for checking whether a floating window still exists.
     var windowExistsChecker: ((CGWindowID) -> Bool)?
+
+    /// Dynamic set of display screenIDs currently awaiting authoritative Space sync after Pause;
+    /// pending returns associated with those displays stay queued across all callers.
+    var excludedPendingReturnScreenIDs: (() -> Set<String>)?
     
     /// Takes the window out of its slot before floating it, as the hotkey does
     var onDoubleTap: ((WindowInfo) -> Void)?
@@ -132,6 +139,9 @@ class FloatingWindowService {
     private var mouseDownPosition: CGPoint?
     private let doubleTapInterval: TimeInterval = 0.3
     private let maxDragDistance: CGFloat = 10
+
+    private(set) var isPaused: Bool = false
+    private let observeMouseEvents: Bool
     
     var doubleTapEnabled: Bool = false
     
@@ -147,11 +157,13 @@ class FloatingWindowService {
         accessibilityService: AccessibilityService,
         windowManager: WindowManager,
         screenManager: ScreenManager,
-        observeAppActivation: Bool = true
+        observeAppActivation: Bool = true,
+        observeMouseEvents: Bool = true
     ) {
         self.accessibilityService = accessibilityService
         self.windowManager = windowManager
         self.screenManager = screenManager
+        self.observeMouseEvents = observeMouseEvents
 
         if observeAppActivation {
             setupAppActivationObserver()
@@ -170,14 +182,31 @@ class FloatingWindowService {
         }
     }
     
-    // MARK: - Double-tap Public Methods
+    // MARK: - Double-tap & Pause Public Methods
     
+    /// Temporarily suspends floating double-tap monitoring and background raising while Rapto is paused,
+    /// preserving tracked floating windows and pending returns until resume.
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
+        if paused {
+            removeDoubleTapMonitor()
+            lastClickTime = nil
+            lastClickWindowID = nil
+            mouseDownPosition = nil
+            debugLog("FloatingWindowService", "Paused floating monitoring and background raising")
+        } else {
+            updateDoubleTapMonitoring()
+            debugLog("FloatingWindowService", "Resumed floating monitoring and background raising")
+        }
+    }
+
     func isDoubleTapModifierHeld(_ flags: NSEvent.ModifierFlags) -> Bool {
-        doubleTapEnabled && doubleTapModifier.matches(flags)
+        !isPaused && doubleTapEnabled && doubleTapModifier.matches(flags)
     }
     
     func updateDoubleTapMonitoring() {
-        if doubleTapEnabled {
+        if doubleTapEnabled && !isPaused && observeMouseEvents {
             setupDoubleTapMonitor()
         } else {
             removeDoubleTapMonitor()
@@ -207,7 +236,8 @@ class FloatingWindowService {
     }
 
     func handleApplicationActivated(pid activatedPID: pid_t) {
-        guard !floatingWindowIDs.isEmpty,
+        guard !isPaused,
+              !floatingWindowIDs.isEmpty,
               !SpaceBarController.isDrivingMouse,
               activatedPID != ProcessInfo.processInfo.processIdentifier else { return }
 
@@ -219,7 +249,7 @@ class FloatingWindowService {
     }
 
     func raiseAllFloatingWindows() {
-        guard !floatingWindowIDs.isEmpty else { return }
+        guard !isPaused, !floatingWindowIDs.isEmpty else { return }
 
         let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
 
@@ -258,8 +288,8 @@ class FloatingWindowService {
         spaceID: String? = nil,
         templateID: UUID? = nil
     ) {
-        guard !floatingWindowIDs.contains(window.windowID) else {
-            logger.debug("Window already floating")
+        guard !isPaused, !floatingWindowIDs.contains(window.windowID) else {
+            logger.debug("Window already floating or service paused")
             return
         }
         onFloatStateChanging?(window.windowID)
@@ -294,8 +324,8 @@ class FloatingWindowService {
     
     /// Stops floating a window and restores it to its original slot or frame
     func unfloat(window: WindowInfo) {
-        guard floatingWindowIDs.contains(window.windowID) else {
-            logger.debug("Window is not floating")
+        guard !isPaused, floatingWindowIDs.contains(window.windowID) else {
+            logger.debug("Window is not floating or service paused")
             return
         }
         onFloatStateChanging?(window.windowID)
@@ -355,11 +385,14 @@ class FloatingWindowService {
     /// Stops floating windows that were minimized or went full screen. Returns whether any did.
     @discardableResult
     func endForHiddenWindows() -> Bool {
+        guard !isPaused else { return false }
+        let isMinimized: (WindowInfo) -> Bool = isWindowMinimizedChecker ?? { self.accessibilityService.isWindowMinimized($0) }
+        let isFullScreen: (WindowInfo) -> Bool = isWindowFullScreenChecker ?? { self.accessibilityService.isWindowFullScreen($0) }
         var ended = false
-        for (windowID, window) in floatingWindows {
-            if accessibilityService.isWindowMinimized(window) {
+        for (windowID, window) in Array(floatingWindows) {
+            if isMinimized(window) {
                 debugLog("FloatingWindowService", "Floating window \(windowID) was minimized, no longer floating")
-            } else if accessibilityService.isWindowFullScreen(window) {
+            } else if isFullScreen(window) {
                 debugLog("FloatingWindowService", "Floating window \(windowID) went full screen, no longer floating")
             } else {
                 continue
@@ -371,13 +404,27 @@ class FloatingWindowService {
     }
 
     /// A window that stopped floating comes back from the Dock or from full screen; put it back safely.
-    func returnPendingWindows() {
-        guard !pendingReturns.isEmpty else { return }
+    /// Windows associated with displays in `excludingScreenIDs` stay queued until those displays are confirmed.
+    func returnPendingWindows(
+        excludingScreenIDs: Set<String> = [],
+        screenIDForWindow: ((WindowInfo) -> String)? = nil
+    ) {
+        guard !isPaused, !pendingReturns.isEmpty else { return }
+        let excluded = excludingScreenIDs.union(excludedPendingReturnScreenIDs?() ?? [])
         let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
         let isFullScreen: (WindowInfo) -> Bool = isWindowFullScreenChecker ?? { self.accessibilityService.isWindowFullScreen($0) }
         for window in currentWindows {
             guard let origin = pendingReturns[window.windowID],
                   !isFullScreen(window) else { continue }
+            if !excluded.isEmpty {
+                if let originScreenID = origin.screenID, excluded.contains(originScreenID) {
+                    continue
+                }
+                let currentScreenID = screenIDForWindow?(window) ?? screenManager.identifier(for: screenManager.screen(for: window))
+                if excluded.contains(currentScreenID) {
+                    continue
+                }
+            }
             pendingReturns.removeValue(forKey: window.windowID)
             debugLog("FloatingWindowService", "Window \(window.windowID) is back, returning it safely")
             restore(window, to: origin)
@@ -476,7 +523,7 @@ class FloatingWindowService {
 
     /// A click DoubleClickGuard hid from apps, which the monitors above don't get
     func handleHiddenClick(_ event: NSEvent) {
-        guard mouseDownMonitor != nil else { return }
+        guard !isPaused, mouseDownMonitor != nil else { return }
         if event.type == .leftMouseDown {
             handleMouseDown(event)
         } else if event.type == .leftMouseUp {
@@ -494,7 +541,7 @@ class FloatingWindowService {
     }
     
     private func handleMouseDown(_ event: NSEvent) {
-        guard doubleTapEnabled, isNewClick(event) else { return }
+        guard !isPaused, doubleTapEnabled, isNewClick(event) else { return }
         
         let modifierPressed = doubleTapModifier.matches(DoubleClickGuard.heldModifiers(of: event))
         guard modifierPressed else {
@@ -507,7 +554,7 @@ class FloatingWindowService {
     }
     
     private func handleMouseUp(_ event: NSEvent) {
-        guard doubleTapEnabled, isNewClick(event) else { return }
+        guard !isPaused, doubleTapEnabled, isNewClick(event) else { return }
         
         let modifierPressed = doubleTapModifier.matches(event.modifierFlags)
         guard modifierPressed else {

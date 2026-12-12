@@ -135,7 +135,7 @@ class AppState: ObservableObject {
         }
         debugLog("AppState", " setMode: screen=\(screenID), spaceID=\(screenSpaceID), mode=\(mode)")
         handleModeChange(to: mode, for: screen)
-        if hasFinishedLaunchSetup {
+        if hasFinishedLaunchSetup && !isPaused {
             if mode == .manualAssignment, previousMode != .manualAssignment, !hadChosenManualTemplate {
                 didEnterManualWithoutSavedTemplate(on: screen)
             } else if mode != .manualAssignment {
@@ -193,6 +193,7 @@ class AppState: ObservableObject {
 
     /// Switch a screen to Manual around the layout just placed on it, without tiling its windows again
     func enterManualKeepingLayout(on screen: NSScreen) {
+        guard !isPaused else { return }
         let screenID = screenManager.identifier(for: screen)
         let screenSpaceID = spaceID(for: screen)
         var config = ScreenConfigurationStorage.configuration(forSpaceID: screenSpaceID, screenID: screenID, in: screenConfigurations)
@@ -268,7 +269,7 @@ class AppState: ObservableObject {
             in: &screenConfigurations
         )
 
-        if config.mode == .autoTiling {
+        if !isPaused && config.mode == .autoTiling {
             autoTilingService?.redistributeNow(forScreenID: screenID)
         }
         
@@ -277,7 +278,11 @@ class AppState: ObservableObject {
     
     /// Whether to minimize non-assigned windows after applying layout (Manual mode)
     @Published var minimizeOthersOnApply: Bool = false {
-        didSet { UserDefaults.standard.set(minimizeOthersOnApply, forKey: "minimizeOthersOnApply") }
+        didSet {
+            if startsServices {
+                UserDefaults.standard.set(minimizeOthersOnApply, forKey: "minimizeOthersOnApply")
+            }
+        }
     }
     
     // MARK: - Auto-Tiling Preferences
@@ -288,7 +293,7 @@ class AppState: ObservableObject {
                 AutoTilingPreferencesStorage.save(autoTilingPreferences)
             }
             autoTilingService?.preferences = autoTilingPreferences
-            if currentMode == .autoTiling || autoTilingService?.isActive == true {
+            if !isPaused && (currentMode == .autoTiling || autoTilingService?.isActive == true) {
                 autoTilingService?.redistributeNow()
             }
         }
@@ -306,7 +311,7 @@ class AppState: ObservableObject {
             }
             
             if snapBackEnabled {
-                if currentMode == .manualAssignment {
+                if !isPaused && currentMode == .manualAssignment {
                     snapBackService?.start()
                 }
             } else {
@@ -386,7 +391,9 @@ class AppState: ObservableObject {
         didSet {
             logger.info("AppState windowGap changed to \(self.windowGap)px, updating ScreenManager")
             screenManager.windowGap = windowGap
-            UserDefaults.standard.set(windowGap, forKey: "windowGap")
+            if startsServices {
+                UserDefaults.standard.set(windowGap, forKey: "windowGap")
+            }
         }
     }
     
@@ -395,7 +402,9 @@ class AppState: ObservableObject {
         didSet {
             logger.info("AppState screenEdgeGap changed to \(self.screenEdgeGap)px, updating ScreenManager")
             screenManager.screenEdgeGap = screenEdgeGap
-            UserDefaults.standard.set(screenEdgeGap, forKey: "screenEdgeGap")
+            if startsServices {
+                UserDefaults.standard.set(screenEdgeGap, forKey: "screenEdgeGap")
+            }
         }
     }
     
@@ -403,7 +412,9 @@ class AppState: ObservableObject {
     
     @Published var highlightActiveWindow: Bool = true {
         didSet {
-            UserDefaults.standard.set(highlightActiveWindow, forKey: "highlightActiveWindow")
+            if startsServices {
+                UserDefaults.standard.set(highlightActiveWindow, forKey: "highlightActiveWindow")
+            }
             updateHighlightForCurrentMode()
         }
     }
@@ -416,7 +427,8 @@ class AppState: ObservableObject {
                 guard let self else { return }
                 self.windowHighlightService?.setColor(newColor)
                 self.spaceBarController.currentDesktopColor = newColor
-                if let data = try? NSKeyedArchiver.archivedData(withRootObject: newColor, requiringSecureCoding: false) {
+                if self.startsServices,
+                   let data = try? NSKeyedArchiver.archivedData(withRootObject: newColor, requiringSecureCoding: false) {
                     UserDefaults.standard.set(data, forKey: "highlightColor")
                 }
             }
@@ -430,14 +442,18 @@ class AppState: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.windowHighlightService?.setBorderWidth(newWidth)
-                UserDefaults.standard.set(newWidth, forKey: "highlightBorderWidth")
+                if self.startsServices {
+                    UserDefaults.standard.set(newWidth, forKey: "highlightBorderWidth")
+                }
             }
         }
     }
     
     @Published var disableHighlightInDragSnapMode: Bool = true {
         didSet {
-            UserDefaults.standard.set(disableHighlightInDragSnapMode, forKey: "disableHighlightInDragSnapMode")
+            if startsServices {
+                UserDefaults.standard.set(disableHighlightInDragSnapMode, forKey: "disableHighlightInDragSnapMode")
+            }
             updateHighlightForCurrentMode()
         }
     }
@@ -446,7 +462,10 @@ class AppState: ObservableObject {
     
     @Published var focusModeEnabled: Bool = true {
         didSet {
-            UserDefaults.standard.set(focusModeEnabled, forKey: "focusModeEnabled")
+            if startsServices {
+                UserDefaults.standard.set(focusModeEnabled, forKey: "focusModeEnabled")
+            }
+            guard !isPaused else { return }
             if focusModeEnabled {
                 focusModeService?.start()
                 focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
@@ -460,7 +479,9 @@ class AppState: ObservableObject {
     /// Whether modifier+double-click on window activates focus mode
     @Published var focusModeDoubleTapEnabled: Bool = true {
         didSet {
-            UserDefaults.standard.set(focusModeDoubleTapEnabled, forKey: "focusModeDoubleTapEnabled")
+            if startsServices {
+                UserDefaults.standard.set(focusModeDoubleTapEnabled, forKey: "focusModeDoubleTapEnabled")
+            }
             focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
         }
     }
@@ -468,7 +489,9 @@ class AppState: ObservableObject {
     @Published var focusModeDoubleTapModifier: FocusModeModifierKey = .option {
         didSet {
             focusModeService?.doubleTapModifier = focusModeDoubleTapModifier
-            UserDefaults.standard.set(focusModeDoubleTapModifier.rawValue, forKey: "focusModeDoubleTapModifier")
+            if startsServices {
+                UserDefaults.standard.set(focusModeDoubleTapModifier.rawValue, forKey: "focusModeDoubleTapModifier")
+            }
         }
     }
     
@@ -479,14 +502,18 @@ class AppState: ObservableObject {
         didSet {
             floatingWindowService?.doubleTapEnabled = floatingDoubleTapEnabled
             floatingWindowService?.updateDoubleTapMonitoring()
-            UserDefaults.standard.set(floatingDoubleTapEnabled, forKey: "floatingDoubleTapEnabled")
+            if startsServices {
+                UserDefaults.standard.set(floatingDoubleTapEnabled, forKey: "floatingDoubleTapEnabled")
+            }
         }
     }
     
     @Published var floatingDoubleTapModifier: FloatingModifierKey = .optionCommand {
         didSet {
             floatingWindowService?.doubleTapModifier = floatingDoubleTapModifier
-            UserDefaults.standard.set(floatingDoubleTapModifier.rawValue, forKey: "floatingDoubleTapModifier")
+            if startsServices {
+                UserDefaults.standard.set(floatingDoubleTapModifier.rawValue, forKey: "floatingDoubleTapModifier")
+            }
         }
     }
     
@@ -494,7 +521,9 @@ class AppState: ObservableObject {
     /// nil means full screen
     @Published var focusModeZone: CGRect? = nil {
         didSet {
-            saveFocusModeZone()
+            if startsServices {
+                saveFocusModeZone()
+            }
             focusModeService?.customZone = focusModeZone
         }
     }
@@ -508,7 +537,9 @@ class AppState: ObservableObject {
     
     @Published var defaultModeForNewSpaces: TilingMode = .none {
         didSet {
-            UserDefaults.standard.set(defaultModeForNewSpaces.rawValue, forKey: "defaultModeForNewSpaces")
+            if startsServices {
+                UserDefaults.standard.set(defaultModeForNewSpaces.rawValue, forKey: "defaultModeForNewSpaces")
+            }
         }
     }
     
@@ -582,7 +613,9 @@ class AppState: ObservableObject {
     
     @Published var groupIndicatorSize: GroupIndicatorSize = .large {
         didSet {
-            UserDefaults.standard.set(groupIndicatorSize.rawValue, forKey: "groupIndicatorSize")
+            if startsServices {
+                UserDefaults.standard.set(groupIndicatorSize.rawValue, forKey: "groupIndicatorSize")
+            }
             groupIndicatorManager?.indicatorSize = groupIndicatorSize
             groupIndicatorManager?.updateIndicators()
         }
@@ -591,13 +624,17 @@ class AppState: ObservableObject {
     /// Whether to use scroll wheel to cycle through grouped windows
     @Published var enableScrollToSwitch: Bool = true {
         didSet {
-            UserDefaults.standard.set(enableScrollToSwitch, forKey: "enableScrollToSwitch")
+            if startsServices {
+                UserDefaults.standard.set(enableScrollToSwitch, forKey: "enableScrollToSwitch")
+            }
         }
     }
     
     @Published var autoGroupSameApp: Bool = true {
         didSet {
-            UserDefaults.standard.set(autoGroupSameApp, forKey: "autoGroupSameApp")
+            if startsServices {
+                UserDefaults.standard.set(autoGroupSameApp, forKey: "autoGroupSameApp")
+            }
         }
     }
     
@@ -606,21 +643,27 @@ class AppState: ObservableObject {
     /// When disabled: new windows stay where macOS creates them (default macOS behavior)
     @Published var redirectNewWindowsToAppMonitor: Bool = true {
         didSet {
-            UserDefaults.standard.set(redirectNewWindowsToAppMonitor, forKey: "redirectNewWindowsToAppMonitor")
+            if startsServices {
+                UserDefaults.standard.set(redirectNewWindowsToAppMonitor, forKey: "redirectNewWindowsToAppMonitor")
+            }
         }
     }
     
     /// Whether group indicators are temporarily hidden (toggled via hotkey)
     @Published var groupIndicatorsHidden: Bool = false {
         didSet {
-            UserDefaults.standard.set(groupIndicatorsHidden, forKey: "groupIndicatorsHidden")
+            if startsServices {
+                UserDefaults.standard.set(groupIndicatorsHidden, forKey: "groupIndicatorsHidden")
+            }
             groupIndicatorManager?.updateIndicators()
         }
     }
     
     @Published var groupIndicatorPosition: GroupIndicatorPosition = .right {
         didSet {
-            UserDefaults.standard.set(groupIndicatorPosition.rawValue, forKey: "groupIndicatorPosition")
+            if startsServices {
+                UserDefaults.standard.set(groupIndicatorPosition.rawValue, forKey: "groupIndicatorPosition")
+            }
             groupIndicatorManager?.hideAll()
             groupIndicatorManager?.updateIndicators()
         }
@@ -628,7 +671,9 @@ class AppState: ObservableObject {
 
     @Published var groupIndicatorOrientation: GroupIndicatorOrientation = .horizontal {
         didSet {
-            UserDefaults.standard.set(groupIndicatorOrientation.rawValue, forKey: "groupIndicatorOrientation")
+            if startsServices {
+                UserDefaults.standard.set(groupIndicatorOrientation.rawValue, forKey: "groupIndicatorOrientation")
+            }
             groupIndicatorManager?.hideAll()
             groupIndicatorManager?.updateIndicators()
         }
@@ -740,7 +785,7 @@ class AppState: ObservableObject {
     
     let templateHotkeyStorage: TemplateHotkeyStorage
     
-    private(set) var dragSnapService: DragSnapService?
+    var dragSnapService: DragSnapService?
     
     /// Visible area of each screen (CG coordinates) when the screens last changed
     var knownVisibleFrames: [String: CGRect] = [:]
@@ -749,6 +794,9 @@ class AppState: ObservableObject {
     var screenVisibleAreaGeneration: [String: Int] = [:]
     /// Last `screenVisibleAreaGeneration` synced for each `"\(spaceID)_\(screenID)"` desktop.
     var syncedVisibleAreaGeneration: [String: Int] = [:]
+    /// Unprocessed visible-area transitions per screen for Drag to Snap, preserved across Pause until
+    /// `DragSnapService.rescaleSnappedWindows` actually executes.
+    var pendingDragSnapVisibleAreaRescales: [String: (old: CGRect, new: CGRect)] = [:]
     
     /// Windows macOS refused to move into their slot, retried when the screen is unlocked
     var windowsToPlaceAfterUnlock: [CGWindowID: (zoneIndex: Int, screenID: String)] = [:]
@@ -756,24 +804,38 @@ class AppState: ObservableObject {
     var accessibilityObservers: [NSObjectProtocol] = []
     var accessibilityPollTask: Task<Void, Never>?
     
-    private(set) var autoTilingService: AutoTilingService?
+    var autoTilingService: AutoTilingService?
     
-    private(set) var windowHighlightService: WindowHighlightService?
+    var windowHighlightService: WindowHighlightService?
     
-    private(set) var windowSwapService: WindowSwapService?
+    var windowSwapService: WindowSwapService?
     
-    private(set) var windowResizeService: WindowResizeService?
+    var windowResizeService: WindowResizeService?
     
-    private(set) var snapBackService: SnapBackService?
+    var snapBackService: SnapBackService?
     
-    private(set) var focusModeService: FocusModeService?
+    var focusModeService: FocusModeService? {
+        didSet {
+            focusModeService?.excludedPendingReturnScreenIDs = { [weak self] in
+                guard let self else { return [] }
+                return self.pendingResumeScreenIDs.union(self.resumingScreenIDs)
+            }
+        }
+    }
     
-    var floatingWindowService: FloatingWindowService?
+    var floatingWindowService: FloatingWindowService? {
+        didSet {
+            floatingWindowService?.excludedPendingReturnScreenIDs = { [weak self] in
+                guard let self else { return [] }
+                return self.pendingResumeScreenIDs.union(self.resumingScreenIDs)
+            }
+        }
+    }
     
     /// Keeps apps from also acting on Rapto's modifier + double-clicks
     let doubleClickGuard = DoubleClickGuard()
     
-    private(set) var groupIndicatorManager: FloatingGroupIndicatorManager?
+    var groupIndicatorManager: FloatingGroupIndicatorManager?
 
     /// Menu-bar pill listing macOS desktops and the apps open on each one
     let spaceBarController: SpaceBarController
@@ -785,8 +847,14 @@ class AppState: ObservableObject {
     let spacesNotice = MacOSSpacesNotice()
     /// Tracks window focus frequency/recency so Window Flow puts frequent windows first
     let windowUsageTracker: WindowUsageTracker
-    lazy var windowSwitcher = WindowSwitcherController(spaceBar: spaceBarController)
+    private(set) var didCreateWindowSwitcher = false
+    private(set) var didCreateWindowFlow = false
+    lazy var windowSwitcher: WindowSwitcherController = {
+        didCreateWindowSwitcher = true
+        return WindowSwitcherController(spaceBar: spaceBarController)
+    }()
     lazy var windowFlow: WindowFlowController = {
+        didCreateWindowFlow = true
         let flow = WindowFlowController(
             spaceBar: spaceBarController,
             screenManager: screenManager,
@@ -819,7 +887,9 @@ class AppState: ObservableObject {
 
     @Published var showsSpaceBar: Bool = true {
         didSet {
-            UserDefaults.standard.set(showsSpaceBar, forKey: "showsSpaceBar")
+            if startsServices {
+                UserDefaults.standard.set(showsSpaceBar, forKey: "showsSpaceBar")
+            }
             spaceBarController.setEnabled(showsSpaceBar)
         }
     }
@@ -832,6 +902,97 @@ class AppState: ObservableObject {
             handlePauseStateChanged()
         }
     }
+
+    /// Monotonic token incremented whenever Rapto enters Pause so in-flight delayed callbacks
+    /// scheduled before Pause cannot resume executing after a fast Pause → Resume.
+    var pauseGeneration: UInt64 = 0
+
+    /// Screens currently being synced/restored by `performResumeFromPause`, so Space callbacks
+    /// for ONLY those screens are deferred to the resume coordinator while other displays keep working.
+    var resumingScreenIDs: Set<String> = []
+
+    /// Prevents recursive re-entry into `completePendingResumeIfPossible()` while `performResumeFromPause`
+    /// itself is executing `syncSpaces()`.
+    var isSyncingSpacesForResume: Bool = false
+
+    /// True when Resume could not obtain an authoritative Spaces snapshot (or a display lacked
+    /// an authoritative Space ID) and must complete once Spaces become readable.
+    var pendingResumeAfterSpaceSync: Bool = false
+
+    /// Screens waiting for an authoritative Space ID before completing post-pause restoration.
+    var pendingResumeScreenIDs: Set<String> = []
+
+    /// Whether `screenID` is currently awaiting authoritative Space confirmation or actively
+    /// being synced/restored by the Pause->Resume coordinator.
+    func isScreenPendingResume(_ screenID: String) -> Bool {
+        pendingResumeScreenIDs.contains(screenID) || resumingScreenIDs.contains(screenID)
+    }
+
+    /// Retry task polling `spaceManager.syncSpacesResult()` while `pendingResumeAfterSpaceSync` is true.
+    var resumeSpaceSyncTask: Task<Void, Never>?
+
+    /// Earliest gap settings captured before gap edits made while Rapto is paused,
+    /// applied on resume when the final gap values differ.
+    var pendingGapsBeforePause: ScreenManager.GapSettings? = nil
+
+    /// Per-screen deferred pre-pause gap settings kept until each screen completes resume
+    /// (preserving deferred gaps for screens awaiting an authoritative Space ID).
+    var pendingGapsBeforePauseByScreen: [String: ScreenManager.GapSettings] = [:]
+
+    /// Unconsumed per-desktop (`"\(spaceID)|\(screenID)"`) Auto Tiling pre-pause gaps recovered
+    /// before `autoTilingService.stop()` on a subsequent Pause so switching desktops or pausing
+    /// again before delayed restore never drops the original gap settings.
+    var pendingAutoTilingGapsByDesktop: [String: ScreenManager.GapSettings] = [:]
+
+    /// Per-desktop (`"\(spaceID)|\(screenID)"`) Manual pre-pause gaps kept when the user switches
+    /// away from a Manual desktop during Pause, rescaled when that Manual desktop is next restored.
+    var pendingManualGapsByDesktop: [String: ScreenManager.GapSettings] = [:]
+
+    /// Per-desktop (`"\(spaceID)|\(screenID)"`) Drag to Snap pre-pause gaps kept when the user
+    /// switches away during Pause so returning applies gap updates only if final gaps still differ.
+    var pendingDragSnapGapsByDesktop: [String: ScreenManager.GapSettings] = [:]
+
+    /// Displays connected when Rapto entered Pause, so a display unplugged during Pause (whose
+    /// Auto Tiling / Drag to Snap state was already cleared) is marked lost on Resume and restored
+    /// cleanly upon reconnection even on the same Space ID.
+    var screenIDsConnectedAtPause: Set<String> = []
+
+    /// Non-None desktops `(screenID, spaceID, mode)` active when Rapto entered Pause so gap changes
+    /// made while paused are still applied to those desktops even if Resume occurs on a None desktop.
+    var desktopsActiveAtPause: [(screenID: String, spaceID: String, mode: TilingMode)] = []
+
+    /// Snapshot of `ignoredApps` taken on Pause so the net diff can be reconciled on Resume.
+    var ignoredAppsBeforePause: Set<String>? = nil
+
+    /// Bundle IDs newly added to Ignore while paused (or on another desktop) whose saved Manual
+    /// layouts on other desktops should still promote a grouped window into any freed slot when
+    /// those desktops are next restored.
+    var deferredIgnoredBundleIDsForSavedDesktops: Set<String> = []
+
+    /// Per-desktop (`"\(spaceID)|\(screenID)"`) record of deferred ignored bundle IDs already
+    /// reconciled on that desktop, preventing empty slots that retain `originalBundleID` from
+    /// re-promoting user-created groups on subsequent visits.
+    var handledDeferredIgnoredByDesktop: [String: Set<String>] = [:]
+
+    /// Prevents `setupWindowMonitoring()` from clobbering `lastKnownWindowIDs` or duplicating its
+    /// workspace observer when a second display finishes resuming later in the same Resume cycle.
+    var isGlobalWindowMonitoringActive: Bool = false
+
+    /// Tracks whether Manual grouping observers are already installed so restoring Manual mode on
+    /// an additional display attaches AX observers incrementally without cancelling pending checks
+    /// or overwriting `lastKnownWindowIDs` for already-settled displays.
+    var isManualGroupingObserversActive: Bool = false
+
+    /// Ensures global Resume setup (`setupGlobalServices`, `reconcileFocusModeState`) runs once
+    /// per Pause → Resume cycle instead of resetting global watchers when deferred displays confirm.
+    var didRunGlobalResumeSetupForCurrentCycle: Bool = false
+
+    /// Optional test override injecting deterministic resume actions into `performResumeFromPause`.
+    var pauseResumeActionsOverride: PauseResumeActions? = nil
+
+    /// Optional test hooks for deterministic live window snapshotting during Pause.
+    var pauseSnapshotWindowsProvider: (() -> [WindowInfo])? = nil
+    var pauseSnapshotShownAtRealFrame: ((WindowInfo) -> Bool)? = nil
 
     /// New installs show the menu bar icon by default so Rapto stays reachable on notched MacBooks
     /// where the Desktops Bar hides under the notch. Existing installs set up before this default keep it off.
@@ -853,7 +1014,9 @@ class AppState: ObservableObject {
     @Published var showsMenuBarIcon: Bool = true {
         didSet {
             guard showsMenuBarIcon != oldValue else { return }
-            UserDefaults.standard.set(showsMenuBarIcon, forKey: "showsMenuBarIcon")
+            if startsServices {
+                UserDefaults.standard.set(showsMenuBarIcon, forKey: "showsMenuBarIcon")
+            }
         }
     }
 
@@ -861,7 +1024,9 @@ class AppState: ObservableObject {
     @Published var spaceBarPresentation: SpaceBarPresentation = .automatic {
         didSet {
             guard spaceBarPresentation != oldValue else { return }
-            UserDefaults.standard.set(spaceBarPresentation.rawValue, forKey: "spaceBarPresentation")
+            if startsServices {
+                UserDefaults.standard.set(spaceBarPresentation.rawValue, forKey: "spaceBarPresentation")
+            }
             spaceBarController.presentation = spaceBarPresentation
         }
     }
@@ -869,7 +1034,9 @@ class AppState: ObservableObject {
     @Published var spaceBarStyle: SpaceBarStyle = .dark {
         didSet {
             guard spaceBarStyle != oldValue else { return }
-            UserDefaults.standard.set(spaceBarStyle.rawValue, forKey: "spaceBarStyle")
+            if startsServices {
+                UserDefaults.standard.set(spaceBarStyle.rawValue, forKey: "spaceBarStyle")
+            }
             spaceBarController.style = spaceBarStyle
         }
     }
@@ -879,7 +1046,9 @@ class AppState: ObservableObject {
     @Published var spaceBarMoveFollowsWindow: Bool = false {
         didSet {
             guard spaceBarMoveFollowsWindow != oldValue else { return }
-            UserDefaults.standard.set(spaceBarMoveFollowsWindow, forKey: "spaceBarMoveFollowsWindow")
+            if startsServices {
+                UserDefaults.standard.set(spaceBarMoveFollowsWindow, forKey: "spaceBarMoveFollowsWindow")
+            }
             spaceBarController.movesFollowWindow = spaceBarMoveFollowsWindow
         }
     }
@@ -1038,6 +1207,9 @@ class AppState: ObservableObject {
         
         // Initialize unified layout manager (must be before services that depend on it)
         self.layoutManager = WindowLayoutManager(screenManager: screenManager)
+        self.spaceManager.onAuthoritativeSpaceSync = { [weak self] in
+            self?.completePendingResumeIfPossible()
+        }
 
         guard startServices else {
             return
@@ -1098,12 +1270,20 @@ class AppState: ObservableObject {
             screenManager: screenManager,
             windowManager: windowManager
         )
+        self.focusModeService?.excludedPendingReturnScreenIDs = { [weak self] in
+            guard let self else { return [] }
+            return self.pendingResumeScreenIDs.union(self.resumingScreenIDs)
+        }
         
         self.floatingWindowService = FloatingWindowService(
             accessibilityService: accessibilityService,
             windowManager: windowManager,
             screenManager: screenManager
         )
+        self.floatingWindowService?.excludedPendingReturnScreenIDs = { [weak self] in
+            guard let self else { return [] }
+            return self.pendingResumeScreenIDs.union(self.resumingScreenIDs)
+        }
         
         // Wire up floating service to snap-back (to skip floating windows)
         self.snapBackService?.floatingWindowService = self.floatingWindowService
@@ -1133,6 +1313,9 @@ class AppState: ObservableObject {
         }
         self.autoTilingService?.onFocusedWindowReleased = { [weak self] window in
             self?.focusModeService?.putBackFocusedWindow(window)
+        }
+        self.autoTilingService?.onFocusedWindowSlotFrameUpdated = { [weak self] windowID, frame in
+            self?.focusModeService?.updateSlotFrame(frame, for: windowID)
         }
         self.autoTilingService?.onFocusEnded = { [weak self] windowID in
             self?.focusModeService?.forgetWindow(windowID)

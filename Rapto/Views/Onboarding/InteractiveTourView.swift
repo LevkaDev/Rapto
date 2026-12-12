@@ -458,12 +458,15 @@ struct InteractiveTourView: View {
                     refreshWindowCounts()
                 }
                 .buttonStyle(WindowFlowSecondaryButtonStyle(compact: true))
+                .disabled(appState.isPaused)
             } else if model.activeTask == .arrangeWindows {
                 Button("Arrange Now") {
-                    appState.arrangeWindowsForFirstRun(mode: model.mode)
-                    complete(.arrangeWindows)
+                    if appState.arrangeWindowsForFirstRun(mode: model.mode) {
+                        complete(.arrangeWindows)
+                    }
                 }
                 .buttonStyle(WindowFlowPrimaryButtonStyle(compact: true))
+                .disabled(appState.isPaused)
             }
 
             if appState.hasUndoableFirstArrange {
@@ -471,6 +474,7 @@ struct InteractiveTourView: View {
                     appState.undoFirstRunArrange()
                 }
                 .buttonStyle(WindowFlowSecondaryButtonStyle(compact: true))
+                .disabled(appState.isPaused)
             }
 
         case .desktopsAndFlow:
@@ -480,6 +484,7 @@ struct InteractiveTourView: View {
                     appState.addDesktopOnActiveScreen()
                 }
                 .buttonStyle(WindowFlowPrimaryButtonStyle(compact: true))
+                .disabled(appState.isPaused)
 
             case .moveAppToDesktop:
                 if !hasRealAppWindows {
@@ -490,6 +495,7 @@ struct InteractiveTourView: View {
                         }
                     }
                     .buttonStyle(WindowFlowPrimaryButtonStyle(compact: true))
+                    .disabled(appState.isPaused)
                 }
 
             case .openWindowFlow:
@@ -497,6 +503,7 @@ struct InteractiveTourView: View {
                     appState.openWindowFlowFromTour()
                 }
                 .buttonStyle(WindowFlowPrimaryButtonStyle(compact: true))
+                .disabled(appState.isPaused)
 
             default:
                 EmptyView()

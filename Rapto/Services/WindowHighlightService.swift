@@ -159,6 +159,9 @@ class WindowHighlightService: ObservableObject {
     private var pendingVerificationTask: Task<Void, Never>?
     
     private var activationFollowUpTask: Task<Void, Never>?
+    private var startupHighlightTask: Task<Void, Never>?
+    private var lifecycleGeneration: UInt64 = 0
+    private let observeSystemEvents: Bool
     
     // MARK: - Corner Shapes
     
@@ -175,9 +178,14 @@ class WindowHighlightService: ObservableObject {
     
     // MARK: - Initialization
     
-    init(windowManager: WindowManager, accessibilityService: AccessibilityService) {
+    init(
+        windowManager: WindowManager,
+        accessibilityService: AccessibilityService,
+        observeSystemEvents: Bool = true
+    ) {
         self.windowManager = windowManager
         self.accessibilityService = accessibilityService
+        self.observeSystemEvents = observeSystemEvents
     }
     
     // MARK: - Public Methods
@@ -225,13 +233,19 @@ class WindowHighlightService: ObservableObject {
         
         logger.info("Starting WindowHighlightService")
         
-        setupFocusObserver()
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
         isActive = true
+
+        guard observeSystemEvents else { return }
+        setupFocusObserver()
         
         // Initial highlight with slight delay for Space transition to complete
-        Task { @MainActor [weak self] in
+        startupHighlightTask?.cancel()
+        startupHighlightTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 sec
-            self?.updateHighlight()
+            guard !Task.isCancelled, let self, self.isActive, self.lifecycleGeneration == gen else { return }
+            self.updateHighlight()
         }
     }
     
@@ -240,13 +254,19 @@ class WindowHighlightService: ObservableObject {
         
         logger.info("Stopping WindowHighlightService")
         
+        lifecycleGeneration &+= 1
         removeFocusObserver()
         stopObservingWindowEvents()
         stopMouseDragTracking()
         cancelPendingVerification()
+        startupHighlightTask?.cancel()
+        startupHighlightTask = nil
         activationFollowUpTask?.cancel()
+        activationFollowUpTask = nil
         layoutTransitionRestoreTask?.cancel()
         layoutTransitionRestoreTask = nil
+        cornerProbeTask?.cancel()
+        cornerProbeTask = nil
         layoutTransitionDepth = 0
         fadeInNextShow = false
         
@@ -302,14 +322,14 @@ class WindowHighlightService: ObservableObject {
     // MARK: - Focus Observer
     
     private func setupFocusObserver() {
+        let gen = lifecycleGeneration
         focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            guard let self else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isActive, self.lifecycleGeneration == gen else { return }
                 self.updateHighlight()
                 // Restoring a minimized window from the Dock activates its app before the window
                 // is back on screen, and its deminimize event arrives before we observe that app
@@ -317,7 +337,7 @@ class WindowHighlightService: ObservableObject {
                 self.activationFollowUpTask = Task { @MainActor [weak self] in
                     for delay: UInt64 in [300_000_000, 500_000_000] {
                         try? await Task.sleep(nanoseconds: delay)
-                        guard !Task.isCancelled, let self, self.isActive else { return }
+                        guard !Task.isCancelled, let self, self.isActive, self.lifecycleGeneration == gen else { return }
                         self.updateHighlight()
                     }
                 }
@@ -1032,9 +1052,11 @@ class WindowHighlightService: ObservableObject {
                 hideHighlight(keepObservingApp: true)
             }
             // Move to another window of the app, if any, once the minimize animation is over
+            let gen = lifecycleGeneration
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 600_000_000)
-                self?.updateHighlight()
+                guard let self, self.isActive, self.lifecycleGeneration == gen else { return }
+                self.updateHighlight()
             }
             return
         }
@@ -1048,11 +1070,14 @@ class WindowHighlightService: ObservableObject {
             }
             logger.debug("Window restored from minimized, updating highlight")
             // Let the restore animation finish, then check again in case it ran long
+            let gen = lifecycleGeneration
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 250_000_000)
-                self?.updateHighlight()
+                guard let self, self.isActive, self.lifecycleGeneration == gen else { return }
+                self.updateHighlight()
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                self?.updateHighlight()
+                guard self.isActive, self.lifecycleGeneration == gen else { return }
+                self.updateHighlight()
             }
             return
         }
@@ -1061,10 +1086,11 @@ class WindowHighlightService: ObservableObject {
             // A new window usually takes focus, which is handled above; this covers an app
             // whose first window opens after it became active, with no border shown yet
             guard currentHighlightedWindowID == nil else { return }
+            let gen = lifecycleGeneration
             Task { @MainActor [weak self] in
                 for delay: UInt64 in [100_000_000, 300_000_000] {
                     try? await Task.sleep(nanoseconds: delay)
-                    guard let self, self.isActive, self.currentHighlightedWindowID == nil else { return }
+                    guard let self, self.isActive, self.lifecycleGeneration == gen, self.currentHighlightedWindowID == nil else { return }
                     self.updateHighlight()
                 }
             }
@@ -1217,7 +1243,8 @@ class WindowHighlightService: ObservableObject {
             && !sizeSettable.boolValue
     }
     
-    private func updateHighlight() {
+    func updateHighlight() {
+        guard isActive else { return }
         guard !isInLayoutTransition else { return }
 
         // Stand down while the Desktops Bar carries a window between Spaces so WindowClassifier
@@ -1399,21 +1426,44 @@ class WindowHighlightService: ObservableObject {
         if let cached = cornerShapes[windowID], cached.size.isClose(to: size) { return }
         if let triedSize = unreadableCornerWindows[windowID], triedSize.isClose(to: size) { return }
         
+        scheduleCornerProbe(windowID: windowID, size: size, bundleIdentifier: currentBundleIdentifier)
+    }
+
+    /// Optional test seams for `scheduleCornerProbe` (default to live `WindowCornerProbe.measure` & 250ms delay).
+    var cornerProbeMeasureHandler: ((CGWindowID) async -> WindowCornerShape?)?
+    var cornerProbeDelayNanoseconds: UInt64 = 250_000_000
+
+    func scheduleCornerProbe(windowID: CGWindowID, size: CGSize, bundleIdentifier: String? = nil) {
+        guard isActive else { return }
         cornerProbeTask?.cancel()
-        let bundleIdentifier = currentBundleIdentifier
-        
+        let gen = lifecycleGeneration
+        let delay = cornerProbeDelayNanoseconds
+
         cornerProbeTask = Task { @MainActor [weak self] in
             // Let open/resize animations finish so the capture shows the final shape
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled, let self, !self.isDragging else { return }
-            
-            let shape = await WindowCornerProbe.measure(windowID: windowID)
-            guard !Task.isCancelled else { return }
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.isActive,
+                  self.lifecycleGeneration == gen,
+                  !self.isDragging else {
+                return
+            }
+
+            let shape: WindowCornerShape?
+            if let handler = self.cornerProbeMeasureHandler {
+                shape = await handler(windowID)
+            } else {
+                shape = await WindowCornerProbe.measure(windowID: windowID)
+            }
+            guard !Task.isCancelled, self.isActive, self.lifecycleGeneration == gen else { return }
             self.cornerProbeTask = nil
-            
+
             if self.cornerShapes.count > 200 { self.cornerShapes.removeAll() }
             if self.unreadableCornerWindows.count > 200 { self.unreadableCornerWindows.removeAll() }
-            
+
             guard let shape else {
                 self.unreadableCornerWindows[windowID] = size
                 return

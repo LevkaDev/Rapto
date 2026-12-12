@@ -71,13 +71,32 @@ final class DoubleClickGuard {
     private var retryTimer: Timer?
     /// The mouse up of a hidden mouse down is hidden too, even if the modifier was let go in between
     private var hidingClick = false
+    private(set) var isPaused: Bool = false
+    private var isStarted: Bool = false
 
     deinit {
         context.removeTap()
     }
 
+    /// Temporarily suspends click interception while Rapto is paused, restoring the tap on resume
+    /// only if `start()` had been called previously.
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
+        if paused {
+            retryTimer?.invalidate()
+            retryTimer = nil
+            hidingClick = false
+            context.removeTap()
+            debugLog("DoubleClickGuard", "Paused modifier + double-click interception")
+        } else if isStarted {
+            start()
+        }
+    }
+
     func start() {
-        guard !context.isWatching else { return }
+        isStarted = true
+        guard !isPaused, !context.isWatching else { return }
         context.owner = self
         let events = (1 << CGEventType.leftMouseDown.rawValue) | (1 << CGEventType.leftMouseUp.rawValue)
         guard let tap = CGEvent.tapCreate(
@@ -110,6 +129,10 @@ final class DoubleClickGuard {
     }
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+        if isPaused {
+            hidingClick = false
+            return Unmanaged.passUnretained(event)
+        }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             context.enableTap()
             return Unmanaged.passUnretained(event)

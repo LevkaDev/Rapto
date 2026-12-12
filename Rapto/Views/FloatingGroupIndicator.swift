@@ -334,6 +334,11 @@ class FloatingGroupIndicatorManager {
             debugLog("FloatingIndicator", "⚠️ updateIndicators() - appState is nil!")
             return 
         }
+
+        if appState.isPaused {
+            hideAll()
+            return
+        }
         
         // Indicator windows are .stationary and would float over the Mission Control thumbnails
         if MissionControlWatcher.shared.isOpen {
@@ -369,7 +374,7 @@ class FloatingGroupIndicatorManager {
         // Store (slot, screenID) pairs to know which screen each slot belongs to
         // Drag to Snap groups have no layout slot: their windows are the ones snapped to the zone (memberIDs)
         var allSlotsWithScreen: [(slot: Slot, screenID: String, key: IndicatorKey, memberIDs: Set<CGWindowID>?)] = []
-        for (screenID, screenState) in appState.layoutManager.screenStates {
+        for (screenID, screenState) in appState.layoutManager.screenStates where !appState.isScreenPendingResume(screenID) {
             if screenState.isActive {
                 for slot in screenState.slots {
                     allSlotsWithScreen.append((slot: slot, screenID: screenID, key: makeKey(screenID: screenID, slotID: slot.id), memberIDs: nil))
@@ -521,7 +526,7 @@ class FloatingGroupIndicatorManager {
                     let slotIndex = slot.index
                     let screenIDCopy = screenID
                     DispatchQueue.main.async { [weak self] in
-                        guard let self = self else { return }
+                        guard let self = self, self.appState?.isPaused != true else { return }
                         guard self.indicatorWindows.values.contains(where: { $0 === windowRef }) else { return }
                         self.updateContent(for: windowRef, key: indicatorKey, slotIndex: slotIndex, screenID: screenIDCopy, windows: stableWindows, activeWindowID: activeWindowID)
                         if grewGroup {
@@ -541,7 +546,7 @@ class FloatingGroupIndicatorManager {
                 let slotIndex = slot.index
                 let screenIDCopy = screenID
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self else { return }
+                    guard let self = self, self.appState?.isPaused != true else { return }
                     // Verify this indicator wasn't closed by hideAll()/cleanup before async executed
                     guard self.indicatorWindows.values.contains(where: { $0 === window }) else { return }
                     self.updateContent(for: window, key: indicatorKey, slotIndex: slotIndex, screenID: screenIDCopy, windows: stableWindows, activeWindowID: activeWindowID)
@@ -646,7 +651,7 @@ class FloatingGroupIndicatorManager {
     }
     
     private func activateWindow(_ windowID: CGWindowID, key: IndicatorKey, slotIndex: Int, screenID: String) {
-        guard let appState = appState else { return }
+        guard let appState = appState, !appState.isPaused else { return }
         guard let cached = orderedWindows[key]?.first(where: { $0.windowID == windowID }) else { return }
         let window = appState.windowManager.refreshWindowInfo(for: windowID) ?? cached
         
@@ -676,15 +681,26 @@ class FloatingGroupIndicatorManager {
         NotificationCenter.default.post(name: .raptoTourDidCycleGroup, object: nil)
         updateIndicators()
         // The window server may report the new z-order with a delay
+        let capturedPauseGen = appState.pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.updateIndicators()
+            guard let self,
+                  let appState = self.appState,
+                  !appState.isPaused,
+                  appState.pauseGeneration == capturedPauseGen else { return }
+            self.updateIndicators()
         }
     }
     
     // MARK: - Workaround: a locked 1Password keeps the focus
     // Its lock screen turns on secure input, and then macOS ignores the request to make another app frontmost.
     private func activateAppIfStillBehind(_ window: WindowInfo) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+        guard let appState, !appState.isPaused else { return }
+        let capturedPauseGen = appState.pauseGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self,
+                  let appState = self.appState,
+                  !appState.isPaused,
+                  appState.pauseGeneration == capturedPauseGen else { return }
             let front = NSWorkspace.shared.frontmostApplication
             guard front?.processIdentifier != window.ownerPID,
                   let target = NSRunningApplication(processIdentifier: window.ownerPID) else { return }
@@ -727,6 +743,10 @@ class FloatingGroupIndicatorManager {
     
     /// Send a dragged-aside indicator home once the cursor has stayed away from its home area for a while
     private func checkDisplacedIndicators() {
+        if appState?.isPaused == true {
+            hideAll()
+            return
+        }
         let mouse = NSEvent.mouseLocation
         let now = Date()
         

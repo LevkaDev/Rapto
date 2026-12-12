@@ -25,6 +25,7 @@
 - Unfloating a window now checks whether its old slot, layout, desktop, or mode has changed so another window that moved into that slot is never pushed out of your layout.
 - Floating windows stay floating when you switch layouts, restore layouts, change modes, or open Workspaces automatically; picking a floating window yourself in the Manual layout overlay cleanly unfloats it and places it into the chosen zone.
 - Floating windows no longer steal keyboard focus from the app you just switched to when Rapto raises them in the background.
+- Pausing Rapto now stops all window actions—including in-progress window moves and resizes, menus, the Desktops Bar, shortcuts, Window Flow, Focus Mode, floating windows, onboarding arrange buttons, Settings import, the `rapto` command, `rapto://` links, and AppleScript—while keeping Settings, status checks, settings export, and Resume available, and cleanly applies any gap, ignored-app, Focus Mode, or display changes once you resume.
 
 ---
 
