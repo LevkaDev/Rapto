@@ -77,6 +77,8 @@ class AutoTilingService: ObservableObject {
 
     /// Visible area (CG coordinates) each screen's slots were laid out for
     private var slotsVisibleFrame: [String: CGRect] = [:]
+    /// Gap settings each screen's slots were laid out with
+    private var slotsGaps: [String: ScreenManager.GapSettings] = [:]
     
     private let redistributeDebounceDelay: TimeInterval = 0.15
     
@@ -123,6 +125,8 @@ class AutoTilingService: ObservableObject {
     /// The layout a window floated out of, by slot index
     private struct FloatedLayout {
         let templateID: UUID
+        let visibleFrame: CGRect
+        let gaps: ScreenManager.GapSettings
         let slots: [(frame: CGRect, windowIDs: [CGWindowID])]
     }
     private var floatedLayouts: [CGWindowID: FloatedLayout] = [:]
@@ -197,6 +201,10 @@ class AutoTilingService: ObservableObject {
             // Update known windows cache ONLY for this screen (not all screens)
             // This prevents overwriting other screens' caches and breaking their removal detection
             updateKnownWindowsForScreen(screenID, savedSpaceID: savedSpaceID)
+            if let screen = screenManager.screen(for: screenID) {
+                slotsVisibleFrame[screenID] = screenManager.visibleCGFrame(for: screen)
+                slotsGaps[screenID] = screenManager.currentGaps
+            }
         }
     }
     
@@ -238,6 +246,7 @@ class AutoTilingService: ObservableObject {
         knownWindowIDsPerScreen.removeAll()
         redistributionsAfterSpaceChange.removeAll()
         slotsVisibleFrame.removeAll()
+        slotsGaps.removeAll()
         activeScreens.removeAll()
         managedWindowCount = 0
         isActive = false
@@ -253,6 +262,7 @@ class AutoTilingService: ObservableObject {
         knownWindowIDsPerScreen.removeValue(forKey: screenID)
         redistributionsAfterSpaceChange.removeValue(forKey: screenID)
         slotsVisibleFrame.removeValue(forKey: screenID)
+        slotsGaps.removeValue(forKey: screenID)
         redistributeWorkItems[screenID]?.cancel()
         redistributeWorkItems.removeValue(forKey: screenID)
         layoutManager?.clearLayout(forScreenID: screenID)
@@ -275,6 +285,33 @@ class AutoTilingService: ObservableObject {
     func redistributeNow(forScreenID screenID: String) {
         redistributeWindows(forScreenID: screenID)
     }
+
+    /// Reapplies updated gap settings on an Auto-tiling screen while preserving custom slot proportions.
+    func reapplyGaps(forScreenID screenID: String, from previousGaps: ScreenManager.GapSettings) {
+        if slotsGaps[screenID] == nil {
+            slotsGaps[screenID] = previousGaps
+        }
+        redistributeWindows(forScreenID: screenID)
+    }
+
+    /// Clears cached references to a deleted custom template. Returns active screen IDs
+    /// that were using that template so callers can retile them immediately.
+    @discardableResult
+    func handleDeletedTemplate(id deletedID: UUID) -> [String] {
+        let canonical = PredefinedTemplates.canonicalID(for: deletedID)
+        if let activeTemplate, PredefinedTemplates.canonicalID(for: activeTemplate.id) == canonical {
+            self.activeTemplate = nil
+        }
+        var affectedScreens: [String] = []
+        for (screenID, template) in screenTemplates where PredefinedTemplates.canonicalID(for: template.id) == canonical {
+            affectedScreens.append(screenID)
+        }
+        for screenID in affectedScreens {
+            screenTemplates.removeValue(forKey: screenID)
+        }
+        floatedLayouts = floatedLayouts.filter { PredefinedTemplates.canonicalID(for: $0.value.templateID) != canonical }
+        return affectedScreens.filter { activeScreens.contains($0) }
+    }
     
     /// Forget a window that left the layout (floated), so its slot stays empty instead of
     /// being read as a closed window and collapsed
@@ -288,9 +325,12 @@ class AutoTilingService: ObservableObject {
     func rememberLayout(beforeFloating windowID: CGWindowID, forScreenID screenID: String) {
         guard activeScreens.contains(screenID),
               let state = layoutManager?.state(forScreenID: screenID),
-              let template = state.template else { return }
+              let template = state.template,
+              let screen = screenManager.screen(for: screenID) else { return }
+        let visible = slotsVisibleFrame[screenID] ?? screenManager.visibleCGFrame(for: screen)
+        let gaps = slotsGaps[screenID] ?? screenManager.currentGaps
         let slots = state.slots.sorted { $0.index < $1.index }.map { (frame: $0.frame, windowIDs: $0.windows.map(\.windowID)) }
-        floatedLayouts[windowID] = FloatedLayout(templateID: template.id, slots: slots)
+        floatedLayouts[windowID] = FloatedLayout(templateID: template.id, visibleFrame: visible, gaps: gaps, slots: slots)
     }
 
     /// The remaining windows take the floating window's place right away
@@ -974,8 +1014,8 @@ class AutoTilingService: ObservableObject {
         
         logger.debug("Screen \(screenID): \(screenWindowCount) visible windows, current template has \(currentSlotCount) slots")
         
-        if let newTemplate = selectTemplate(for: screenWindowCount),
-           newTemplate.zones.count != currentSlotCount {
+        if let newTemplate = selectTemplate(for: screenWindowCount, forScreenID: screenID),
+           newTemplate.id != currentState.template?.id || newTemplate.zones.count != currentSlotCount {
             logger.debug("Template change needed (\(currentSlotCount) -> \(newTemplate.zones.count) slots), preserving positions")
             redistributeWindowsPreservingPositions(
                 forScreenID: screenID,
@@ -995,7 +1035,7 @@ class AutoTilingService: ObservableObject {
             // This ensures windows spread evenly when closing windows
             if emptySlotCount > 0 && groupCount == 0 && screenWindowCount > 0 {
                 logger.debug("Empty slots (\(emptySlotCount)) with no groups - triggering full redistribution")
-                if let template = selectTemplate(for: screenWindowCount) {
+                if let template = selectTemplate(for: screenWindowCount, forScreenID: screenID) {
                     redistributeWindowsPreservingPositions(
                         forScreenID: screenID,
                         newTemplate: template,
@@ -1124,6 +1164,7 @@ class AutoTilingService: ObservableObject {
         
         layoutManager.setLayoutWithSlots(template: newTemplate, slots: newSlots, forScreenID: screenID)
         slotsVisibleFrame[screenID] = screenManager.visibleCGFrame(for: screen)
+        slotsGaps[screenID] = screenManager.currentGaps
         screenTemplates[screenID] = newTemplate
         activeTemplate = newTemplate
         
@@ -1293,11 +1334,11 @@ class AutoTilingService: ObservableObject {
         managedWindowCount = totalManaged + eligibleWindows.count
         
         let maxWindows = getMaxWindowsForScreen?(screenID) ?? preferences.maxWindows
-        let effectiveWindowCount = min(eligibleWindows.count, maxWindows)
+        let effectiveWindowCount = preferences.effectiveWindowCount(for: eligibleWindows.count, maxWindows: maxWindows)
         
         debugLog("AutoTiling", " maxWindows=\(maxWindows), eligibleCount=\(eligibleWindows.count), effectiveCount=\(effectiveWindowCount)")
         
-        guard let template = selectTemplate(for: effectiveWindowCount) else {
+        guard let template = selectTemplate(for: eligibleWindows.count, forScreenID: screenID) else {
             logger.warning("No template found for \(effectiveWindowCount) windows")
             layoutManager.setMode(.idle)
             return
@@ -1331,8 +1372,17 @@ class AutoTilingService: ObservableObject {
            floated.slots.count == sortedZones.count,
            Set(floated.slots.flatMap(\.windowIDs)) == Set(eligibleWindows.map(\.windowID)) {
             let eligibleByID = Dictionary(eligibleWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+            let currentVisible = screenManager.visibleCGFrame(for: screen)
             slotWindowAssignments = floated.slots.map { $0.windowIDs.compactMap { eligibleByID[$0] } }
-            layoutFrames = floated.slots.map(\.frame)
+            layoutFrames = floated.slots.map {
+                screenManager.rescale(
+                    $0.frame,
+                    from: floated.visibleFrame,
+                    to: currentVisible,
+                    fromGaps: floated.gaps,
+                    toGaps: screenManager.currentGaps
+                )
+            }
             debugLog("AutoTiling", " Floating window is back to the same windows: restoring the layout it left")
         } else if let spaceID = savedSpaceID,
            let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: spaceID, screenID: screenID),
@@ -1430,6 +1480,7 @@ class AutoTilingService: ObservableObject {
 
         layoutManager.setLayoutWithSlots(template: template, slots: newSlots, forScreenID: screenID)
         slotsVisibleFrame[screenID] = screenManager.visibleCGFrame(for: screen)
+        slotsGaps[screenID] = screenManager.currentGaps
         
         // Batch-lookup ALL AXUIElements BEFORE moving any windows
         // This prevents position-based matching errors when windows move during redistribute.
@@ -1574,8 +1625,9 @@ class AutoTilingService: ObservableObject {
     }
 
     /// Frames to lay out with. While the layout and the number of windows stay the same, the slots keep
-    /// the sizes the user gave them; any change of the window count brings back the template's sizes
-    private func slotFrames(
+    /// the proportions the user gave them while updating for any visible-area or gap changes; any change
+    /// of the window count brings back the template's sizes.
+    func slotFrames(
         for template: GridTemplate,
         sortedZones: [Zone],
         windowCount: Int,
@@ -1590,8 +1642,18 @@ class AutoTilingService: ObservableObject {
               state.managedWindowIDs.count == windowCount else { return defaults }
         let visible = screenManager.visibleCGFrame(for: screen)
         let laidOutFor = slotsVisibleFrame[screenID] ?? visible
-        debugLog("AutoTiling", " Same layout and \(windowCount) window(s): keeping the current slot sizes")
-        return state.slots.sorted { $0.index < $1.index }.map { screenManager.rescale($0.frame, from: laidOutFor, to: visible) }
+        let laidOutGaps = slotsGaps[screenID] ?? screenManager.currentGaps
+        let currentGaps = screenManager.currentGaps
+        debugLog("AutoTiling", " Same layout and \(windowCount) window(s): keeping the current slot proportions (gaps \(laidOutGaps.windowGap)/\(laidOutGaps.screenEdgeGap) -> \(currentGaps.windowGap)/\(currentGaps.screenEdgeGap))")
+        return state.slots.sorted { $0.index < $1.index }.map {
+            screenManager.rescale(
+                $0.frame,
+                from: laidOutFor,
+                to: visible,
+                fromGaps: laidOutGaps,
+                toGaps: currentGaps
+            )
+        }
     }
 
     /// Each slot's windows go to the nearest slot of the new layout, so a layout change only resizes them.
@@ -1691,13 +1753,32 @@ class AutoTilingService: ObservableObject {
 
     // MARK: - Dynamic Template Selection
     
-    private func selectTemplate(for windowCount: Int) -> GridTemplate? {
-        guard let templateID = preferences.templateID(for: windowCount) else {
-            return activeTemplate ?? allTemplates.first
+    /// Clamps `windowCount` to the active `maxWindows` limit (global or per-screen) and resolves
+    /// the template for that effective count. If the stored preference points to a deleted custom
+    /// template (or is missing), falls back to the built-in default for that exact window count
+    /// instead of returning `nil` or reusing an unrelated `activeTemplate`.
+    func selectTemplate(for windowCount: Int, forScreenID screenID: String? = nil) -> GridTemplate? {
+        let maxWindows = screenID.flatMap { getMaxWindowsForScreen?($0) } ?? preferences.maxWindows
+        let effectiveCount = preferences.effectiveWindowCount(for: windowCount, maxWindows: maxWindows)
+        guard effectiveCount > 0 else { return nil }
+
+        let pool = allTemplates.isEmpty ? PredefinedTemplates.all : allTemplates
+        if let templateID = preferences.templateID(for: effectiveCount) {
+            let canonical = PredefinedTemplates.canonicalID(for: templateID)
+            if let found = pool.first(where: { $0.id == canonical }) {
+                return found
+            }
         }
-        
-        let canonical = PredefinedTemplates.canonicalID(for: templateID)
-        return allTemplates.first { $0.id == canonical } ?? activeTemplate
+
+        if let defaultID = AutoTilingPreferences.default.templateID(for: effectiveCount) {
+            let canonicalDefault = PredefinedTemplates.canonicalID(for: defaultID)
+            if let builtIn = pool.first(where: { $0.id == canonicalDefault })
+                ?? PredefinedTemplates.all.first(where: { $0.id == canonicalDefault }) {
+                return builtIn
+            }
+        }
+
+        return pool.first
     }
     
     // MARK: - Smart Window Assignment

@@ -599,21 +599,27 @@ extension AppState {
     // MARK: - Gap Settings Methods
     
     func setWindowGap(_ gap: CGFloat) {
+        let previousGaps = screenManager.currentGaps
         windowGap = gap
         screenManager.windowGap = gap
-        UserDefaults.standard.set(gap, forKey: "windowGap")
+        if startsServices {
+            UserDefaults.standard.set(gap, forKey: "windowGap")
+        }
         logger.info("Window gap set to \(gap)px")
         
-        reapplyLayoutWithNewGaps()
+        reapplyLayoutWithNewGaps(previousGaps: previousGaps)
     }
     
     func setScreenEdgeGap(_ gap: CGFloat) {
+        let previousGaps = screenManager.currentGaps
         screenEdgeGap = gap
         screenManager.screenEdgeGap = gap
-        UserDefaults.standard.set(gap, forKey: "screenEdgeGap")
+        if startsServices {
+            UserDefaults.standard.set(gap, forKey: "screenEdgeGap")
+        }
         logger.info("Screen edge gap set to \(gap)px")
         
-        reapplyLayoutWithNewGaps()
+        reapplyLayoutWithNewGaps(previousGaps: previousGaps)
     }
     
     nonisolated struct GapReapplyPlan: Equatable {
@@ -641,7 +647,7 @@ extension AppState {
         return GapReapplyPlan(manualScreens: manual, autoTilingScreens: autoTiling, dragSnapScreens: dragSnap)
     }
 
-    private func reapplyLayoutWithNewGaps() {
+    private func reapplyLayoutWithNewGaps(previousGaps: ScreenManager.GapSettings) {
         let screenModes = screenManager.allScreens().map { screen in
             (screenID: screenManager.identifier(for: screen), mode: mode(for: screen))
         }
@@ -650,7 +656,7 @@ extension AppState {
         if !plan.manualScreens.isEmpty, let snapBackService = snapBackService {
             if snapBackService.hasActiveLayout {
                 logger.info("Reapplying manual layout with new gaps (snapBack=\(self.snapBackEnabled))")
-                snapBackService.reapplyLayout(excludingScreenIDs: Set(plan.autoTilingScreens))
+                snapBackService.reapplyLayout(forScreenIDs: Set(plan.manualScreens))
             } else {
                 logger.debug("No active layout to reapply in manual mode")
             }
@@ -659,7 +665,7 @@ extension AppState {
         if !plan.autoTilingScreens.isEmpty, let autoTilingService = autoTilingService {
             logger.info("Redistributing auto-tiling layout with new gaps")
             for screenID in plan.autoTilingScreens {
-                autoTilingService.redistributeNow(forScreenID: screenID)
+                autoTilingService.reapplyGaps(forScreenID: screenID, from: previousGaps)
             }
         }
 
@@ -755,13 +761,32 @@ extension AppState {
     }
     
     func deleteCustomTemplate(_ template: GridTemplate) {
-        customTemplates = customTemplateStorage.deleteTemplate(withID: template.id, from: customTemplates)
+        if startsServices {
+            customTemplates = customTemplateStorage.deleteTemplate(withID: template.id, from: customTemplates)
+        } else {
+            customTemplates.removeAll { $0.id == template.id }
+        }
         // Its shortcut would stay taken with no row in Settings to clear it
         if hotkey(for: template) != nil {
             removeHotkey(from: template)
         }
         if dragSnapPickerTemplateIDs.remove(template.id) != nil {
             saveDragSnapPickerTemplates()
+        }
+        if selectedTemplate?.id == template.id {
+            selectedTemplate = nil
+        }
+        if defaultTemplateForNewSpaces == template.id {
+            defaultTemplateForNewSpaces = nil
+        }
+        let affectedAutoScreens = autoTilingService?.handleDeletedTemplate(id: template.id) ?? []
+        let cleanedAutoPrefs = autoTilingPreferences.replacingDeletedTemplate(template.id)
+        if cleanedAutoPrefs != autoTilingPreferences {
+            autoTilingPreferences = cleanedAutoPrefs
+        } else if !affectedAutoScreens.isEmpty {
+            for screenID in affectedAutoScreens {
+                autoTilingService?.redistributeNow(forScreenID: screenID)
+            }
         }
         logger.info("Deleted custom template '\(template.name)'")
     }
@@ -864,7 +889,9 @@ extension AppState {
     }
 
     private func saveDragSnapPickerTemplates() {
-        UserDefaults.standard.set(dragSnapPickerTemplateIDs.map(\.uuidString).sorted(), forKey: Self.dragSnapPickerTemplatesKey)
+        if startsServices {
+            UserDefaults.standard.set(dragSnapPickerTemplateIDs.map(\.uuidString).sorted(), forKey: Self.dragSnapPickerTemplatesKey)
+        }
         logger.info("Custom layouts pinned to Drag to Snap bar: \(self.dragSnapPickerTemplateIDs.count)")
     }
 

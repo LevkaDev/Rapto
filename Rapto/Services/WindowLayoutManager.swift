@@ -1142,13 +1142,16 @@ class WindowLayoutManager: ObservableObject {
         slotUpdated.send((index, screenState.slots[index]))
     }
     
-    func recalculateAllFrames() {
-        // Recalculate for all active screens; this also updates `state` for the active screen
-        for screenID in screensWithActiveLayouts {
+    func recalculateFrames(forScreenIDs screenIDs: [String]) {
+        for screenID in screenIDs {
             recalculateFrames(forScreenID: screenID)
         }
-        
         framesRecalculated.send()
+    }
+
+    func recalculateAllFrames() {
+        // Recalculate for all active screens; this also updates `state` for the active screen
+        recalculateFrames(forScreenIDs: screensWithActiveLayouts)
     }
     
     /// Moves a screen's slot frames to where they belong after its visible area changed.
