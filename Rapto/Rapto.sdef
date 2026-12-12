@@ -15,7 +15,7 @@
             <cocoa class="RaptoDesktopInfoCommand"/>
             <result type="text" description="JSON object with mode, display, currentLayoutID, modes and layouts."/>
         </command>
-        <command name="apply layout" code="RptoApLy" description="Arrange the windows of the current desktop into a layout (Manual), or make it the layout for ⌥ while dragging (Drag to Snap).">
+        <command name="apply layout" code="RptoApLy" description="In Manual mode, arrange windows on the current desktop immediately. In Drag to Snap, set the layout for future drags. Hold ⌥ Option while dragging to move a window freely.">
             <cocoa class="RaptoApplyLayoutCommand"/>
             <direct-parameter type="text" description="The layout id from desktop info."/>
             <result type="boolean" description="False when the layout doesn't exist or the desktop's mode doesn't use layouts."/>
