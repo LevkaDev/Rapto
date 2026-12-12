@@ -223,9 +223,7 @@ extension AppState {
             submenu.addItem(.separator())
             for workspace in workspaces {
                 submenu.addItem(SpaceBarMenuItem(title: workspace.name) { [weak self] in
-                    self?.spaceBarController.perform(on: space.id, displayID: displayID) {
-                        self?.requestOpenWorkspace(workspace, displayID: displayID)
-                    }
+                    self?.requestOpenWorkspaceOnDesktop(workspace, space: space, displayID: displayID)
                 })
             }
             let newDesktop = NSMenu()

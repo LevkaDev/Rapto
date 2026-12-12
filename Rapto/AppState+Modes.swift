@@ -22,6 +22,10 @@ extension AppState {
     /// Suspends or resumes all active window-management services without altering saved modes or layouts.
     func handlePauseStateChanged() {
         if isPaused {
+            cancelPendingWorkspaceOpen(reason: "paused")
+        }
+        guard startsServices else { return }
+        if isPaused {
             for screen in screenManager.allScreens() {
                 let screenID = screenManager.identifier(for: screen)
                 if layoutManager.state(forScreenID: screenID).isActive {

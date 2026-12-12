@@ -45,6 +45,741 @@ struct Workspace: Codable, Identifiable, Equatable {
     }
 }
 
+nonisolated struct WorkspaceOpenTarget: Equatable, Sendable {
+    let screenID: String
+    let displayID: String
+    var spaceID: String
+    let expectsManualMode: Bool
+    var expectedMode: TilingMode? = nil
+    /// Locked after `placeWorkspace` so switching layouts inside Manual cancels the 1.0s settle reapply.
+    var expectedTemplateID: UUID? = nil
+}
+
+nonisolated struct PendingWorkspaceOpen: Equatable, Sendable {
+    let generation: UInt64
+    let workspaceID: UUID
+    var targets: [WorkspaceOpenTarget]
+    /// Displays currently being switched or created by Workspace preparation itself.
+    /// Desktop or mode changes on any targeted display outside this set cancel the open immediately.
+    var preparingDisplayIDs: Set<String> = []
+    /// True when macOS "Displays have separate Spaces" is turned off so all displays share one desktop.
+    var sharesSingleDesktop: Bool = false
+}
+
+@MainActor
+enum WorkspaceOpenGuard {
+    nonisolated struct LiveScreenState: Equatable, Sendable {
+        let screenID: String
+        let displayID: String
+        /// Authoritative Space ID for this specific display (`nil` if Spaces query omitted this display).
+        let spaceID: String?
+        let mode: TilingMode
+        /// Currently active Manual/Auto layout template ID on this screen, when available.
+        let activeTemplateID: UUID?
+
+        init(
+            screenID: String,
+            displayID: String,
+            spaceID: String?,
+            mode: TilingMode,
+            activeTemplateID: UUID? = nil
+        ) {
+            self.screenID = screenID
+            self.displayID = displayID
+            self.spaceID = spaceID
+            self.mode = mode
+            self.activeTemplateID = activeTemplateID
+        }
+    }
+
+    nonisolated enum Decision: Equatable, Sendable {
+        case proceed
+        case cancel(reason: String)
+    }
+
+    static func evaluate(
+        generation: UInt64,
+        currentGeneration: UInt64,
+        isPaused: Bool,
+        isUserSessionActive: Bool,
+        syncResult: SpaceManager.SyncResult = .unchanged,
+        targets: [WorkspaceOpenTarget],
+        liveScreens: [LiveScreenState],
+        preparingDisplayIDs: Set<String> = []
+    ) -> Decision {
+        guard generation == currentGeneration else {
+            return .cancel(reason: "superseded")
+        }
+        guard !isPaused else {
+            return .cancel(reason: "paused")
+        }
+        guard isUserSessionActive else {
+            return .cancel(reason: "session inactive")
+        }
+        guard syncResult != .unavailable else {
+            return .cancel(reason: "desktop state unavailable")
+        }
+        guard !targets.isEmpty else {
+            return .cancel(reason: "no targets")
+        }
+        for target in targets {
+            guard let live = liveScreens.first(where: { $0.screenID == target.screenID }) else {
+                return .cancel(reason: "display \(target.screenID) disconnected")
+            }
+            if preparingDisplayIDs.contains(target.displayID) {
+                continue
+            }
+            guard let liveSpaceID = live.spaceID else {
+                return .cancel(reason: "desktop unavailable for \(target.screenID)")
+            }
+            guard liveSpaceID == target.spaceID else {
+                return .cancel(reason: "desktop changed on \(target.screenID) (\(target.spaceID) -> \(liveSpaceID))")
+            }
+            if let expectedMode = target.expectedMode {
+                guard live.mode == expectedMode else {
+                    return .cancel(reason: "mode changed on \(target.screenID) (\(expectedMode.rawValue) -> \(live.mode.rawValue))")
+                }
+            }
+            if let expectedTemplateID = target.expectedTemplateID {
+                guard live.activeTemplateID == expectedTemplateID else {
+                    return .cancel(reason: "layout changed on \(target.screenID)")
+                }
+            }
+        }
+        return .proceed
+    }
+
+    /// Validates that non-switched target screens captured before a Desktops Bar menu switch
+    /// stayed connected on the same authoritative desktop and mode once the switch completed.
+    static func validateLockedTargets(
+        _ lockedTargets: [WorkspaceOpenTarget],
+        liveScreens: [LiveScreenState]
+    ) -> Bool {
+        for target in lockedTargets {
+            guard let live = liveScreens.first(where: { $0.screenID == target.screenID }),
+                  let liveSpaceID = live.spaceID,
+                  liveSpaceID == target.spaceID else {
+                return false
+            }
+            if let expectedMode = target.expectedMode, live.mode != expectedMode {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Rebinds only displays that just completed preparation (`switchedDisplayIDs`) to their
+    /// confirmed authoritative `spaceID` (verifying `expectedLandedSpaceKey` when known) and locks
+    /// their live mode, while verifying every non-switched target stayed on its original screen,
+    /// desktop, and mode.
+    static func rebindPreparedTargets(
+        _ targets: [WorkspaceOpenTarget],
+        switchedDisplayIDs: Set<String>,
+        expectedLandedSpaceKey: String? = nil,
+        liveScreens: [LiveScreenState]
+    ) -> [WorkspaceOpenTarget]? {
+        var updated: [WorkspaceOpenTarget] = []
+        updated.reserveCapacity(targets.count)
+        for target in targets {
+            guard let live = liveScreens.first(where: { $0.screenID == target.screenID }),
+                  let liveSpaceID = live.spaceID else {
+                return nil
+            }
+            var rebound = target
+            if switchedDisplayIDs.contains(target.displayID) {
+                if let expectedLandedSpaceKey, liveSpaceID != expectedLandedSpaceKey {
+                    return nil
+                }
+                rebound.spaceID = liveSpaceID
+                rebound.expectedMode = live.mode
+            } else {
+                guard liveSpaceID == target.spaceID else { return nil }
+                if let expectedMode = target.expectedMode, live.mode != expectedMode {
+                    return nil
+                }
+            }
+            updated.append(rebound)
+        }
+        return updated
+    }
+
+    static func shouldCancel(
+        pending: PendingWorkspaceOpen,
+        onDisplaySpaceChange displayID: String,
+        newSpaceID: String
+    ) -> Bool {
+        if pending.sharesSingleDesktop {
+            guard pending.preparingDisplayIDs.isEmpty else { return false }
+            return pending.targets.contains { $0.spaceID != newSpaceID }
+        }
+        return pending.targets.contains {
+            $0.displayID == displayID
+                && !pending.preparingDisplayIDs.contains(displayID)
+                && $0.spaceID != newSpaceID
+        }
+    }
+
+    static func shouldCancel(
+        pending: PendingWorkspaceOpen,
+        onModeChangeForScreenID screenID: String,
+        newMode: TilingMode
+    ) -> Bool {
+        pending.targets.contains { target in
+            guard target.screenID == screenID,
+                  !pending.preparingDisplayIDs.contains(target.displayID) else {
+                return false
+            }
+            if let expectedMode = target.expectedMode {
+                return expectedMode != newMode
+            }
+            return false
+        }
+    }
+
+    /// Restricts polling candidates so an unrelated app window revealed on a non-target display
+    /// during preparation or polling is never pulled onto a target display or recorded in `WorkspaceSession.windowIDs`.
+    static func eligibleWindowsForPlacement(
+        _ windows: [WindowInfo],
+        targetScreenIDs: Set<String>,
+        initialMatchedWindowIDs: Set<CGWindowID>,
+        initialVisibleWindowIDs: Set<CGWindowID>,
+        launchedAppKeys: Set<String>,
+        screenIDForWindow: (WindowInfo) -> String,
+        appKeyForWindow: (WindowInfo) -> String
+    ) -> [WindowInfo] {
+        windows.filter { window in
+            if targetScreenIDs.contains(screenIDForWindow(window)) {
+                return true
+            }
+            if initialMatchedWindowIDs.contains(window.windowID) {
+                return true
+            }
+            return launchedAppKeys.contains(appKeyForWindow(window))
+                && !initialVisibleWindowIDs.contains(window.windowID)
+        }
+    }
+
+    /// Restricts the 1s post-launch settle pass to fresh windows that are still alive on the
+    /// same target display where they were placed (never yanking back a window the user dragged away).
+    static func eligibleWindowsForPostLaunchSettle(
+        _ placedFresh: [(window: WindowInfo, frame: CGRect, screenID: String)],
+        liveWindows: [WindowInfo],
+        screenIDForWindow: (WindowInfo) -> String
+    ) -> [(window: WindowInfo, frame: CGRect, screenID: String)] {
+        let liveByID = Dictionary(liveWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        return placedFresh.filter { item in
+            guard let live = liveByID[item.window.windowID] else { return false }
+            return screenIDForWindow(live) == item.screenID
+        }
+    }
+
+    /// Matches windows to workspace slots, preserving initially matched window IDs per slot so a second
+    /// window of the same app appearing during polling cannot replace the original.
+    static func matchWindowsBySlot(
+        parts: [Workspace.Screen],
+        targets: [WorkspaceOpenTarget],
+        windows: [WindowInfo],
+        pinnedWindowIDs: [[[CGWindowID?]]]? = nil,
+        screenIDForWindow: (WindowInfo) -> String,
+        appKeyForWindow: (WindowInfo) -> String
+    ) -> [[[WindowInfo?]]] {
+        let windowsByID = Dictionary(windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        var used = Set<CGWindowID>()
+        var resolved: [[[WindowInfo?]]] = parts.map { part in
+            part.slots.map { slot in Array(repeating: nil, count: slot.apps.count) }
+        }
+
+        // Pass 1: reserve still-alive pinned windows in their original slots first.
+        if let pinnedWindowIDs {
+            for (targetIndex, part) in parts.enumerated()
+            where targetIndex < targets.count && targetIndex < pinnedWindowIDs.count {
+                for (slotIndex, slot) in part.slots.enumerated()
+                where slotIndex < pinnedWindowIDs[targetIndex].count {
+                    for (appIndex, app) in slot.apps.enumerated()
+                    where appIndex < pinnedWindowIDs[targetIndex][slotIndex].count {
+                        guard let pinnedID = pinnedWindowIDs[targetIndex][slotIndex][appIndex],
+                              !used.contains(pinnedID),
+                              let window = windowsByID[pinnedID],
+                              appKeyForWindow(window) == app.key else { continue }
+                        used.insert(pinnedID)
+                        resolved[targetIndex][slotIndex][appIndex] = window
+                    }
+                }
+            }
+        }
+
+        // Pass 2: fill only slots that were NOT already pinned to a concrete window (a pinned window
+        // that disappeared — e.g. minimized or closed during polling — is never replaced by another window).
+        for (targetIndex, (part, target)) in zip(parts, targets).enumerated() {
+            for (slotIndex, slot) in part.slots.enumerated() {
+                for (appIndex, app) in slot.apps.enumerated() where resolved[targetIndex][slotIndex][appIndex] == nil {
+                    if let pinnedWindowIDs,
+                       targetIndex < pinnedWindowIDs.count,
+                       slotIndex < pinnedWindowIDs[targetIndex].count,
+                       appIndex < pinnedWindowIDs[targetIndex][slotIndex].count,
+                       pinnedWindowIDs[targetIndex][slotIndex][appIndex] != nil {
+                        continue
+                    }
+                    let candidates = windows.filter { !used.contains($0.windowID) && appKeyForWindow($0) == app.key }
+                    let window = candidates.first { screenIDForWindow($0) == target.screenID }
+                        ?? candidates.first
+                    if let window {
+                        used.insert(window.windowID)
+                        resolved[targetIndex][slotIndex][appIndex] = window
+                    }
+                }
+            }
+        }
+
+        return resolved
+    }
+
+    /// Matches windows to workspace slots, preferring windows already on each target's display.
+    static func matchWindows(
+        parts: [Workspace.Screen],
+        targets: [WorkspaceOpenTarget],
+        windows: [WindowInfo],
+        pinnedWindowIDs: [[[CGWindowID?]]]? = nil,
+        screenIDForWindow: (WindowInfo) -> String,
+        appKeyForWindow: (WindowInfo) -> String
+    ) -> [[[WindowInfo]]] {
+        matchWindowsBySlot(
+            parts: parts,
+            targets: targets,
+            windows: windows,
+            pinnedWindowIDs: pinnedWindowIDs,
+            screenIDForWindow: screenIDForWindow,
+            appKeyForWindow: appKeyForWindow
+        ).map { targetSlots in
+            targetSlots.map { slotMatches in slotMatches.compactMap { $0 } }
+        }
+    }
+}
+
+@MainActor
+struct WorkspaceOpenEnvironment {
+    var currentGeneration: () -> UInt64
+    var bumpGeneration: () -> Void
+    var getPending: () -> PendingWorkspaceOpen?
+    var setPending: (PendingWorkspaceOpen?) -> Void
+    var allocateNavigationHandle: () -> SpaceBarNavigationHandle
+    var getNavigationHandle: () -> SpaceBarNavigationHandle?
+    var setNavigationHandle: (SpaceBarNavigationHandle?) -> Void
+    var cancelDesktopNavigation: (SpaceBarNavigationHandle) -> Void
+    var isPaused: () -> Bool
+    var isUserSessionActive: () -> Bool
+    var syncSpaces: () -> SpaceManager.SyncResult
+    var liveScreens: () -> [WorkspaceOpenGuard.LiveScreenState]
+    var switchDisplayToDesktop: (
+        _ displayID: String,
+        _ emptyDesktop: UInt64?,
+        _ handle: SpaceBarNavigationHandle,
+        _ completion: @escaping (SpaceBarNavigationOutcome) -> Void
+    ) -> Void
+    var setModeToManual: (_ screenID: String) -> Bool
+    var enumerateWindows: () -> [WindowInfo]
+    var screenIDForWindow: (WindowInfo) -> String
+    var appKeyForWindow: (WindowInfo) -> String
+    var launchMissingApps: (_ targets: [WorkspaceOpenTarget], _ parts: [Workspace.Screen], _ matched: [[[WindowInfo]]]) -> Set<String>
+    var placeWorkspace: (_ targets: [WorkspaceOpenTarget], _ parts: [Workspace.Screen], _ matched: [[[WindowInfo]]]) -> [(window: WindowInfo, frame: CGRect, screenID: String)]
+    var recordSessionWindowIDs: (_ workspaceID: UUID, _ windowIDs: Set<CGWindowID>) -> Void
+    var reapplyWindowFrame: (_ window: WindowInfo, _ frame: CGRect) -> Void
+    var schedule: (_ delay: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Void
+    var now: () -> Date
+}
+
+@MainActor
+enum WorkspaceOpenCoordinator {
+
+    static func run(
+        workspace: Workspace,
+        parts: [Workspace.Screen],
+        initialTargets: [WorkspaceOpenTarget],
+        separatelyOn displays: [(displayID: String, emptyDesktop: UInt64?)],
+        sharesSingleDesktop: Bool = false,
+        baselineWindows: [WindowInfo]? = nil,
+        generation: UInt64,
+        env: WorkspaceOpenEnvironment
+    ) {
+        guard parts.count == initialTargets.count, !initialTargets.isEmpty else { return }
+        let targetScreenIDs = Set(initialTargets.map(\.screenID))
+        let prePrepWindows = baselineWindows ?? env.enumerateWindows()
+        let prePrepVisibleWindowIDs = Set(prePrepWindows.map(\.windowID))
+        let allowedNonTargetWindowIDs = Set(
+            prePrepWindows
+                .filter { !targetScreenIDs.contains(env.screenIDForWindow($0)) }
+                .map(\.windowID)
+        )
+        prepareDisplays(
+            workspace: workspace,
+            parts: parts,
+            targets: initialTargets,
+            remainingDisplays: displays,
+            sharesSingleDesktop: sharesSingleDesktop,
+            prePrepVisibleWindowIDs: prePrepVisibleWindowIDs,
+            allowedNonTargetWindowIDs: allowedNonTargetWindowIDs,
+            generation: generation,
+            env: env
+        )
+    }
+
+    private static func abort(generation: UInt64, workspaceName: String, reason: String, env: WorkspaceOpenEnvironment) {
+        debugLog("Workspaces", "Aborted opening '\(workspaceName)' (gen=\(generation)): \(reason)")
+        if env.getPending()?.generation == generation {
+            env.setPending(nil)
+        }
+        if env.currentGeneration() == generation {
+            env.bumpGeneration()
+            if let handle = env.getNavigationHandle() {
+                env.setNavigationHandle(nil)
+                env.cancelDesktopNavigation(handle)
+            }
+        }
+    }
+
+    private static func prepareDisplays(
+        workspace: Workspace,
+        parts: [Workspace.Screen],
+        targets: [WorkspaceOpenTarget],
+        remainingDisplays: [(displayID: String, emptyDesktop: UInt64?)],
+        sharesSingleDesktop: Bool,
+        prePrepVisibleWindowIDs: Set<CGWindowID>,
+        allowedNonTargetWindowIDs: Set<CGWindowID>,
+        generation: UInt64,
+        env: WorkspaceOpenEnvironment
+    ) {
+        let activePreparingIDs: Set<String>
+        if let nextDisplay = remainingDisplays.first {
+            activePreparingIDs = sharesSingleDesktop
+                ? Set(targets.map(\.displayID))
+                : [nextDisplay.displayID]
+        } else {
+            activePreparingIDs = []
+        }
+
+        if env.currentGeneration() == generation {
+            env.setPending(
+                PendingWorkspaceOpen(
+                    generation: generation,
+                    workspaceID: workspace.id,
+                    targets: targets,
+                    preparingDisplayIDs: activePreparingIDs,
+                    sharesSingleDesktop: sharesSingleDesktop
+                )
+            )
+        }
+
+        let syncResult = env.syncSpaces()
+        let decision = WorkspaceOpenGuard.evaluate(
+            generation: generation,
+            currentGeneration: env.currentGeneration(),
+            isPaused: env.isPaused(),
+            isUserSessionActive: env.isUserSessionActive(),
+            syncResult: syncResult,
+            targets: targets,
+            liveScreens: env.liveScreens(),
+            preparingDisplayIDs: activePreparingIDs
+        )
+        if case .cancel(let reason) = decision {
+            abort(generation: generation, workspaceName: workspace.name, reason: reason, env: env)
+            return
+        }
+
+        guard let (displayID, emptyDesktop) = remainingDisplays.first else {
+            startPlacement(
+                workspace: workspace,
+                parts: parts,
+                targets: targets,
+                sharesSingleDesktop: sharesSingleDesktop,
+                prePrepVisibleWindowIDs: prePrepVisibleWindowIDs,
+                allowedNonTargetWindowIDs: allowedNonTargetWindowIDs,
+                generation: generation,
+                env: env
+            )
+            return
+        }
+
+        let rest = Array(remainingDisplays.dropFirst())
+        let handle = env.allocateNavigationHandle()
+        env.setNavigationHandle(handle)
+        env.switchDisplayToDesktop(displayID, emptyDesktop, handle) { outcome in
+            if env.getNavigationHandle() == handle {
+                env.setNavigationHandle(nil)
+            }
+            guard generation == env.currentGeneration() else { return }
+            switch outcome {
+            case .failed(let reason):
+                abort(generation: generation, workspaceName: workspace.name, reason: "desktop preparation failed: \(reason)", env: env)
+            case .cancelled:
+                abort(generation: generation, workspaceName: workspace.name, reason: "desktop preparation cancelled", env: env)
+            case .completed(let landedSpaceKey):
+                let postSync = env.syncSpaces()
+                guard generation == env.currentGeneration(),
+                      !env.isPaused(),
+                      env.isUserSessionActive(),
+                      postSync != .unavailable else {
+                    abort(generation: generation, workspaceName: workspace.name, reason: "invalid state after desktop preparation", env: env)
+                    return
+                }
+                guard let reboundTargets = WorkspaceOpenGuard.rebindPreparedTargets(
+                    targets,
+                    switchedDisplayIDs: activePreparingIDs,
+                    expectedLandedSpaceKey: landedSpaceKey,
+                    liveScreens: env.liveScreens()
+                ) else {
+                    abort(generation: generation, workspaceName: workspace.name, reason: "target display or desktop changed during preparation", env: env)
+                    return
+                }
+                prepareDisplays(
+                    workspace: workspace,
+                    parts: parts,
+                    targets: reboundTargets,
+                    remainingDisplays: rest,
+                    sharesSingleDesktop: sharesSingleDesktop,
+                    prePrepVisibleWindowIDs: prePrepVisibleWindowIDs,
+                    allowedNonTargetWindowIDs: allowedNonTargetWindowIDs,
+                    generation: generation,
+                    env: env
+                )
+            }
+        }
+    }
+
+    private static func startPlacement(
+        workspace: Workspace,
+        parts: [Workspace.Screen],
+        targets initialTargets: [WorkspaceOpenTarget],
+        sharesSingleDesktop: Bool,
+        prePrepVisibleWindowIDs: Set<CGWindowID>,
+        allowedNonTargetWindowIDs: Set<CGWindowID>,
+        generation: UInt64,
+        env: WorkspaceOpenEnvironment
+    ) {
+        let syncResult = env.syncSpaces()
+        let preModeDecision = WorkspaceOpenGuard.evaluate(
+            generation: generation,
+            currentGeneration: env.currentGeneration(),
+            isPaused: env.isPaused(),
+            isUserSessionActive: env.isUserSessionActive(),
+            syncResult: syncResult,
+            targets: initialTargets,
+            liveScreens: env.liveScreens()
+        )
+        if case .cancel(let reason) = preModeDecision {
+            abort(generation: generation, workspaceName: workspace.name, reason: reason, env: env)
+            return
+        }
+
+        var targets = initialTargets
+        let liveBeforeMode = env.liveScreens()
+        var modeChanged = false
+        for target in targets where target.expectsManualMode {
+            if let live = liveBeforeMode.first(where: { $0.screenID == target.screenID }),
+               live.mode != .manualAssignment {
+                if env.setModeToManual(target.screenID) {
+                    modeChanged = true
+                }
+            }
+        }
+
+        guard generation == env.currentGeneration(),
+              !env.isPaused(),
+              env.isUserSessionActive() else {
+            abort(generation: generation, workspaceName: workspace.name, reason: "cancelled during mode setup", env: env)
+            return
+        }
+
+        let liveAfterMode = env.liveScreens()
+        for index in targets.indices {
+            guard let live = liveAfterMode.first(where: { $0.screenID == targets[index].screenID }),
+                  let liveSpaceID = live.spaceID,
+                  liveSpaceID == targets[index].spaceID else {
+                abort(generation: generation, workspaceName: workspace.name, reason: "target changed during mode setup", env: env)
+                return
+            }
+            if targets[index].expectsManualMode && live.mode != .manualAssignment {
+                abort(generation: generation, workspaceName: workspace.name, reason: "target did not enter Manual mode", env: env)
+                return
+            }
+            targets[index].expectedMode = live.mode
+        }
+
+        env.setPending(
+            PendingWorkspaceOpen(
+                generation: generation,
+                workspaceID: workspace.id,
+                targets: targets,
+                preparingDisplayIDs: [],
+                sharesSingleDesktop: sharesSingleDesktop
+            )
+        )
+
+        let targetScreenIDs = Set(targets.map(\.screenID))
+        let initialWindows = env.enumerateWindows()
+        let baselineVisibleWindowIDs = prePrepVisibleWindowIDs.union(initialWindows.map(\.windowID))
+        let initialEligibleWindows = initialWindows.filter { window in
+            targetScreenIDs.contains(env.screenIDForWindow(window))
+                || allowedNonTargetWindowIDs.contains(window.windowID)
+        }
+        let initialSlotMatches = WorkspaceOpenGuard.matchWindowsBySlot(
+            parts: parts,
+            targets: targets,
+            windows: initialEligibleWindows,
+            pinnedWindowIDs: nil,
+            screenIDForWindow: env.screenIDForWindow,
+            appKeyForWindow: env.appKeyForWindow
+        )
+        let initialMatched: [[[WindowInfo]]] = initialSlotMatches.map { targetSlots in
+            targetSlots.map { slotMatches in slotMatches.compactMap { $0 } }
+        }
+        let pinnedWindowIDs: [[[CGWindowID?]]] = initialSlotMatches.map { targetSlots in
+            targetSlots.map { slotMatches in slotMatches.map { $0?.windowID } }
+        }
+        let initialMatchedWindowIDs = Set(initialMatched.joined().joined().map(\.windowID))
+        let launched = env.launchMissingApps(targets, parts, initialMatched)
+        debugLog("Workspaces", "Opening '\(workspace.name)': \(targets.count) screens, launching \(launched.count) apps (gen=\(generation))")
+
+        let firstTry: TimeInterval = modeChanged || !launched.isEmpty ? 0.5 : 0
+        let deadline = env.now().addingTimeInterval(10)
+        env.schedule(firstTry) {
+            placeWhenReady(
+                workspace: workspace,
+                parts: parts,
+                targets: targets,
+                pinnedWindowIDs: pinnedWindowIDs,
+                initialMatchedWindowIDs: initialMatchedWindowIDs,
+                initialVisibleWindowIDs: baselineVisibleWindowIDs,
+                launched: launched,
+                deadline: deadline,
+                generation: generation,
+                env: env
+            )
+        }
+    }
+
+    private static func placeWhenReady(
+        workspace: Workspace,
+        parts: [Workspace.Screen],
+        targets: [WorkspaceOpenTarget],
+        pinnedWindowIDs: [[[CGWindowID?]]],
+        initialMatchedWindowIDs: Set<CGWindowID>,
+        initialVisibleWindowIDs: Set<CGWindowID>,
+        launched: Set<String>,
+        deadline: Date,
+        generation: UInt64,
+        env: WorkspaceOpenEnvironment
+    ) {
+        let syncResult = env.syncSpaces()
+        let decision = WorkspaceOpenGuard.evaluate(
+            generation: generation,
+            currentGeneration: env.currentGeneration(),
+            isPaused: env.isPaused(),
+            isUserSessionActive: env.isUserSessionActive(),
+            syncResult: syncResult,
+            targets: targets,
+            liveScreens: env.liveScreens()
+        )
+        if case .cancel(let reason) = decision {
+            abort(generation: generation, workspaceName: workspace.name, reason: reason, env: env)
+            return
+        }
+
+        let targetScreenIDs = Set(targets.map(\.screenID))
+        let eligibleWindows = WorkspaceOpenGuard.eligibleWindowsForPlacement(
+            env.enumerateWindows(),
+            targetScreenIDs: targetScreenIDs,
+            initialMatchedWindowIDs: initialMatchedWindowIDs,
+            initialVisibleWindowIDs: initialVisibleWindowIDs,
+            launchedAppKeys: launched,
+            screenIDForWindow: env.screenIDForWindow,
+            appKeyForWindow: env.appKeyForWindow
+        )
+        let slotMatches = WorkspaceOpenGuard.matchWindowsBySlot(
+            parts: parts,
+            targets: targets,
+            windows: eligibleWindows,
+            pinnedWindowIDs: pinnedWindowIDs,
+            screenIDForWindow: env.screenIDForWindow,
+            appKeyForWindow: env.appKeyForWindow
+        )
+        let matched: [[[WindowInfo]]] = slotMatches.map { targetSlots in
+            targetSlots.map { slotMatches in slotMatches.compactMap { $0 } }
+        }
+        var nextPinnedWindowIDs = pinnedWindowIDs
+        for targetIndex in slotMatches.indices where targetIndex < nextPinnedWindowIDs.count {
+            for slotIndex in slotMatches[targetIndex].indices where slotIndex < nextPinnedWindowIDs[targetIndex].count {
+                for appIndex in slotMatches[targetIndex][slotIndex].indices where appIndex < nextPinnedWindowIDs[targetIndex][slotIndex].count {
+                    if nextPinnedWindowIDs[targetIndex][slotIndex][appIndex] == nil,
+                       let found = slotMatches[targetIndex][slotIndex][appIndex] {
+                        nextPinnedWindowIDs[targetIndex][slotIndex][appIndex] = found.windowID
+                    }
+                }
+            }
+        }
+        let foundKeys = Set(matched.joined().joined().map(env.appKeyForWindow))
+        if !launched.isSubset(of: foundKeys), env.now() < deadline {
+            env.schedule(0.4) {
+                placeWhenReady(
+                    workspace: workspace,
+                    parts: parts,
+                    targets: targets,
+                    pinnedWindowIDs: nextPinnedWindowIDs,
+                    initialMatchedWindowIDs: initialMatchedWindowIDs,
+                    initialVisibleWindowIDs: initialVisibleWindowIDs,
+                    launched: launched,
+                    deadline: deadline,
+                    generation: generation,
+                    env: env
+                )
+            }
+            return
+        }
+
+        let placed = env.placeWorkspace(targets, parts, matched)
+        env.recordSessionWindowIDs(workspace.id, Set(placed.map(\.window.windowID)))
+        let fresh = placed.filter { launched.contains(env.appKeyForWindow($0.window)) }
+        if !fresh.isEmpty {
+            let liveAfterPlace = env.liveScreens()
+            var postPlaceTargets = targets
+            for index in postPlaceTargets.indices {
+                if let live = liveAfterPlace.first(where: { $0.screenID == postPlaceTargets[index].screenID }) {
+                    postPlaceTargets[index].expectedTemplateID = live.activeTemplateID
+                }
+            }
+            env.schedule(1.0) {
+                let retrySync = env.syncSpaces()
+                let retryDecision = WorkspaceOpenGuard.evaluate(
+                    generation: generation,
+                    currentGeneration: env.currentGeneration(),
+                    isPaused: env.isPaused(),
+                    isUserSessionActive: env.isUserSessionActive(),
+                    syncResult: retrySync,
+                    targets: postPlaceTargets,
+                    liveScreens: env.liveScreens()
+                )
+                if case .cancel(let reason) = retryDecision {
+                    abort(generation: generation, workspaceName: workspace.name, reason: "post-launch settle: \(reason)", env: env)
+                    return
+                }
+                let stillEligible = WorkspaceOpenGuard.eligibleWindowsForPostLaunchSettle(
+                    fresh,
+                    liveWindows: env.enumerateWindows(),
+                    screenIDForWindow: env.screenIDForWindow
+                )
+                for item in stillEligible {
+                    env.reapplyWindowFrame(item.window, item.frame)
+                }
+                if env.getPending()?.generation == generation {
+                    env.setPending(nil)
+                }
+            }
+        } else if env.getPending()?.generation == generation {
+            env.setPending(nil)
+        }
+        debugLog("Workspaces", "Opened '\(workspace.name)': placed \(placed.count) windows (gen=\(generation))")
+    }
+}
+
 /// Windows each workspace placed, so closing a workspace closes those windows and
 /// not other windows of the same apps. Kept across Rapto restarts; window ids stay
 /// valid while their app runs.
@@ -538,25 +1273,169 @@ extension AppState {
         WorkspaceSession.windowIDs.removeValue(forKey: workspace.id)
     }
 
+    /// Opens a workspace on a specific Desktops Bar desktop, capturing the pre-switch window
+    /// baseline and locking any other targeted displays before `SpaceBarController.perform` runs
+    /// so changes on another display during the switch cancel cleanly and never hijack windows.
+    func requestOpenWorkspaceOnDesktop(_ workspace: Workspace, space: SpaceBarSpace, displayID: String) {
+        guard !isPaused, UserSession.isActive else { return }
+        let generation = beginWorkspaceOpenSession()
+        guard spaceManager.syncSpacesResult() != .unavailable else {
+            debugLog("Workspaces", "Aborted opening '\(workspace.name)': desktop state unavailable")
+            return
+        }
+
+        let preSwitchWindows = windowManager.enumerateWindows()
+        let sharesSingleDesktop = !NSScreen.screensHaveSeparateSpaces
+        let preResolution = workspaceTargets(for: workspace)
+        guard let preTargets = preResolution.targets else {
+            debugLog("Workspaces", "Aborted opening '\(workspace.name)': authoritative desktop missing before desktop switch")
+            return
+        }
+        let liveBeforeSwitch = liveWorkspaceScreenStates()
+        let preparingDisplayIDs: Set<String> = sharesSingleDesktop
+            ? Set(preTargets.map(\.displayID) + [displayID])
+            : [displayID]
+
+        var preOpenTargets: [WorkspaceOpenTarget] = []
+        var lockedOtherTargets: [WorkspaceOpenTarget] = []
+        for target in preTargets {
+            guard let live = liveBeforeSwitch.first(where: { $0.screenID == target.screenID }) else { return }
+            var openTarget = target.openTarget
+            openTarget.expectedMode = live.mode
+            preOpenTargets.append(openTarget)
+            if !preparingDisplayIDs.contains(target.displayID) {
+                lockedOtherTargets.append(openTarget)
+            }
+        }
+
+        if !preOpenTargets.isEmpty {
+            pendingWorkspaceOpen = PendingWorkspaceOpen(
+                generation: generation,
+                workspaceID: workspace.id,
+                targets: preOpenTargets,
+                preparingDisplayIDs: preparingDisplayIDs,
+                sharesSingleDesktop: sharesSingleDesktop
+            )
+        }
+
+        let handle = spaceBarController.allocateNavigationHandle()
+        workspaceOpenNavigationHandle = handle
+        spaceBarController.perform(on: space.id, displayID: displayID, handle: handle) { [weak self] outcome in
+            guard let self else { return }
+            if self.workspaceOpenNavigationHandle == handle {
+                self.workspaceOpenNavigationHandle = nil
+            }
+            guard self.workspaceOpenGeneration == generation else { return }
+            guard case .completed(let landedSpaceKey) = outcome else {
+                self.cancelPendingWorkspaceOpen(reason: "desktop switch did not complete")
+                return
+            }
+            self.requestOpenWorkspace(
+                workspace,
+                displayID: displayID,
+                expectedSpaceKey: landedSpaceKey ?? space.key,
+                baselineWindows: preSwitchWindows,
+                lockedTargetsBeforeSwitch: lockedOtherTargets,
+                generation: generation
+            )
+        }
+    }
+
     /// Opens the workspace on the desktops on screen now. Each display whose desktop
     /// already holds windows that are not part of the workspace asks on its own whether
     /// its part goes to a new desktop there, so two workspaces do not end up mixed.
     /// With `inNewDesktop` the display `displayID` gets a new desktop without asking.
-    func requestOpenWorkspace(_ workspace: Workspace, displayID: String? = nil, inNewDesktop: Bool = false) {
-        spaceManager.refresh()
-        let unplaced = workspaceTargets(for: workspace).unplaced
+    func requestOpenWorkspace(
+        _ workspace: Workspace,
+        displayID: String? = nil,
+        inNewDesktop: Bool = false,
+        expectedSpaceKey: String? = nil,
+        baselineWindows providedBaselineWindows: [WindowInfo]? = nil,
+        lockedTargetsBeforeSwitch: [WorkspaceOpenTarget] = [],
+        generation providedGeneration: UInt64? = nil
+    ) {
+        guard !isPaused, UserSession.isActive else { return }
+        let generation: UInt64
+        if let providedGeneration {
+            guard providedGeneration == workspaceOpenGeneration else { return }
+            generation = providedGeneration
+        } else {
+            generation = beginWorkspaceOpenSession()
+        }
+
+        var startedCoordinator = false
+        defer {
+            if !startedCoordinator, pendingWorkspaceOpen?.generation == generation {
+                cancelPendingWorkspaceOpen(reason: "workspace open did not start")
+            }
+        }
+
+        guard spaceManager.syncSpacesResult() != .unavailable else {
+            debugLog("Workspaces", "Aborted opening '\(workspace.name)': desktop state unavailable")
+            return
+        }
+
+        let initialActiveScreen = screenManager.activeScreen()
+        let initialActiveScreenID = screenManager.identifier(for: initialActiveScreen)
+        let initialActiveDisplayID = screenManager.displayIdentifier(for: initialActiveScreen)
+        let initialActiveSpaceID = spaceManager.authoritativeSpaceID(forDisplayID: initialActiveDisplayID)
+
+        if let expectedSpaceKey {
+            let requestedDisplayID = displayID ?? initialActiveDisplayID
+            guard spaceManager.authoritativeSpaceID(forDisplayID: requestedDisplayID) == expectedSpaceKey else {
+                debugLog("Workspaces", "Aborted opening '\(workspace.name)': display \(requestedDisplayID) did not land on requested desktop \(expectedSpaceKey)")
+                return
+            }
+        }
+
+        if !lockedTargetsBeforeSwitch.isEmpty,
+           !WorkspaceOpenGuard.validateLockedTargets(lockedTargetsBeforeSwitch, liveScreens: liveWorkspaceScreenStates()) {
+            debugLog("Workspaces", "Aborted opening '\(workspace.name)': another target display changed during initial desktop switch")
+            return
+        }
+
+        let initialResolution = workspaceTargets(for: workspace)
+        guard let initialTargets = initialResolution.targets else {
+            debugLog("Workspaces", "Aborted opening '\(workspace.name)': authoritative desktop missing for target display")
+            return
+        }
+        let unplaced = initialResolution.unplaced
+
         var includeUnplaced = false
         if !unplaced.isEmpty {
             guard let choice = askAboutMissingDisplays(workspace, unplaced: unplaced) else { return }
             includeUnplaced = choice
+            guard generation == workspaceOpenGeneration,
+                  !isPaused,
+                  UserSession.isActive,
+                  spaceManager.syncSpacesResult() != .unavailable else { return }
         }
 
-        let targets = workspaceTargets(for: workspace, includeUnplaced: includeUnplaced).targets
-        let primary = displayID ?? screenManager.displayIdentifier(for: screenManager.activeScreen())
-        var busy = displaysWithOtherWindows(targets)
-        var isMultiDisplay = Set(targets.map { screenManager.displayIdentifier(for: $0.screen) }).count > 1
+        var targets = initialTargets
+        if includeUnplaced {
+            guard let liveActive = screenManager.screen(for: initialActiveScreenID),
+                  let capturedActiveSpaceID = initialActiveSpaceID,
+                  spaceManager.authoritativeSpaceID(forDisplayID: initialActiveDisplayID) == capturedActiveSpaceID else {
+                debugLog("Workspaces", "Aborted opening '\(workspace.name)': active display changed during dialog")
+                return
+            }
+            for part in unplaced {
+                var loose = part
+                loose.templateID = nil
+                guard let looseTarget = makeWorkspaceTarget(part: loose, screen: liveActive) else { return }
+                targets.append(looseTarget)
+            }
+        }
+        guard !targets.isEmpty else { return }
+
+        let currentWindows = windowManager.enumerateWindows()
+        let baselineWindows = providedBaselineWindows ?? currentWindows
+        let primary = displayID ?? initialActiveDisplayID
+        var busy = displaysWithOtherWindows(targets, windows: currentWindows)
+        let sharesSingleDesktop = !NSScreen.screensHaveSeparateSpaces
+        var isMultiDisplay = Set(targets.map(\.displayID)).count > 1
         // Without separate Spaces all displays share one desktop, so it is one question and one new desktop.
-        if !NSScreen.screensHaveSeparateSpaces {
+        if sharesSingleDesktop {
             busy = busy.isEmpty ? [] : [(primary, busy[0].screen)]
             isMultiDisplay = false
         }
@@ -568,13 +1447,50 @@ extension AppState {
             guard let choice = askAboutOtherWindows(
                 workspace, on: display.screen, naming: isMultiDisplay, emptyDesktopNumber: empty?.number
             ) else { return }
+            guard generation == workspaceOpenGeneration,
+                  !isPaused,
+                  UserSession.isActive,
+                  spaceManager.syncSpacesResult() != .unavailable else { return }
             switch choice {
             case .emptyDesktop: separate.append((display.id, empty?.id))
             case .newDesktop: separate.append((display.id, nil))
             case .here: break
             }
         }
-        openWorkspace(workspace, includeUnplaced: includeUnplaced, separatelyOn: separate)
+
+        let separateDisplayIDs: Set<String> = sharesSingleDesktop && !separate.isEmpty
+            ? Set(targets.map(\.displayID))
+            : Set(separate.map(\.displayID))
+        let liveNow = liveWorkspaceScreenStates()
+        var openTargets: [WorkspaceOpenTarget] = []
+        openTargets.reserveCapacity(targets.count)
+        for target in targets {
+            guard let live = liveNow.first(where: { $0.screenID == target.screenID }) else {
+                debugLog("Workspaces", "Aborted opening '\(workspace.name)': display disconnected during confirmation")
+                return
+            }
+            var openTarget = target.openTarget
+            if !separateDisplayIDs.contains(target.displayID) {
+                guard live.spaceID == target.spaceID else {
+                    debugLog("Workspaces", "Aborted opening '\(workspace.name)': desktop changed during confirmation")
+                    return
+                }
+            }
+            openTarget.expectedMode = live.mode
+            openTargets.append(openTarget)
+        }
+
+        startedCoordinator = true
+        WorkspaceOpenCoordinator.run(
+            workspace: workspace,
+            parts: targets.map(\.part),
+            initialTargets: openTargets,
+            separatelyOn: separate,
+            sharesSingleDesktop: sharesSingleDesktop,
+            baselineWindows: baselineWindows,
+            generation: generation,
+            env: makeWorkspaceOpenEnvironment()
+        )
     }
 
     /// Opens a workspace in a new desktop on this display. Other displays of the
@@ -585,8 +1501,8 @@ extension AppState {
 
     /// Displays that the workspace uses and whose desktop shows windows it does not
     /// include, in the order of the workspace.
-    private func displaysWithOtherWindows(_ targets: [WorkspaceTarget]) -> [(id: String, screen: NSScreen)] {
-        let windows = windowManager.enumerateWindows()
+    private func displaysWithOtherWindows(_ targets: [WorkspaceTarget], windows: [WindowInfo]? = nil) -> [(id: String, screen: NSScreen)] {
+        let windows = windows ?? windowManager.enumerateWindows()
         let matchedIDs = Set(matchWorkspaceWindows(targets, windows: windows).joined().joined().map(\.windowID))
         var result: [(id: String, screen: NSScreen)] = []
         for target in targets {
@@ -637,26 +1553,32 @@ extension AppState {
         return choices.indices.contains(index) ? choices[index] : nil
     }
 
-    /// Switches each of these displays in turn to its empty desktop, or to a desktop
-    /// added for it, then opens the workspace on the desktops now on screen.
-    private func openWorkspace(
-        _ workspace: Workspace, includeUnplaced: Bool, separatelyOn displays: [(displayID: String, emptyDesktop: UInt64?)]
-    ) {
-        guard let (displayID, emptyDesktop) = displays.first else {
-            openWorkspace(workspace, includeUnplaced: includeUnplaced)
-            return
+    /// Starts a fresh generation for opening a Workspace, invalidating any earlier pending open
+    /// and cancelling only the Desktops Bar navigation handle owned by the superseded open.
+    @discardableResult
+    func beginWorkspaceOpenSession() -> UInt64 {
+        let previousHandle = workspaceOpenNavigationHandle
+        workspaceOpenGeneration &+= 1
+        pendingWorkspaceOpen = nil
+        workspaceOpenNavigationHandle = nil
+        if let previousHandle {
+            spaceBarController.cancelDesktopNavigation(previousHandle)
         }
-        let rest = Array(displays.dropFirst())
-        let openRest: (UInt64) -> Void = { [weak self] desktopID in
-            self?.spaceBarController.perform(on: desktopID, displayID: displayID) {
-                self?.openWorkspace(workspace, includeUnplaced: includeUnplaced, separatelyOn: rest)
-            }
+        return workspaceOpenGeneration
+    }
+
+    /// Cancels any in-flight Workspace open (including desktop-switch setup, app polling, and post-launch retries).
+    func cancelPendingWorkspaceOpen(reason: String) {
+        let previousHandle = workspaceOpenNavigationHandle
+        let hadPending = pendingWorkspaceOpen != nil || previousHandle != nil
+        pendingWorkspaceOpen = nil
+        workspaceOpenGeneration &+= 1
+        workspaceOpenNavigationHandle = nil
+        if let previousHandle {
+            spaceBarController.cancelDesktopNavigation(previousHandle)
         }
-        if let emptyDesktop {
-            debugLog("Workspaces", "Opening '\(workspace.name)' on empty desktop \(emptyDesktop)")
-            openRest(emptyDesktop)
-        } else {
-            spaceBarController.addDesktop(displayID: displayID, then: openRest)
+        if hadPending {
+            debugLog("Workspaces", "Cancelled pending workspace open: \(reason)")
         }
     }
 
@@ -686,27 +1608,137 @@ extension AppState {
     /// Brings the workspace's apps onto the desktops on screen now. Windows already
     /// here move into place, apps that are not running are launched first.
     func openWorkspace(_ workspace: Workspace, includeUnplaced: Bool = false) {
-        spaceManager.refresh()
-        let targets = workspaceTargets(for: workspace, includeUnplaced: includeUnplaced).targets
-        guard !targets.isEmpty else { return }
-
-        var modeChanged = false
-        for target in targets where target.part.templateID != nil && mode(for: target.screen) != .manualAssignment {
-            setMode(.manualAssignment, for: target.screen, restoreManualLayout: false)
-            modeChanged = true
+        guard !isPaused, UserSession.isActive else { return }
+        let generation = beginWorkspaceOpenSession()
+        guard spaceManager.syncSpacesResult() != .unavailable else {
+            debugLog("Workspaces", "Aborted opening '\(workspace.name)': desktop state unavailable")
+            return
         }
-
-        let windows = windowManager.enumerateWindows()
-        let matched = matchWorkspaceWindows(targets, windows: windows)
-        let launched = launchMissingApps(targets, matched: matched)
-        debugLog("Workspaces", "Opening '\(workspace.name)': \(targets.count) screens, launching \(launched.count) apps")
-
-        // A mode change tiles the screen on its own first, so place after it.
-        let firstTry: TimeInterval = modeChanged || !launched.isEmpty ? 0.5 : 0
-        DispatchQueue.main.asyncAfter(deadline: .now() + firstTry) { [weak self] in
-            self?.placeWorkspaceWhenReady(workspace, targets: targets, launched: launched,
-                                          deadline: Date().addingTimeInterval(10))
+        guard generation == workspaceOpenGeneration, !isPaused, UserSession.isActive else { return }
+        guard let targets = workspaceTargets(for: workspace, includeUnplaced: includeUnplaced).targets,
+              !targets.isEmpty else { return }
+        let liveNow = liveWorkspaceScreenStates()
+        var openTargets: [WorkspaceOpenTarget] = []
+        openTargets.reserveCapacity(targets.count)
+        for target in targets {
+            guard let live = liveNow.first(where: { $0.screenID == target.screenID }),
+                  live.spaceID == target.spaceID else {
+                debugLog("Workspaces", "Aborted opening '\(workspace.name)': desktop changed before open")
+                return
+            }
+            var openTarget = target.openTarget
+            openTarget.expectedMode = live.mode
+            openTargets.append(openTarget)
         }
+        WorkspaceOpenCoordinator.run(
+            workspace: workspace,
+            parts: targets.map(\.part),
+            initialTargets: openTargets,
+            separatelyOn: [],
+            sharesSingleDesktop: !NSScreen.screensHaveSeparateSpaces,
+            generation: generation,
+            env: makeWorkspaceOpenEnvironment()
+        )
+    }
+
+    private func liveWorkspaceScreenStates() -> [WorkspaceOpenGuard.LiveScreenState] {
+        screenManager.allScreens().map { screen in
+            let screenID = screenManager.identifier(for: screen)
+            let displayID = screenManager.displayIdentifier(for: screen)
+            return WorkspaceOpenGuard.LiveScreenState(
+                screenID: screenID,
+                displayID: displayID,
+                spaceID: spaceManager.authoritativeSpaceID(forDisplayID: displayID),
+                mode: mode(for: screen),
+                activeTemplateID: layoutManager.state(forScreenID: screenID).template?.id
+            )
+        }
+    }
+
+    private func makeWorkspaceOpenEnvironment() -> WorkspaceOpenEnvironment {
+        WorkspaceOpenEnvironment(
+            currentGeneration: { [weak self] in self?.workspaceOpenGeneration ?? 0 },
+            bumpGeneration: { [weak self] in self?.workspaceOpenGeneration &+= 1 },
+            getPending: { [weak self] in self?.pendingWorkspaceOpen },
+            setPending: { [weak self] in self?.pendingWorkspaceOpen = $0 },
+            allocateNavigationHandle: { [weak self] in
+                self?.spaceBarController.allocateNavigationHandle() ?? SpaceBarNavigationHandle(id: 0)
+            },
+            getNavigationHandle: { [weak self] in self?.workspaceOpenNavigationHandle },
+            setNavigationHandle: { [weak self] in self?.workspaceOpenNavigationHandle = $0 },
+            cancelDesktopNavigation: { [weak self] handle in
+                self?.spaceBarController.cancelDesktopNavigation(handle)
+            },
+            isPaused: { [weak self] in self?.isPaused ?? true },
+            isUserSessionActive: { UserSession.isActive },
+            syncSpaces: { [weak self] in self?.spaceManager.syncSpacesResult() ?? .unavailable },
+            liveScreens: { [weak self] in self?.liveWorkspaceScreenStates() ?? [] },
+            switchDisplayToDesktop: { [weak self] displayID, emptyDesktop, handle, completion in
+                guard let self else {
+                    completion(.cancelled)
+                    return
+                }
+                if let emptyDesktop {
+                    debugLog("Workspaces", "Switching display \(displayID) to empty desktop \(emptyDesktop)")
+                    self.spaceBarController.perform(on: emptyDesktop, displayID: displayID, handle: handle, completion: completion)
+                } else {
+                    self.spaceBarController.addDesktop(displayID: displayID, handle: handle) { [weak self] outcome in
+                        guard let self else {
+                            completion(.cancelled)
+                            return
+                        }
+                        switch outcome {
+                        case .added(let desktop):
+                            self.spaceBarController.perform(on: desktop.id, displayID: displayID, handle: handle) { switchOutcome in
+                                switch switchOutcome {
+                                case .completed(let key):
+                                    completion(.completed(spaceKey: key ?? desktop.key))
+                                case .failed, .cancelled:
+                                    completion(switchOutcome)
+                                }
+                            }
+                        case .failed(let reason):
+                            completion(.failed(reason: reason))
+                        case .cancelled:
+                            completion(.cancelled)
+                        }
+                    }
+                }
+            },
+            setModeToManual: { [weak self] screenID in
+                guard let self, let screen = self.screenManager.screen(for: screenID) else { return false }
+                self.isApplyingWorkspaceOpenMode = true
+                defer { self.isApplyingWorkspaceOpenMode = false }
+                self.setMode(.manualAssignment, for: screen, restoreManualLayout: false)
+                return true
+            },
+            enumerateWindows: { [weak self] in self?.windowManager.enumerateWindows() ?? [] },
+            screenIDForWindow: { [weak self] window in
+                guard let self else { return "" }
+                return self.screenManager.identifier(for: self.screenManager.screen(for: window))
+            },
+            appKeyForWindow: { [weak self] window in
+                self?.workspaceApp(window).key ?? (window.bundleIdentifier ?? window.ownerName)
+            },
+            launchMissingApps: { [weak self] _, parts, matched in
+                self?.launchMissingApps(parts: parts, matched: matched) ?? []
+            },
+            placeWorkspace: { [weak self] targets, parts, matched in
+                self?.placeWorkspace(targets: targets, parts: parts, matched: matched) ?? []
+            },
+            recordSessionWindowIDs: { workspaceID, windowIDs in
+                WorkspaceSession.windowIDs[workspaceID, default: []].formUnion(windowIDs)
+            },
+            reapplyWindowFrame: { [weak self] window, frame in
+                _ = self?.accessibilityService.setWindowFrame(window, frame: frame)
+            },
+            schedule: { delay, action in
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                    action()
+                }
+            },
+            now: { Date() }
+        )
     }
 
     // MARK: Capture
@@ -761,14 +1793,44 @@ extension AppState {
     private struct WorkspaceTarget {
         let part: Workspace.Screen
         let screen: NSScreen
+        let screenID: String
+        let displayID: String
+        let spaceID: String
+        let expectsManualMode: Bool
+
+        var openTarget: WorkspaceOpenTarget {
+            WorkspaceOpenTarget(
+                screenID: screenID,
+                displayID: displayID,
+                spaceID: spaceID,
+                expectsManualMode: expectsManualMode
+            )
+        }
+    }
+
+    private func makeWorkspaceTarget(part: Workspace.Screen, screen: NSScreen) -> WorkspaceTarget? {
+        let displayID = screenManager.displayIdentifier(for: screen)
+        guard let authoritativeSpaceID = spaceManager.authoritativeSpaceID(forDisplayID: displayID) else {
+            return nil
+        }
+        let expectsManual = part.templateID.flatMap { template(withID: $0) } != nil
+        return WorkspaceTarget(
+            part: part,
+            screen: screen,
+            screenID: screenManager.identifier(for: screen),
+            displayID: displayID,
+            spaceID: authoritativeSpaceID,
+            expectsManualMode: expectsManual
+        )
     }
 
     /// Each saved screen goes to the same display. Screens that are not connected
     /// now take a connected display the workspace does not use. The ones left over
     /// have no display; with `includeUnplaced` their windows go on top of the active
     /// display at their saved positions, without a layout.
+    /// Returns `targets: nil` if any target display lacks an authoritative desktop ID.
     private func workspaceTargets(for workspace: Workspace, includeUnplaced: Bool = false)
-        -> (targets: [WorkspaceTarget], unplaced: [Workspace.Screen]) {
+        -> (targets: [WorkspaceTarget]?, unplaced: [Workspace.Screen]) {
         var free = NSScreen.screens
         var targets: [WorkspaceTarget] = []
         var missing: [Workspace.Screen] = []
@@ -780,7 +1842,10 @@ extension AppState {
                 return screenManager.identifier(for: screen) == part.screenID
             }
             if let index {
-                targets.append(WorkspaceTarget(part: part, screen: free.remove(at: index)))
+                guard let target = makeWorkspaceTarget(part: part, screen: free.remove(at: index)) else {
+                    return (nil, [])
+                }
+                targets.append(target)
             } else {
                 missing.append(part)
             }
@@ -790,7 +1855,10 @@ extension AppState {
             if free.isEmpty {
                 unplaced.append(part)
             } else {
-                targets.append(WorkspaceTarget(part: part, screen: free.removeFirst()))
+                guard let target = makeWorkspaceTarget(part: part, screen: free.removeFirst()) else {
+                    return (nil, [])
+                }
+                targets.append(target)
             }
         }
         if includeUnplaced {
@@ -798,7 +1866,10 @@ extension AppState {
             for part in unplaced {
                 var loose = part
                 loose.templateID = nil
-                targets.append(WorkspaceTarget(part: loose, screen: screen))
+                guard let target = makeWorkspaceTarget(part: loose, screen: screen) else {
+                    return (nil, [])
+                }
+                targets.append(target)
             }
         }
         return (targets, unplaced)
@@ -818,19 +1889,13 @@ extension AppState {
     /// `result[target][slot]` holds the windows for that slot, in the saved order.
     /// Windows already on the target display are preferred.
     private func matchWorkspaceWindows(_ targets: [WorkspaceTarget], windows: [WindowInfo]) -> [[[WindowInfo]]] {
-        var used = Set<CGWindowID>()
-        return targets.map { target in
-            let screenID = screenManager.identifier(for: target.screen)
-            return target.part.slots.map { slot in
-                slot.apps.compactMap { app in
-                    let candidates = windows.filter { !used.contains($0.windowID) && workspaceApp($0).key == app.key }
-                    let window = candidates.first { screenManager.identifier(for: screenManager.screen(for: $0)) == screenID }
-                        ?? candidates.first
-                    if let window { used.insert(window.windowID) }
-                    return window
-                }
-            }
-        }
+        WorkspaceOpenGuard.matchWindows(
+            parts: targets.map(\.part),
+            targets: targets.map(\.openTarget),
+            windows: windows,
+            screenIDForWindow: { screenManager.identifier(for: screenManager.screen(for: $0)) },
+            appKeyForWindow: { workspaceApp($0).key }
+        )
     }
 
     // MARK: - Workaround:
@@ -838,10 +1903,10 @@ extension AppState {
     //        and launching such an app again switches to its desktop.
     // Context: Only apps that are closed, or open without a single window, are launched.
     /// Launches the apps that have no window for their slot. Returns their keys.
-    private func launchMissingApps(_ targets: [WorkspaceTarget], matched: [[[WindowInfo]]]) -> Set<String> {
+    private func launchMissingApps(parts: [Workspace.Screen], matched: [[[WindowInfo]]]) -> Set<String> {
         var missing: [Workspace.App] = []
-        for (targetIndex, target) in targets.enumerated() {
-            for (slotIndex, slot) in target.part.slots.enumerated() {
+        for (targetIndex, part) in parts.enumerated() {
+            for (slotIndex, slot) in part.slots.enumerated() {
                 let found = matched[targetIndex][slotIndex].map(workspaceApp)
                 var remaining = found
                 for app in slot.apps {
@@ -874,50 +1939,41 @@ extension AppState {
         return launched
     }
 
-    /// Waits until every launched app shows a window, or until the deadline, then
-    /// places everything. Apps often move their first window once they finish
-    /// loading, so those windows are placed once more a moment later.
-    private func placeWorkspaceWhenReady(_ workspace: Workspace, targets: [WorkspaceTarget],
-                                         launched: Set<String>, deadline: Date) {
-        let windows = windowManager.enumerateWindows()
-        let matched = matchWorkspaceWindows(targets, windows: windows)
-        let foundKeys = Set(matched.joined().joined().map { workspaceApp($0).key })
-        if !launched.isSubset(of: foundKeys), Date() < deadline {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.placeWorkspaceWhenReady(workspace, targets: targets, launched: launched, deadline: deadline)
-            }
-            return
-        }
-
-        let placed = placeWorkspace(targets, matched: matched)
-        WorkspaceSession.windowIDs[workspace.id, default: []].formUnion(placed.map(\.window.windowID))
-        let fresh = placed.filter { launched.contains(workspaceApp($0.window).key) }
-        if !fresh.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                for item in fresh {
-                    _ = self?.accessibilityService.setWindowFrame(item.window, frame: item.frame)
-                }
-            }
-        }
-        debugLog("Workspaces", "Opened '\(workspace.name)': placed \(placed.count) windows")
-    }
-
-    private func placeWorkspace(_ targets: [WorkspaceTarget], matched: [[[WindowInfo]]]) -> [(window: WindowInfo, frame: CGRect)] {
-        var placed: [(window: WindowInfo, frame: CGRect)] = []
+    private func placeWorkspace(
+        targets: [WorkspaceOpenTarget],
+        parts: [Workspace.Screen],
+        matched: [[[WindowInfo]]]
+    ) -> [(window: WindowInfo, frame: CGRect, screenID: String)] {
+        var placed: [(window: WindowInfo, frame: CGRect, screenID: String)] = []
         var front: WindowInfo?
         let activeScreenID = screenManager.identifier(for: screenManager.activeScreen())
 
         for (targetIndex, target) in targets.enumerated() {
-            let visible = cgVisibleFrame(of: target.screen)
-            let frames = target.part.slots.map { absolute($0.frame, in: visible) }
-            let assignments = matched[targetIndex]
-            for (slotIndex, windows) in assignments.enumerated() {
-                placed += windows.map { ($0, frames[slotIndex]) }
+            guard let screen = screenManager.screen(for: target.screenID) else {
+                debugLog("Workspaces", "Skipping target on '\(target.screenID)': display disconnected")
+                continue
+            }
+            let currentMode = mode(for: screen)
+            if let expectedMode = target.expectedMode, currentMode != expectedMode {
+                debugLog("Workspaces", "Skipping target on '\(target.screenID)': mode changed to \(currentMode.rawValue)")
+                continue
+            }
+            if target.expectsManualMode && currentMode != .manualAssignment {
+                debugLog("Workspaces", "Skipping target on '\(target.screenID)': screen mode is no longer Manual")
+                continue
             }
 
-            if let templateID = target.part.templateID,
+            let part = parts[targetIndex]
+            let visible = cgVisibleFrame(of: screen)
+            let frames = part.slots.map { absolute($0.frame, in: visible) }
+            let assignments = matched[targetIndex]
+            for (slotIndex, windows) in assignments.enumerated() {
+                placed += windows.map { ($0, frames[slotIndex], target.screenID) }
+            }
+
+            if let templateID = part.templateID,
                let template = template(withID: templateID) {
-                placeWindows(assignments, in: template, on: target.screen, slotFrames: frames)
+                placeWindows(assignments, in: template, on: screen, slotFrames: frames)
             } else {
                 for (slotIndex, windows) in assignments.enumerated() {
                     for window in windows {
@@ -929,7 +1985,7 @@ extension AppState {
                 }
             }
 
-            if front == nil || screenManager.identifier(for: target.screen) == activeScreenID {
+            if front == nil || target.screenID == activeScreenID {
                 front = assignments.compactMap(\.first).first ?? front
             }
         }

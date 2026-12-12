@@ -33,11 +33,16 @@ private func CGSCopySpacesForWindows(_ connection: CGSConnectionID, _ selector: 
 /// Selector for `CGSCopySpacesForWindows`: every desktop the window is on
 private let allSpacesSelector: Int32 = 7
 
-struct DisplaySpaceInfo {
+nonisolated struct DisplaySpaceInfo: Equatable, Sendable {
     let displayID: String
     let spaceIDs: [String]
     let currentSpaceID: String
     let currentSpaceIndex: Int
+}
+
+nonisolated struct SpaceSnapshot: Equatable, Sendable {
+    let displayOrder: [String]
+    let displaySpaces: [String: DisplaySpaceInfo]
 }
 
 /// Supports multi-monitor setups where each display can have independent Spaces
@@ -71,16 +76,31 @@ class SpaceManager: ObservableObject {
     /// Called when Space changes on any display (passes displayID and new spaceID)
     var onDisplaySpaceChanged: ((String, String) -> Void)?
 
-    /// Called after each refresh with the ordered regular (non-fullscreen) desktop IDs per display.
+    /// Called when the ordered regular (non-fullscreen) desktop IDs change for a display.
     var onRegularSpacesOrderUpdated: ((String, [String]) -> Void)?
-    
+
+    /// Optional test hook overriding the live CGS desktop query.
+    var snapshotProvider: (() -> SpaceSnapshot?)?
+
+    nonisolated enum SyncResult: Equatable, Sendable {
+        case changed
+        case unchanged
+        case unavailable
+    }
+
     private var workspaceObserver: NSObjectProtocol?
+    private var isDeliveringNotifications = false
+    private var pendingResyncRequested = false
     
     // MARK: - Initialization
     
     init(startMonitoring: Bool = true) {
         if startMonitoring {
-            updateSpaceInfo()
+            if let snapshot = readSnapshot() {
+                applySnapshot(snapshot, notify: false)
+            } else {
+                setFallbackSpaceInfo()
+            }
             setupSpaceChangeObserver()
             logger.info("SpaceManager initialized - current Space: \(self.currentSpaceID) (index \(self.currentSpaceIndex) of \(self.totalSpaces))")
         } else {
@@ -94,8 +114,10 @@ class SpaceManager: ObservableObject {
     
     // MARK: - Public Methods
     
-    func refresh() {
-        updateSpaceInfo()
+    /// Re-reads the active desktops and synchronously notifies listeners if any display switched Spaces.
+    @discardableResult
+    func refresh() -> Bool {
+        syncSpaces()
     }
     
     /// Get display name for a Space (e.g., "Desktop 1") with global numbering
@@ -121,6 +143,29 @@ class SpaceManager: ObservableObject {
     
     func currentSpaceID(forDisplayID displayID: String) -> String? {
         return displaySpaces[displayID]?.currentSpaceID
+    }
+
+    /// Returns the authoritative current Space ID for `displayID`.
+    /// When `screensHaveSeparateSpaces` is `false`, macOS reports one shared desktop
+    /// (typically under `"Main"`) for all screens; when `true`, an exact per-display
+    /// match is required so partial snapshots never alias another display's desktop.
+    func authoritativeSpaceID(
+        forDisplayID displayID: String,
+        screensHaveSeparateSpaces: Bool = NSScreen.screensHaveSeparateSpaces
+    ) -> String? {
+        if let exact = displaySpaces[displayID]?.currentSpaceID {
+            return exact
+        }
+        guard !screensHaveSeparateSpaces else {
+            return nil
+        }
+        if let main = displaySpaces["Main"]?.currentSpaceID {
+            return main
+        }
+        if displaySpaces.count == 1, let shared = displaySpaces.values.first?.currentSpaceID {
+            return shared
+        }
+        return nil
     }
     
     func displayName(forSpaceID spaceID: String, onDisplay displayID: String) -> String {
@@ -202,104 +247,211 @@ class SpaceManager: ObservableObject {
     }
 
     // MARK: - Workaround: activeSpaceDidChangeNotification can come a second after the new desktop shows
-    /// Reads the live desktop of every display. If one changed, handles it as if the notification had come.
-    /// - Returns: true if a desktop changed.
+    /// Reads the live desktop of every display through the single transition path.
+    /// If one changed, handles it synchronously so late macOS notifications do not duplicate or miss it.
+    /// - Returns: true if any display's current desktop changed.
     @discardableResult
     func catchUpWithDesktopChange() -> Bool {
-        let connection = CGSMainConnectionID()
-        guard let spacesArray = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]] else { return false }
-        let changed = spacesArray.contains { displayInfo in
-            guard let displayID = displayInfo["Display Identifier"] as? String,
-                  let current = displayInfo["Current Space"] as? [String: Any],
-                  let liveID = Self.spaceKey(from: current),
-                  let knownID = displaySpaces[displayID]?.currentSpaceID else { return false }
-            return liveID != knownID
-        }
-        if changed {
-            debugLog("SpaceManager", " Desktop changed before macOS reported it, catching up")
-            handleSpaceChange()
-        }
-        return changed
+        syncSpaces()
     }
 
-    /// Reads the desktops again and reports any change, for the primary display and per display
-    private func handleSpaceChange() {
-        let previousSpaceID = currentSpaceID
-        let previousDisplaySpaces = displaySpaces
-        updateSpaceInfo()
-        
-        // Check primary display Space change (backward compatibility)
-        if currentSpaceID != previousSpaceID {
-            logger.info("Space changed: \(previousSpaceID) -> \(self.currentSpaceID) (\(self.currentSpaceDisplayName))")
-            onSpaceChanged?(currentSpaceID)
+    /// Processes a macOS `activeSpaceDidChangeNotification` through the shared sync path.
+    func handleSpaceChange() {
+        _ = syncSpaces()
+    }
+
+    /// Reads the current snapshot and applies it through the single diff + callback path.
+    @discardableResult
+    func syncSpaces() -> Bool {
+        syncSpacesResult() == .changed
+    }
+
+    /// Reads the current snapshot and distinguishes a real transition, no change, and an unreadable Spaces query.
+    /// Re-entrant calls made while delivering callbacks are queued and processed strictly in order afterward.
+    @discardableResult
+    func syncSpacesResult() -> SyncResult {
+        if isDeliveringNotifications {
+            pendingResyncRequested = true
+            return .unchanged
         }
-        
-        for (displayID, info) in displaySpaces {
-            let previousInfo = previousDisplaySpaces[displayID]
-            if previousInfo?.currentSpaceID != info.currentSpaceID {
-                logger.info("Display \(displayID) Space changed: \(previousInfo?.currentSpaceID ?? "none") -> \(info.currentSpaceID)")
-                onDisplaySpaceChanged?(displayID, info.currentSpaceID)
+        guard let snapshot = readSnapshot(),
+              !snapshot.displayOrder.isEmpty,
+              !snapshot.displaySpaces.isEmpty else {
+            if displaySpaces.isEmpty {
+                setFallbackSpaceInfo()
+            }
+            return .unavailable
+        }
+        return applySnapshot(snapshot, notify: true) ? .changed : .unchanged
+    }
+
+    /// Applies `snapshot` and optionally notifies listeners synchronously when any display changed Spaces.
+    /// State properties are updated before firing callbacks, and nested `refresh()` / `syncSpaces()` calls
+    /// are drained sequentially after the current callbacks finish so transitions never arrive out of order.
+    @discardableResult
+    func applySnapshot(_ snapshot: SpaceSnapshot, notify: Bool) -> Bool {
+        guard !snapshot.displayOrder.isEmpty, !snapshot.displaySpaces.isEmpty else {
+            if displaySpaces.isEmpty {
+                setFallbackSpaceInfo()
+            }
+            return false
+        }
+
+        var anyChange = applySingleSnapshot(snapshot, notify: notify)
+
+        if notify {
+            while pendingResyncRequested {
+                pendingResyncRequested = false
+                guard let nextSnapshot = readSnapshot(),
+                      !nextSnapshot.displayOrder.isEmpty,
+                      !nextSnapshot.displaySpaces.isEmpty else {
+                    break
+                }
+                if applySingleSnapshot(nextSnapshot, notify: true) {
+                    anyChange = true
+                }
             }
         }
+
+        return anyChange
     }
-    
-    private func updateSpaceInfo() {
+
+    private func applySingleSnapshot(_ snapshot: SpaceSnapshot, notify: Bool) -> Bool {
+        let previousSpaceID = currentSpaceID
+        let previousDisplaySpaces = displaySpaces
+
+        let newDisplaySpaces = snapshot.displaySpaces
+        let newDisplayOrder = snapshot.displayOrder.filter { newDisplaySpaces[$0] != nil }
+        guard let primaryDisplayID = newDisplayOrder.first,
+              let primaryInfo = newDisplaySpaces[primaryDisplayID] else {
+            if displaySpaces.isEmpty {
+                setFallbackSpaceInfo()
+            }
+            return false
+        }
+
+        if allSpaceIDs != primaryInfo.spaceIDs { allSpaceIDs = primaryInfo.spaceIDs }
+        if totalSpaces != primaryInfo.spaceIDs.count { totalSpaces = primaryInfo.spaceIDs.count }
+        if currentSpaceID != primaryInfo.currentSpaceID { currentSpaceID = primaryInfo.currentSpaceID }
+        if currentSpaceIndex != primaryInfo.currentSpaceIndex { currentSpaceIndex = primaryInfo.currentSpaceIndex }
+
+        if displayOrder != newDisplayOrder { displayOrder = newDisplayOrder }
+        if displaySpaces != newDisplaySpaces { displaySpaces = newDisplaySpaces }
+
+        let primaryChanged = currentSpaceID != previousSpaceID
+        let changedDisplays: [(displayID: String, previousSpaceID: String?, newSpaceID: String)] = newDisplayOrder.compactMap { displayID in
+            guard let info = newDisplaySpaces[displayID] else { return nil }
+            let previousID = previousDisplaySpaces[displayID]?.currentSpaceID
+            guard previousID != info.currentSpaceID else { return nil }
+            return (displayID, previousID, info.currentSpaceID)
+        }
+
+        if notify {
+            let wasDelivering = isDeliveringNotifications
+            isDeliveringNotifications = true
+            defer { isDeliveringNotifications = wasDelivering }
+
+            if primaryChanged {
+                logger.info("Space changed: \(previousSpaceID) -> \(self.currentSpaceID) (\(self.currentSpaceDisplayName))")
+                onSpaceChanged?(currentSpaceID)
+            }
+            for change in changedDisplays {
+                logger.info("Display \(change.displayID) Space changed: \(change.previousSpaceID ?? "none") -> \(change.newSpaceID)")
+                onDisplaySpaceChanged?(change.displayID, change.newSpaceID)
+            }
+            for displayID in newDisplayOrder {
+                guard let info = newDisplaySpaces[displayID] else { continue }
+                if previousDisplaySpaces[displayID]?.spaceIDs != info.spaceIDs {
+                    onRegularSpacesOrderUpdated?(displayID, info.spaceIDs)
+                }
+            }
+        }
+
+        logger.debug("Updated Space info: \(newDisplaySpaces.count) displays, primary has \(self.totalSpaces) spaces")
+        return primaryChanged || !changedDisplays.isEmpty
+    }
+
+    private func readSnapshot() -> SpaceSnapshot? {
+        if let snapshotProvider {
+            return snapshotProvider()
+        }
+        return readLiveSpaceSnapshot()
+    }
+
+    private func readLiveSpaceSnapshot() -> SpaceSnapshot? {
         let connection = CGSMainConnectionID()
-        debugLog("SpaceManager"," updateSpaceInfo called, connection=\(connection)")
+        debugLog("SpaceManager"," readLiveSpaceSnapshot called, connection=\(connection)")
         
         guard let spacesArray = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]] else {
             logger.warning("Failed to get managed display spaces")
             debugLog("SpaceManager"," CGSCopyManagedDisplaySpaces returned nil!")
-            setFallbackSpaceInfo()
-            return
+            return nil
         }
         
         debugLog("SpaceManager"," Got \(spacesArray.count) display(s)")
         
         let activeSpaceID = CGSGetActiveSpace(connection)
         debugLog("SpaceManager"," CGSGetActiveSpace returned: \(activeSpaceID)")
-        
+
+        return Self.parseLiveSpaceSnapshot(rawDisplays: spacesArray, activeSpaceID: activeSpaceID)
+    }
+
+    /// Parses the raw `CGSCopyManagedDisplaySpaces` array into a `SpaceSnapshot`.
+    /// Only falls back to the global `activeSpaceID` when a single display entry is present,
+    /// so a malformed secondary display entry never inherits another display's active Space.
+    nonisolated static func parseLiveSpaceSnapshot(
+        rawDisplays: [[String: Any]],
+        activeSpaceID: UInt64
+    ) -> SpaceSnapshot {
         // Structure: [{ "Display Identifier": "...", "Spaces": [...], "Current Space": {...} }, ...]
         var newDisplaySpaces: [String: DisplaySpaceInfo] = [:]
-        var primaryDisplayProcessed = false
-        
-        for (displayIndex, displayInfo) in spacesArray.enumerated() {
-            debugLog("SpaceManager"," === Display \(displayIndex) raw keys: \(displayInfo.keys.sorted()) ===")
-            if let dispID = displayInfo["Display Identifier"] {
-                debugLog("SpaceManager"," Display Identifier: \(dispID)")
-            }
-            
+        var newDisplayOrder: [String] = []
+        let allowGlobalActiveFallback = rawDisplays.count == 1 && activeSpaceID != 0
+
+        for (displayIndex, displayInfo) in rawDisplays.enumerated() {
             guard let spaces = displayInfo["Spaces"] as? [[String: Any]],
                   let currentSpaceInfo = displayInfo["Current Space"] as? [String: Any] else {
-                debugLog("SpaceManager"," Display \(displayIndex): Failed to parse spaces/currentSpaceInfo")
-                debugLog("SpaceManager"," Spaces type: \(type(of: displayInfo["Spaces"]))")
-                debugLog("SpaceManager"," Current Space type: \(type(of: displayInfo["Current Space"]))")
                 continue
             }
-            
+
             let displayID = displayInfo["Display Identifier"] as? String ?? "display-\(displayIndex)"
-            debugLog("SpaceManager"," Processing display: \(displayID), spaces count: \(spaces.count)")
-            debugLog("SpaceManager"," Current Space raw: \(currentSpaceInfo)")
-            
-            let displayCurrentSpaceID = extractSpaceID(from: currentSpaceInfo, fallbackID: activeSpaceID) ?? "space-\(activeSpaceID)"
-            
+
             var displaySpaceIDs: [String] = []
+            var canonicalKeyByNumericID: [UInt64: String] = [:]
             for space in spaces {
                 // Type 0 = regular desktop, Type 4 = fullscreen app
                 let spaceType = space["type"] as? Int ?? 0
-                guard spaceType == 0 else { continue }
-                
                 if let spaceID = extractSpaceID(from: space, fallbackID: nil) {
-                    displaySpaceIDs.append(spaceID)
+                    if let managedID = (space["ManagedSpaceID"] as? NSNumber)?.uint64Value {
+                        canonicalKeyByNumericID[managedID] = spaceID
+                    }
+                    if let id64 = (space["id64"] as? NSNumber)?.uint64Value {
+                        canonicalKeyByNumericID[id64] = spaceID
+                    }
+                    if spaceType == 0 {
+                        displaySpaceIDs.append(spaceID)
+                    }
                 }
             }
-            
+
+            let resolvedCurrentSpaceID: String?
+            if let key = Self.spaceKey(from: currentSpaceInfo) {
+                resolvedCurrentSpaceID = key
+            } else if allowGlobalActiveFallback {
+                resolvedCurrentSpaceID = canonicalKeyByNumericID[activeSpaceID] ?? "space-\(activeSpaceID)"
+            } else {
+                resolvedCurrentSpaceID = nil
+            }
+            guard let displayCurrentSpaceID = resolvedCurrentSpaceID else {
+                continue
+            }
+
             if displaySpaceIDs.isEmpty {
                 displaySpaceIDs = [displayCurrentSpaceID]
             }
-            
+
             let displayCurrentIndex = displaySpaceIDs.firstIndex(of: displayCurrentSpaceID).map { $0 + 1 } ?? 1
-            
+
             let info = DisplaySpaceInfo(
                 displayID: displayID,
                 spaceIDs: displaySpaceIDs,
@@ -307,38 +459,14 @@ class SpaceManager: ObservableObject {
                 currentSpaceIndex: displayCurrentIndex
             )
             newDisplaySpaces[displayID] = info
-            
-            debugLog("SpaceManager"," Display \(displayID): \(displaySpaceIDs.count) spaces, current=\(displayCurrentSpaceID) (index \(displayCurrentIndex))")
-            
-            // First display is primary - update backward-compatible properties
-            if !primaryDisplayProcessed {
-                allSpaceIDs = displaySpaceIDs
-                totalSpaces = displaySpaceIDs.count
-                currentSpaceID = displayCurrentSpaceID
-                currentSpaceIndex = displayCurrentIndex
-                primaryDisplayProcessed = true
-            }
+            newDisplayOrder.append(displayID)
         }
-        
-        displayOrder = spacesArray.enumerated()
-            .map { $0.element["Display Identifier"] as? String ?? "display-\($0.offset)" }
-            .filter { newDisplaySpaces[$0] != nil }
-        displaySpaces = newDisplaySpaces
 
-        for (displayID, info) in newDisplaySpaces {
-            onRegularSpacesOrderUpdated?(displayID, info.spaceIDs)
-        }
-        
-        if !primaryDisplayProcessed {
-            setFallbackSpaceInfo()
-        }
-        
-        logger.debug("Updated Space info: \(newDisplaySpaces.count) displays, primary has \(self.totalSpaces) spaces")
-        debugLog("SpaceManager"," Final: \(newDisplaySpaces.count) displays, primarySpaces=\(totalSpaces), currentSpaceIndex=\(currentSpaceIndex)")
+        return SpaceSnapshot(displayOrder: newDisplayOrder, displaySpaces: newDisplaySpaces)
     }
     
     /// Returns nil only if fallbackID is nil and no ID found in spaceInfo
-    private func extractSpaceID(from spaceInfo: [String: Any], fallbackID: UInt64?) -> String? {
+    private nonisolated static func extractSpaceID(from spaceInfo: [String: Any], fallbackID: UInt64?) -> String? {
         if let key = Self.spaceKey(from: spaceInfo) {
             return key
         } else if let fallback = fallbackID {

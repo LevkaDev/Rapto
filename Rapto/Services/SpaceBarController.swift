@@ -18,6 +18,130 @@ extension Notification.Name {
     static let spaceBarMoveDidEnd = Notification.Name("SpaceBarMoveDidEnd")
 }
 
+/// Identifies a single Desktops Bar desktop-creation or desktop-switch operation so callers
+/// (such as Workspace open) can cancel only their own navigation without disrupting unrelated work.
+nonisolated struct SpaceBarNavigationHandle: Equatable, Hashable, Sendable {
+    let id: UInt64
+}
+
+nonisolated enum SpaceBarNavigationOutcome: Equatable, Sendable {
+    case completed(spaceKey: String?)
+    case failed(reason: String)
+    case cancelled
+}
+
+nonisolated struct SpaceBarAddedDesktop: Equatable, Sendable {
+    let id: UInt64
+    let key: String?
+}
+
+nonisolated enum SpaceBarAddDesktopOutcome: Equatable, Sendable {
+    case added(SpaceBarAddedDesktop)
+    case failed(reason: String)
+    case cancelled
+}
+
+@MainActor
+struct SpaceBarNavigationTracker {
+    typealias AddDesktopCompletion = (SpaceBarAddDesktopOutcome) -> Void
+
+    private var nextHandleID: UInt64 = 0
+    private(set) var switchGeneration: Int = 0
+    private(set) var activeSwitchHandle: SpaceBarNavigationHandle?
+    private(set) var activeAddDesktopHandle: SpaceBarNavigationHandle?
+    private var pendingAddDesktopCompletions: [SpaceBarNavigationHandle: AddDesktopCompletion] = [:]
+
+    var isAddingDesktop: Bool {
+        activeAddDesktopHandle != nil
+    }
+
+    mutating func allocateHandle() -> SpaceBarNavigationHandle {
+        nextHandleID &+= 1
+        return SpaceBarNavigationHandle(id: nextHandleID)
+    }
+
+    @discardableResult
+    mutating func beginSwitch(handle: SpaceBarNavigationHandle?) -> Int {
+        switchGeneration += 1
+        activeSwitchHandle = handle
+        return switchGeneration
+    }
+
+    mutating func invalidateSwitch() {
+        switchGeneration += 1
+        activeSwitchHandle = nil
+    }
+
+    /// Disarms the retry loop for a switch that has already settled, without touching any newer switch.
+    mutating func disarmSwitch(generation: Int, handle: SpaceBarNavigationHandle?) {
+        if switchGeneration == generation {
+            switchGeneration += 1
+            if handle == nil || activeSwitchHandle == handle {
+                activeSwitchHandle = nil
+            }
+        } else if let handle, activeSwitchHandle == handle {
+            activeSwitchHandle = nil
+            switchGeneration += 1
+        }
+    }
+
+    mutating func beginAddDesktop(
+        handle: SpaceBarNavigationHandle,
+        completion: @escaping AddDesktopCompletion
+    ) -> Bool {
+        guard activeAddDesktopHandle == nil else {
+            return false
+        }
+        activeAddDesktopHandle = handle
+        pendingAddDesktopCompletions[handle] = completion
+        return true
+    }
+
+    func isOwningMissionControl(_ handle: SpaceBarNavigationHandle) -> Bool {
+        activeAddDesktopHandle == handle && pendingAddDesktopCompletions[handle] != nil
+    }
+
+    /// Releases the Mission Control busy lock once the new desktop exists while keeping `handle`'s
+    /// completion registered through the post-close settle delay, so a second `addDesktop` starting
+    /// within 0.15s cannot cancel the first caller's callback.
+    mutating func releaseMissionControl(for handle: SpaceBarNavigationHandle) {
+        if activeAddDesktopHandle == handle {
+            activeAddDesktopHandle = nil
+        }
+    }
+
+    mutating func takeAddDesktopCompletion(
+        for handle: SpaceBarNavigationHandle
+    ) -> (ownsMissionControl: Bool, completion: AddDesktopCompletion)? {
+        guard let completion = pendingAddDesktopCompletions.removeValue(forKey: handle) else {
+            return nil
+        }
+        let ownsMissionControl = activeAddDesktopHandle == handle
+        if ownsMissionControl {
+            activeAddDesktopHandle = nil
+        }
+        return (ownsMissionControl, completion)
+    }
+
+    /// Cancels only the navigation owned by `handle`, leaving unrelated switches or add-desktop flows intact.
+    mutating func cancel(handle: SpaceBarNavigationHandle) -> (
+        cancelledSwitch: Bool,
+        shouldCloseMissionControl: Bool,
+        addDesktopCompletion: AddDesktopCompletion?
+    ) {
+        var cancelledSwitch = false
+        if activeSwitchHandle == handle {
+            activeSwitchHandle = nil
+            switchGeneration += 1
+            cancelledSwitch = true
+        }
+        if let taken = takeAddDesktopCompletion(for: handle) {
+            return (cancelledSwitch, taken.ownsMissionControl, taken.completion)
+        }
+        return (cancelledSwitch, false, nil)
+    }
+}
+
 private let logger = Logger(subsystem: "app.rapto.mac", category: "SpaceBar")
 
 /// Electron apps such as HEY do not answer `_AXWindowID`, but this works for them.
@@ -236,10 +360,20 @@ final class SpaceBarController: ObservableObject {
     private var cycleIndex: [String: Int] = [:]
     /// Remembers each desktop's app icon order across refreshes so focus changes do not shuffle icons.
     private var glyphOrderBySpace: [UInt64: [pid_t]] = [:]
-    private var switchGeneration = 0
+    private var navigationTracker = SpaceBarNavigationTracker()
     private var didAskForSwitchPermission = false
     /// Work to do once a desktop is on screen. Returns false to try again later.
-    private var pendingAction: (spaceID: UInt64, displayID: String, token: Int, settleDelay: TimeInterval, run: () -> Bool)?
+    private var pendingAction: (
+        spaceID: UInt64,
+        displayID: String,
+        token: Int,
+        handle: SpaceBarNavigationHandle?,
+        switchGeneration: Int?,
+        sawTargetSpace: Bool,
+        settleDelay: TimeInterval,
+        run: () -> Bool,
+        onAbort: ((SpaceBarNavigationOutcome) -> Void)?
+    )?
     private var actionToken = 0
     /// Frames of each desktop segment in its pill, for finding the right-clicked desktop.
     private var segmentFrames: [String: [UInt64: CGRect]] = [:]
@@ -481,9 +615,9 @@ final class SpaceBarController: ObservableObject {
     /// Switch to a desktop. A click on the number does not activate an app.
     func switchTo(spaceID: UInt64, displayID: String) {
         onUserUsedDesktopsBar?()
-        pendingAction = nil
+        clearPendingAction(notify: .cancelled)
         askForSwitchPermissionIfNeeded()
-        startSwitch(spaceID: spaceID, displayID: displayID)
+        _ = startSwitch(spaceID: spaceID, displayID: displayID, handle: nil)
     }
 
     /// Current desktop number (1-based) and regular desktop count for a display,
@@ -553,13 +687,50 @@ final class SpaceBarController: ObservableObject {
 
     /// Run a menu action for a desktop. Switches to it first, so the result is on screen.
     func perform(on spaceID: UInt64, displayID: String, _ action: @escaping () -> Void) {
+        perform(on: spaceID, displayID: displayID, handle: nil) { outcome in
+            if case .completed = outcome {
+                action()
+            }
+        }
+    }
+
+    /// Switches to `spaceID` on `displayID` (if not already current) under an optional caller-owned
+    /// navigation handle, always invoking `completion` once with `.completed`, `.failed`, or `.cancelled`.
+    func perform(
+        on spaceID: UInt64,
+        displayID: String,
+        handle: SpaceBarNavigationHandle?,
+        completion: @escaping (SpaceBarNavigationOutcome) -> Void
+    ) {
+        var finished = false
+        let finish: (SpaceBarNavigationOutcome) -> Void = { outcome in
+            guard !finished else { return }
+            finished = true
+            completion(outcome)
+        }
+
         if spaceIsCurrent(spaceID, on: displayID) {
-            pendingAction = nil
-            action()
+            clearPendingAction(notify: .cancelled)
+            finish(.completed(spaceKey: spaceKey(forDesktopID: spaceID, on: displayID)))
             return
         }
-        whenOnScreen(spaceID, displayID: displayID) {
-            action()
+        guard AXIsProcessTrusted() else {
+            askForSwitchPermissionIfNeeded()
+            finish(.failed(reason: "accessibility permission required"))
+            return
+        }
+        whenOnScreen(spaceID, displayID: displayID, handle: handle, onAbort: finish) { [weak self] in
+            guard let self else { return true }
+            if let current = self.pendingAction, current.handle == handle {
+                if let startedGen = current.switchGeneration {
+                    self.navigationTracker.disarmSwitch(generation: startedGen, handle: handle)
+                }
+                self.pendingAction = nil
+                self.actionToken += 1
+            } else if let handle {
+                _ = self.navigationTracker.cancel(handle: handle)
+            }
+            finish(.completed(spaceKey: self.spaceKey(forDesktopID: spaceID, on: displayID)))
             return true
         }
     }
@@ -809,7 +980,7 @@ final class SpaceBarController: ObservableObject {
             target: spaces.first { $0.id == targetID }?.key
         )
         if current == sourceID, self.window(window.windowID, isOn: sourceID) {
-            pendingAction = nil
+            clearPendingAction(notify: .cancelled)
             beginMove(window, to: targetID, displayID: displayID, home: home, keys: keys)
             return
         }
@@ -1026,7 +1197,25 @@ final class SpaceBarController: ObservableObject {
     // MARK: - Adding desktops
 
     static let addDesktopSegmentID = UInt64.max
-    private var isAddingDesktop = false
+    private var isAddingDesktop: Bool { navigationTracker.isAddingDesktop }
+
+    /// Allocates a unique handle that scopes a caller's desktop creation or switch so cancellation
+    /// affects only that operation and never interrupts unrelated Desktops Bar work.
+    func allocateNavigationHandle() -> SpaceBarNavigationHandle {
+        navigationTracker.allocateHandle()
+    }
+
+    /// Cancels only the desktop-creation or desktop-switch operation identified by `handle`.
+    func cancelDesktopNavigation(_ handle: SpaceBarNavigationHandle) {
+        if pendingAction?.handle == handle {
+            clearPendingAction(notify: .cancelled)
+        }
+        let cancelled = navigationTracker.cancel(handle: handle)
+        if cancelled.shouldCloseMissionControl {
+            closeMissionControl()
+        }
+        cancelled.addDesktopCompletion?(.cancelled)
+    }
 
     // MARK: - Workaround:
     // Cause: With SIP enabled, a new desktop that the Dock knows about can only be
@@ -1035,66 +1224,101 @@ final class SpaceBarController: ObservableObject {
     //          Accessibility and closes it. Hammerspoon does the same.
     /// Adds a desktop at the end on this display. Calls `then` with its id once it exists.
     func addDesktop(displayID: String, then: ((UInt64) -> Void)? = nil) {
-        guard !isAddingDesktop else { return }
-        guard AXIsProcessTrusted() else {
-            askForSwitchPermissionIfNeeded()
+        addDesktop(displayID: displayID, handle: nil) { outcome in
+            if case .added(let desktop) = outcome {
+                then?(desktop.id)
+            }
+        }
+    }
+
+    /// Adds a desktop at the end on `displayID` under an optional caller-owned navigation handle,
+    /// always reporting `.added`, `.failed`, or `.cancelled` once.
+    func addDesktop(
+        displayID: String,
+        handle: SpaceBarNavigationHandle?,
+        completion: @escaping (SpaceBarAddDesktopOutcome) -> Void
+    ) {
+        let opHandle = handle ?? allocateNavigationHandle()
+        guard !navigationTracker.isAddingDesktop else {
+            completion(.failed(reason: "already adding desktop"))
             return
         }
-        guard let before = desktopLayout(on: displayID)?.ids else { return }
-        isAddingDesktop = true
+        guard AXIsProcessTrusted() else {
+            askForSwitchPermissionIfNeeded()
+            completion(.failed(reason: "accessibility permission required"))
+            return
+        }
+        guard let before = desktopLayout(on: displayID)?.ids else {
+            completion(.failed(reason: "desktop layout unavailable"))
+            return
+        }
+        guard navigationTracker.beginAddDesktop(handle: opHandle, completion: completion) else {
+            completion(.failed(reason: "already adding desktop"))
+            return
+        }
         logger.notice("Add desktop: opening Mission Control, \(before.count) desktops")
         NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Mission Control.app"))
         pressAddDesktop(displayID: displayID, before: before,
-                        deadline: Date().addingTimeInterval(2.0), then: then)
+                        deadline: Date().addingTimeInterval(2.0), handle: opHandle)
     }
 
     private func pressAddDesktop(
         displayID: String, before: [UInt64],
-        deadline: Date, then: ((UInt64) -> Void)?
+        deadline: Date, handle: SpaceBarNavigationHandle
     ) {
+        guard navigationTracker.isOwningMissionControl(handle) else { return }
         guard let button = addDesktopButton(displayID: displayID) else {
             if Date() < deadline {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-                    self?.pressAddDesktop(displayID: displayID, before: before, deadline: deadline, then: then)
+                    self?.pressAddDesktop(displayID: displayID, before: before, deadline: deadline, handle: handle)
                 }
                 return
             }
             logger.notice("Add desktop: no add button in Mission Control")
-            isAddingDesktop = false
+            let taken = navigationTracker.takeAddDesktopCompletion(for: handle)
             closeMissionControl()
             NSSound.beep()
+            taken?.completion(.failed(reason: "no add button in Mission Control"))
             return
         }
         let status = AXUIElementPerformAction(button, kAXPressAction as CFString)
         logger.notice("Add desktop: pressed (\(status.rawValue))")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            guard let self else { return }
+            guard let self, self.navigationTracker.isOwningMissionControl(handle) else { return }
             self.closeMissionControl()
             self.waitForNewDesktop(displayID: displayID, before: before,
-                                   deadline: Date().addingTimeInterval(2.0), then: then)
+                                   deadline: Date().addingTimeInterval(2.0), handle: handle)
         }
     }
 
-    private func waitForNewDesktop(displayID: String, before: [UInt64], deadline: Date, then: ((UInt64) -> Void)?) {
+    private func waitForNewDesktop(
+        displayID: String, before: [UInt64], deadline: Date, handle: SpaceBarNavigationHandle
+    ) {
+        guard navigationTracker.isOwningMissionControl(handle) else { return }
         let ids = desktopLayout(on: displayID)?.ids ?? []
         let newID = ids.last(where: { !before.contains($0) })
         let open = isMissionControlOpen
         // Mission Control has to be gone before a window can be grabbed.
         if let newID, !open {
             logger.notice("Add desktop: desktop \(newID) added")
-            isAddingDesktop = false
+            navigationTracker.releaseMissionControl(for: handle)
             refresh()
             NotificationCenter.default.post(name: .raptoTourDidAddDesktop, object: nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                then?(newID)
+            let createdKey = spaceKey(forDesktopID: newID, on: displayID)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self,
+                      let taken = self.navigationTracker.takeAddDesktopCompletion(for: handle) else { return }
+                let resolvedKey = self.spaceKey(forDesktopID: newID, on: displayID) ?? createdKey
+                taken.completion(.added(SpaceBarAddedDesktop(id: newID, key: resolvedKey)))
             }
             return
         }
         guard Date() < deadline else {
             logger.notice("Add desktop: timed out, new desktop \(newID ?? 0), \(ids.count) desktops, Mission Control open \(open)")
-            isAddingDesktop = false
+            let taken = navigationTracker.takeAddDesktopCompletion(for: handle)
             closeMissionControl()
             NSSound.beep()
+            taken?.completion(.failed(reason: "timed out waiting for new desktop"))
             return
         }
         // Escape is ignored while the new desktop slides in, so keep asking.
@@ -1102,7 +1326,7 @@ final class SpaceBarController: ObservableObject {
             closeMissionControl()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.waitForNewDesktop(displayID: displayID, before: before, deadline: deadline, then: then)
+            self?.waitForNewDesktop(displayID: displayID, before: before, deadline: deadline, handle: handle)
         }
     }
 
@@ -1892,11 +2116,11 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func switchByHotKey(_ move: inout WindowMove) {
-        switchGeneration += 1
+        navigationTracker.invalidateSwitch()
         move.restoreHotKey = pressSwitchHotKey(toward: move.targetID, displayID: move.displayID)
         if move.restoreHotKey == nil {
             logger.notice("Move: no desktop shortcut, falling back to the swipe")
-            startSwitch(spaceID: move.targetID, displayID: move.displayID)
+            _ = startSwitch(spaceID: move.targetID, displayID: move.displayID, handle: nil)
         }
     }
 
@@ -2548,15 +2772,35 @@ final class SpaceBarController: ObservableObject {
         return value as? String
     }
 
-    private func whenOnScreen(_ spaceID: UInt64, displayID: String, fastSettle: Bool = false, run: @escaping () -> Bool) {
+    private func clearPendingAction(notify outcome: SpaceBarNavigationOutcome?) {
+        let previous = pendingAction
+        pendingAction = nil
+        actionToken += 1
+        if let previous, let startedGen = previous.switchGeneration {
+            navigationTracker.disarmSwitch(generation: startedGen, handle: previous.handle)
+        }
+        if let outcome {
+            previous?.onAbort?(outcome)
+        }
+    }
+
+    private func whenOnScreen(
+        _ spaceID: UInt64,
+        displayID: String,
+        fastSettle: Bool = false,
+        handle: SpaceBarNavigationHandle? = nil,
+        onAbort: ((SpaceBarNavigationOutcome) -> Void)? = nil,
+        run: @escaping () -> Bool
+    ) {
         askForSwitchPermissionIfNeeded()
+        clearPendingAction(notify: .cancelled)
         actionToken += 1
         let token = actionToken
         let settleDelay: TimeInterval = fastSettle ? 0.12 : 0.4
-        pendingAction = (spaceID, displayID, token, settleDelay, run)
-        if !spaceIsCurrent(spaceID, on: displayID) {
-            startSwitch(spaceID: spaceID, displayID: displayID)
-        }
+        let startedSwitchGeneration: Int? = spaceIsCurrent(spaceID, on: displayID)
+            ? nil
+            : startSwitch(spaceID: spaceID, displayID: displayID, handle: handle)
+        pendingAction = (spaceID, displayID, token, handle, startedSwitchGeneration, false, settleDelay, run, onAbort)
         // Under Window Flow's curtain, poll frequently so the instant DockSpaceSwipe raises the
         // target window behind the curtain instead of 600 ms later in plain view.
         if fastSettle {
@@ -2582,7 +2826,7 @@ final class SpaceBarController: ObservableObject {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
             if self?.pendingAction?.token == token {
-                self?.pendingAction = nil
+                self?.clearPendingAction(notify: .failed(reason: "desktop switch timed out"))
             }
         }
     }
@@ -2639,14 +2883,15 @@ final class SpaceBarController: ObservableObject {
         return 0
     }
 
-    private func startSwitch(spaceID: UInt64, displayID: String) {
-        switchGeneration += 1
-        let generation = switchGeneration
+    @discardableResult
+    private func startSwitch(spaceID: UInt64, displayID: String, handle: SpaceBarNavigationHandle? = nil) -> Int {
+        let generation = navigationTracker.beginSwitch(handle: handle)
         // The click is still the current mouse event. Posting the swipe on the
         // next turn lets that event finish first.
         DispatchQueue.main.async { [weak self] in
             self?.step(toward: spaceID, on: displayID, generation: generation, remaining: 8)
         }
+        return generation
     }
 
     /// macOS drops the desktop swipe unless this app is allowed to control the computer.
@@ -2664,7 +2909,7 @@ final class SpaceBarController: ObservableObject {
     private func step(
         toward spaceID: UInt64, on displayID: String, generation: Int, remaining: Int, resentDropped: Bool = false
     ) {
-        guard generation == switchGeneration, remaining > 0 else { return }
+        guard generation == navigationTracker.switchGeneration, remaining > 0 else { return }
         guard let layout = desktopLayout(on: displayID),
               let target = layout.ids.firstIndex(of: spaceID) else { return }
         if layout.currentIndex == target {
@@ -2673,7 +2918,7 @@ final class SpaceBarController: ObservableObject {
         let before = layout.currentIndex
         DockSpaceSwipe.post(towardHigherIndex: target > before, count: abs(target - before))
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, generation == self.switchGeneration,
+            guard let self, generation == self.navigationTracker.switchGeneration,
                   let latest = self.desktopLayout(on: displayID), latest.currentIndex != target else { return }
             // Right after Mission Control closes the Dock can drop the whole swipe. Send it
             // once more, never in a loop: a Dock that keeps ignoring swipes must be left alone.
@@ -2702,10 +2947,29 @@ final class SpaceBarController: ObservableObject {
     // Context: The icon and the menu act only once the target desktop has settled on screen.
     private func tryPendingAction(token: Int) {
         noteCurrentSpaces()
-        guard let pending = pendingAction, pending.token == token else { return }
+        guard var pending = pendingAction, pending.token == token else { return }
+        let onTargetSpace = spaceBecameCurrent[pending.displayID]?.id == pending.spaceID
+        if onTargetSpace {
+            if !pending.sawTargetSpace {
+                pending.sawTargetSpace = true
+                if let startedGen = pending.switchGeneration {
+                    // The swipe already reached the target desktop; disarm the 1.0s dropped-swipe retry
+                    // so a manual return before settle completes is never yanked back.
+                    navigationTracker.disarmSwitch(generation: startedGen, handle: pending.handle)
+                    pending.switchGeneration = nil
+                }
+                pendingAction = pending
+            }
+        } else if pending.sawTargetSpace {
+            clearPendingAction(notify: .cancelled)
+            return
+        }
         guard spaceHasSettled(pending.spaceID, on: pending.displayID, minAge: pending.settleDelay) else { return }
         guard pending.run() else { return }
         if pendingAction?.token == token {
+            if let startedGen = pending.switchGeneration {
+                navigationTracker.disarmSwitch(generation: startedGen, handle: pending.handle)
+            }
             pendingAction = nil
         }
     }
@@ -2813,6 +3077,20 @@ final class SpaceBarController: ObservableObject {
                   let number = idRef as? NSNumber,
                   number.uint32Value == windowID else { continue }
             return window
+        }
+        return nil
+    }
+
+    /// Resolves the `SpaceManager` space key (UUID or `"space-<id>"`) for a CGS desktop ID on `displayID`.
+    func spaceKey(forDesktopID desktopID: UInt64, on displayID: String) -> String? {
+        let connection = SpaceBarMainConnectionID()
+        guard let map = readDesktops(connection: connection) else { return nil }
+        if let match = map.desktopsByDisplay[displayID]?.first(where: { $0.id == desktopID }) {
+            return match.key
+        }
+        if !NSScreen.screensHaveSeparateSpaces,
+           let match = map.desktopsByDisplay["Main"]?.first(where: { $0.id == desktopID }) {
+            return match.key
         }
         return nil
     }
@@ -4330,7 +4608,7 @@ final class SpaceBarController: ObservableObject {
         completion: (() -> Void)? = nil
     ) {
         if spaceIsCurrent(spaceID, on: displayID) {
-            pendingAction = nil
+            clearPendingAction(notify: .cancelled)
             performFocus(pid: window.pid, windowID: window.windowID)
             completion?()
             return
