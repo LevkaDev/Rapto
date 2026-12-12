@@ -17,6 +17,9 @@ extension AppState {
     
     /// Setup lightweight window monitoring for grouping (event-based, no polling)
     func setupWindowMonitoring() {
+        guard !isPaused, !isGlobalWindowMonitoringActive else { return }
+        isGlobalWindowMonitoringActive = true
+        guard startsServices else { return }
         debugLog("AppState"," Setting up window monitoring for grouping")
         
         let currentWindows = windowManager.enumerateWindows()
@@ -39,14 +42,20 @@ extension AppState {
 
     // MARK: - Auto-Grouping for Manual Mode
     
-    func setupManualModeGroupingObservers() {
-        // Check if ANY screen has active layout (not just default state)
-        let anyScreenHasActiveLayout = !layoutManager.screensWithActiveLayouts.isEmpty
+    func setupManualModeGroupingObservers(forScreenID updatedScreenID: String? = nil) {
+        guard !isPaused else {
+            removeManualModeGroupingObservers()
+            debugLog("AppState"," Paused, not setting up manual mode grouping observers")
+            return
+        }
+        // Check if ANY non-pending screen has active layout (not just default state)
+        let anyScreenHasActiveLayout = layoutManager.screensWithActiveLayouts.contains { !isScreenPendingResume($0) }
         
         // Also check for screens with saved Manual mode config (layout not yet active)
         // This allows observers to be set up BEFORE any windows appear on empty screens
         let hasManualModeSavedConfig = NSScreen.screens.contains { screen in
             let screenID = screenManager.identifier(for: screen)
+            guard !isScreenPendingResume(screenID) else { return false }
             let screenSpaceID = spaceID(for: screen)
             let config = configuration(forSpaceID: screenSpaceID, screenID: screenID)
             return config.mode == .manualAssignment && config.templateID != nil
@@ -57,10 +66,42 @@ extension AppState {
         debugLog("AppState"," ========== setupManualModeGroupingObservers ==========")
         debugLog("AppState"," isGroupingEnabled=\(isGroupingEnabled), autoGroupSameApp=\(autoGroupSameApp), anyScreenActive=\(anyScreenHasActiveLayout), hasSavedConfig=\(hasManualModeSavedConfig)")
         
-        removeManualModeGroupingObservers()
-        
         guard isGroupingEnabled, autoGroupSameApp, shouldSetupObservers else {
+            removeManualModeGroupingObservers()
             debugLog("AppState"," Guard failed, not setting up observers")
+            return
+        }
+
+        // If Manual grouping observers are ALREADY running (e.g. another display already resumed
+        // into Manual and may have a pending new-window check), incrementally attach AX observers
+        // for the newly restored screen's slots without cancelling pending checks or overwriting
+        // `lastKnownWindowIDs` for other displays.
+        if isManualGroupingObserversActive {
+            let screenIDsToSync = updatedScreenID.map { [$0] } ?? layoutManager.screensWithActiveLayouts
+            for screenID in screenIDsToSync where !isScreenPendingResume(screenID) {
+                let screenState = layoutManager.state(forScreenID: screenID)
+                for slot in screenState.slots {
+                    for window in slot.windows {
+                        if startsServices {
+                            setupAXObserver(for: window.ownerPID)
+                        }
+                        lastKnownWindowIDs.insert(window.windowID)
+                    }
+                }
+            }
+            return
+        }
+
+        removeManualModeGroupingObservers()
+        isManualGroupingObserversActive = true
+        isGlobalWindowMonitoringActive = true
+
+        guard startsServices else {
+            var managedIDs = Set<CGWindowID>()
+            for screenID in layoutManager.screensWithActiveLayouts where !isScreenPendingResume(screenID) {
+                managedIDs.formUnion(layoutManager.state(forScreenID: screenID).managedWindowIDs)
+            }
+            lastKnownWindowIDs = managedIDs
             return
         }
         
@@ -93,10 +134,13 @@ extension AppState {
             forName: NSWorkspace.didDeactivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] notification in
-            Task { @MainActor in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    self?.checkGroupsForClosedWindows()
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isPaused else { return }
+                let capturedPauseGen = self.pauseGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+                    self.checkGroupsForClosedWindows()
                 }
             }
         }
@@ -120,7 +164,7 @@ extension AppState {
         
         var pidsToMonitor = Set<pid_t>()
         debugLog("AppState"," screensWithActiveLayouts: \(layoutManager.screensWithActiveLayouts)")
-        for screenID in layoutManager.screensWithActiveLayouts {
+        for screenID in layoutManager.screensWithActiveLayouts where !isScreenPendingResume(screenID) {
             let screenState = layoutManager.state(forScreenID: screenID)
             debugLog("AppState"," Screen \(screenID): \(screenState.slots.count) slots, isActive=\(screenState.isActive)")
             for slot in screenState.slots {
@@ -147,6 +191,7 @@ extension AppState {
     /// Schedule a debounced check for new windows (unified mechanism)
     /// All sources of new window detection should use this method
     private func scheduleNewWindowCheck(delay: TimeInterval = 0.3) {
+        guard !isPaused else { return }
         newWindowCheckWorkItem?.cancel()
         newWindowCheckWorkItem = DispatchWorkItem { [weak self] in
             self?.checkForNewWindows()
@@ -157,12 +202,14 @@ extension AppState {
     /// A launched app can create its first window seconds later. Watching its window creation places
     /// that window at once; the later checks cover apps that aren't ready for Accessibility yet.
     private func watchLaunchedApp(_ app: NSRunningApplication) {
+        guard !isPaused else { return }
         scheduleNewWindowCheck(delay: 0.5)
         guard app.activationPolicy == .regular else { return }
         let pid = app.processIdentifier
+        let capturedPauseGen = pauseGeneration
         for delay in [0.3, 1.5, 3.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, NSRunningApplication(processIdentifier: pid) != nil else { return }
+                guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen, NSRunningApplication(processIdentifier: pid) != nil else { return }
                 self.setupAXObserver(for: pid)
                 if delay > 1 {
                     self.scheduleNewWindowCheck(delay: 0)
@@ -178,9 +225,10 @@ extension AppState {
     /// Schedule a debounced update of group indicators
     /// Used when windows are moved/resized (e.g., exiting fullscreen)
     private func debounceIndicatorUpdate() {
+        guard !isPaused else { return }
         indicatorUpdateWorkItem?.cancel()
         indicatorUpdateWorkItem = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             self.groupIndicatorManager?.updateIndicators()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: indicatorUpdateWorkItem!)
@@ -189,13 +237,14 @@ extension AppState {
     /// Handle app activation - check for new windows or slot conflicts
     /// Works across all screens with active layouts
     private func handleAppActivated(_ app: NSRunningApplication) {
+        guard !isPaused else { return }
         let appPID = app.processIdentifier
         let appBundleID = app.bundleIdentifier
         let appName = app.localizedName ?? ""
         
         debugLog("AppState"," handleAppActivated: \(appName), PID=\(appPID), bundleID=\(appBundleID ?? "nil")")
         
-        for screenID in layoutManager.screensWithActiveLayouts {
+        for screenID in layoutManager.screensWithActiveLayouts where !isScreenPendingResume(screenID) {
             let layoutState = layoutManager.state(forScreenID: screenID)
             guard layoutState.isActive else { continue }
             
@@ -227,6 +276,7 @@ extension AppState {
     }
     
     func setupAXObserver(for pid: pid_t) {
+        guard startsServices else { return }
         guard axObservers[pid] == nil else { return }
         // It is watched once it answers again (see appIsRespondingAgain)
         guard AppResponsiveness.isResponding(pid) else { return }
@@ -300,6 +350,7 @@ extension AppState {
 
     /// Called once per hang, when the first request to the app timed out.
     func appStoppedResponding(_ pid: pid_t) {
+        guard !isPaused else { return }
         showNotRespondingNotice(for: pid)
         groupIndicatorManager?.updateIndicators()
     }
@@ -311,6 +362,7 @@ extension AppState {
 
     /// The app answered a probe, or quit. Whatever was skipped while it hung is caught up with here.
     func appIsRespondingAgain(_ pid: pid_t) {
+        guard !isPaused else { return }
         groupIndicatorManager?.updateIndicators()
         guard NSRunningApplication(processIdentifier: pid) != nil else { return }
         // Drop any cached `.axUnavailable` results for this app so the immediate follow-up check
@@ -326,8 +378,10 @@ extension AppState {
         }
         scheduleNewWindowCheck()
         // The app has only just answered; give it a moment before it is asked to move windows
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.returnWindowsToSlots(ofApp: pid)
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+            self.returnWindowsToSlots(ofApp: pid)
         }
     }
 
@@ -335,9 +389,9 @@ extension AppState {
     /// that was not answering: the layout changed and they stayed where they were. Put them into
     /// their slots now without reshuffling the rest of the desktop.
     private func returnWindowsToSlots(ofApp pid: pid_t) {
-        guard AppResponsiveness.isResponding(pid), layoutManager.canPerform(operation: .idle) else { return }
+        guard !isPaused, AppResponsiveness.isResponding(pid), layoutManager.canPerform(operation: .idle) else { return }
         let visibleWindows = windowManager.enumerateWindows()
-        for screenID in layoutManager.screensWithActiveLayouts {
+        for screenID in layoutManager.screensWithActiveLayouts where !isScreenPendingResume(screenID) {
             let state = layoutManager.state(forScreenID: screenID)
             for (index, slot) in state.slots.enumerated() {
                 for window in slot.windows where window.ownerPID == pid {
@@ -365,9 +419,11 @@ extension AppState {
 
     /// Handle window restored from dock - check if slot needs to be freed
     private func handleWindowRestored() {
+        guard !isPaused else { return }
         debugLog("AppState"," Window restored from dock")
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             
             guard self.layoutManager.canPerform(operation: .idle) else {
                 debugLog("AppState"," handleWindowRestored blocked by mode: \(self.layoutManager.operationMode.description)")
@@ -392,10 +448,12 @@ extension AppState {
     
     /// Preserves window in slot so it can be restored to the same position
     private func handleWindowMinimized() {
+        guard !isPaused else { return }
         debugLog("AppState"," Window minimized - preserving slot assignment")
         // Small delay for window state to settle
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, UserSession.isActive else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen, UserSession.isActive else { return }
             
             let currentWindows = self.windowManager.enumerateWindows()
             let currentWindowIDs = Set(currentWindows.map { $0.windowID })
@@ -420,7 +478,7 @@ extension AppState {
     
     /// Checks if window moved to a screen with active layout and integrates it
     private func handleWindowMovedOrResized() {
-        guard isGroupingEnabled else { return }
+        guard !isPaused, isGroupingEnabled else { return }
         
         // Check if ANY screen is in Manual mode (not just active screen)
         // This is needed for multi-monitor where active screen might be in different mode
@@ -445,8 +503,8 @@ extension AppState {
     
     /// Check for windows on screens with layouts that aren't in any slot
     /// This handles windows moved between screens - integrates them into the target screen's layout
-    private func checkForWindowsNeedingIntegration() {
-        guard UserSession.isActive else { return }
+    func checkForWindowsNeedingIntegration(currentWindowsOverride: [WindowInfo]? = nil) {
+        guard !isPaused, UserSession.isActive else { return }
         // MARK: - Workaround: The layout in memory can belong to the desktop that was just left
         // Cause: This check runs half a second after a window moved. A desktop switch can
         //        happen in that time, and the new desktop's layout is restored only when the
@@ -462,10 +520,10 @@ extension AppState {
             debugLog("AppState", " Integration check skipped: desktop changed under us")
             return
         }
-        let currentWindows = windowManager.enumerateWindows()
+        let currentWindows = currentWindowsOverride ?? windowManager.enumerateWindows()
         let screensInFocusMode = screensShowingFocusMode(among: currentWindows)
         
-        for screenID in layoutManager.screensWithActiveLayouts where !isAutoTilingScreen(screenID) {
+        for screenID in layoutManager.screensWithActiveLayouts where !isAutoTilingScreen(screenID) && !isScreenPendingResume(screenID) {
             guard !Self.shouldSkipForFocusMode(screenID: screenID, screensInFocusMode: screensInFocusMode) else {
                 debugLog("AppState", " Integration check skipped for screen '\(screenID)': Focus Mode active on this screen")
                 continue
@@ -479,7 +537,7 @@ extension AppState {
                 let windowScreen = screenManager.screen(for: window)
                 let windowScreenID = screenManager.identifier(for: windowScreen)
                 
-                guard windowScreenID == screenID else { continue }
+                guard !isScreenPendingResume(windowScreenID), windowScreenID == screenID else { continue }
                 guard !windowIDsInSlots.contains(window.windowID) else { continue }
                 
                 let isInAnySlot = layoutManager.screensWithActiveLayouts.contains { otherScreenID in
@@ -506,6 +564,7 @@ extension AppState {
     /// Windows hidden while another user was in front come back with the same IDs.
     /// Treat the current list as the baseline so they are not taken for new windows.
     func resyncWindowsAfterSessionReturn() {
+        guard !isPaused else { return }
         handleScreensChanged()
         if spaceManager.currentSpaceID != previousSpaceID {
             handleSpaceChanged(to: spaceManager.currentSpaceID)
@@ -522,10 +581,12 @@ extension AppState {
     
     /// Removes window from slot and redistributes if needed
     private func handleWindowClosed() {
+        guard !isPaused else { return }
         debugLog("AppState"," Element destroyed - checking for closed windows")
         // Small delay for window state to settle
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, UserSession.isActive else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen, UserSession.isActive else { return }
 
             // Indicators stay hidden while a window floats or is in focus mode, so a closed one must be let go
             let forgotFloating = self.floatingWindowService?.cleanupClosedWindows() ?? false
@@ -557,7 +618,7 @@ extension AppState {
             // skipRedistribution must be true here because visibleWindowIDs
             // contains windows from ALL screens — redistribution would move cross-screen
             // windows into wrong slots. fillEmptySlotsFromGroups() handles this correctly.
-            let manualScreenIDs = self.layoutManager.screenStates.keys.filter { !self.isAutoTilingScreen($0) }
+            let manualScreenIDs = self.layoutManager.screenStates.keys.filter { !self.isAutoTilingScreen($0) && !self.isScreenPendingResume($0) }
             guard !manualScreenIDs.isEmpty else { return }
             for screenID in manualScreenIDs {
                 self.syncManualScreenSlots(forScreenID: screenID, visibleWindowIDs: currentWindowIDs)
@@ -661,7 +722,7 @@ extension AppState {
         let currentWindows = windowManager.enumerateWindows()
         let visibleWindowIDs = Set(currentWindows.map { $0.windowID })
         
-        for screenID in layoutManager.screensWithActiveLayouts where !isAutoTilingScreen(screenID) {
+        for screenID in layoutManager.screensWithActiveLayouts where !isAutoTilingScreen(screenID) && !isScreenPendingResume(screenID) {
             let screenState = layoutManager.state(forScreenID: screenID)
             guard screenState.isActive else { continue }
             
@@ -702,6 +763,14 @@ extension AppState {
     }
     
     func removeManualModeGroupingObservers() {
+        isGlobalWindowMonitoringActive = false
+        isManualGroupingObserversActive = false
+        newWindowCheckWorkItem?.cancel()
+        newWindowCheckWorkItem = nil
+        indicatorUpdateWorkItem?.cancel()
+        indicatorUpdateWorkItem = nil
+        integrationCheckWorkItem?.cancel()
+        integrationCheckWorkItem = nil
         for observer in manualModeObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
@@ -722,7 +791,39 @@ extension AppState {
         pendingSlotPlacementWindowIDs.removeAll()
     }
     
-    private func checkForNewWindows() {
+    /// Identifies displays whose desktop Space has a confirmed change, a confirmed unhandled
+    /// mismatch (never treating a missing `nil` display entry in a partial snapshot as changed),
+    /// or confirmed out of `pendingResumeScreenIDs` during `catchUpWithDesktopChange()`, so
+    /// unplaced new windows on unaffected displays are never swallowed into `lastKnownWindowIDs`.
+    nonisolated static func screensAffectedByDesktopCatchUp(
+        allScreenDisplayPairs: [(screenID: String, displayID: String)],
+        previousSpacesBefore: [String: String],
+        previousSpacesAfter: [String: String],
+        currentSpaceForDisplay: (String) -> String?,
+        pendingBefore: Set<String>,
+        pendingAfter: Set<String>
+    ) -> Set<String> {
+        var affected: Set<String> = []
+        for (screenID, displayID) in allScreenDisplayPairs {
+            let beforeSpace = previousSpacesBefore[displayID]
+            let afterSpace = previousSpacesAfter[displayID]
+            let liveSpace = currentSpaceForDisplay(displayID)
+            let hasConfirmedLiveMismatch = liveSpace != nil && afterSpace != nil && liveSpace != afterSpace
+            let confirmedOutOfPending = pendingBefore.contains(screenID) && !pendingAfter.contains(screenID)
+            if beforeSpace != afterSpace || hasConfirmedLiveMismatch || confirmedOutOfPending {
+                affected.insert(screenID)
+            }
+        }
+        return affected
+    }
+
+    func checkForNewWindows(
+        currentWindowsOverride: [WindowInfo]? = nil,
+        hiddenDesktopResultOverride: SpaceManager.HiddenDesktopWindowsResult? = nil,
+        screenIDForWindow: ((WindowInfo) -> String)? = nil,
+        allScreenDisplayPairsOverride: [(screenID: String, displayID: String)]? = nil,
+        authoritativeSpaceIDOverride: ((String) -> String?)? = nil
+    ) {
         guard !isPaused else { return }
         guard !isCheckingForNewWindows, UserSession.isActive else {
             debugLog("AppState"," checkForNewWindows already in progress or session in background, skipping")
@@ -753,18 +854,18 @@ extension AppState {
         // Don't use global currentMode - it may differ from per-screen modes
         let hasAnyManualModeScreen = NSScreen.screens.contains { screen in
             let screenID = screenManager.identifier(for: screen)
+            guard !isScreenPendingResume(screenID) else { return false }
+            let displayID = screenManager.displayIdentifier(for: screen)
             let layoutState = layoutManager.state(forScreenID: screenID)
-            
+            let screenSpaceID = spaceManager.currentSpaceID(forDisplayID: displayID)
+                ?? layoutState.spaceID
+                ?? previousDisplaySpaceIDs[displayID]
+                ?? spaceManager.currentSpaceID
+            let screenConfig = configuration(forSpaceID: screenSpaceID, screenID: screenID)
             if layoutState.isActive {
-                let screenSpaceID = self.spaceID(for: screen)
-                let screenConfig = configuration(forSpaceID: screenSpaceID, screenID: screenID)
                 return screenConfig.mode == .manualAssignment
             }
-            
-            // Screen has saved manual mode config (layout not yet active) - use per-screen spaceID
-            let screenSpaceID = self.spaceID(for: screen)
-            let config = configuration(forSpaceID: screenSpaceID, screenID: screenID)
-            return config.mode == .manualAssignment && config.templateID != nil
+            return screenConfig.mode == .manualAssignment && screenConfig.templateID != nil
         }
         
         guard hasAnyManualModeScreen else {
@@ -772,9 +873,17 @@ extension AppState {
             return
         }
         
-        let listedWindows = windowManager.enumerateWindows()
+        let listedWindows = currentWindowsOverride ?? windowManager.enumerateWindows()
         // While macOS animates between desktops the list holds the windows of all of them
-        let hiddenWindowIDs = spaceManager.windowsOnHiddenDesktops(among: Set(listedWindows.map { $0.windowID }))
+        let hiddenDesktopResult: SpaceManager.HiddenDesktopWindowsResult
+        if let hiddenDesktopResultOverride {
+            hiddenDesktopResult = hiddenDesktopResultOverride
+        } else if currentWindowsOverride == nil {
+            hiddenDesktopResult = spaceManager.hiddenDesktopWindows(among: Set(listedWindows.map { $0.windowID }))
+        } else {
+            hiddenDesktopResult = SpaceManager.HiddenDesktopWindowsResult(hiddenWindowIDs: [], snapshotDisplayIDs: nil)
+        }
+        let hiddenWindowIDs = hiddenDesktopResult.hiddenWindowIDs
         if !hiddenWindowIDs.isEmpty {
             debugLog("AppState"," Leaving out \(hiddenWindowIDs.count) window(s) of other desktops")
         }
@@ -783,11 +892,66 @@ extension AppState {
         let screensInFocusMode = screensShowingFocusMode(among: currentWindows)
         debugLog("AppState"," Current windows: \(currentWindowIDs.count), Last known: \(lastKnownWindowIDs.count), focusedScreens: \(screensInFocusMode.count)")
 
+        let pairs = allScreenDisplayPairsOverride ?? screenManager.allScreens().map {
+            (screenID: screenManager.identifier(for: $0), displayID: screenManager.displayIdentifier(for: $0))
+        }
+        let displayIDByScreenID = Dictionary(pairs, uniquingKeysWith: { first, _ in first })
+        let requiresAuthoritativeSpaceCheck = startsServices || spaceManager.snapshotProvider != nil
+        let resolveAuthoritativeSpaceID: (String) -> String? = authoritativeSpaceIDOverride
+            ?? { self.spaceManager.authoritativeSpaceID(forDisplayID: $0) }
+        let wasMissingInHiddenSnapshot: (String) -> Bool = { screenID in
+            guard let snapshotDisplayIDs = hiddenDesktopResult.snapshotDisplayIDs,
+                  let displayID = displayIDByScreenID[screenID] else {
+                return false
+            }
+            return !snapshotDisplayIDs.contains(displayID)
+        }
+
         // Activating an app on another desktop shows that desktop before macOS reports the switch.
-        // Its windows are not new: the desktop's own layout is restored once the switch is handled.
+        // Its windows are not new: only absorb windows belonging to displays that actually switched
+        // or confirmed from pending resume so unplaced new windows on unaffected displays stay pending.
+        let previousSpacesBeforeCatchUp = previousDisplaySpaceIDs
+        let pendingBeforeCatchUp = pendingResumeScreenIDs
+        let displaysMissingBeforeCatchUp: Set<String> = requiresAuthoritativeSpaceCheck
+            ? Set(pairs.compactMap { resolveAuthoritativeSpaceID($0.displayID) == nil ? $0.screenID : nil })
+            : []
         if spaceManager.catchUpWithDesktopChange() || hasUnhandledDesktopChange() {
-            debugLog("AppState"," Desktop changed under us - skipping new window detection")
-            lastKnownWindowIDs = currentWindowIDs
+            debugLog("AppState"," Desktop changed under us - deferring new window detection")
+            let affectedScreenIDs = Self.screensAffectedByDesktopCatchUp(
+                allScreenDisplayPairs: pairs,
+                previousSpacesBefore: previousSpacesBeforeCatchUp,
+                previousSpacesAfter: previousDisplaySpaceIDs,
+                currentSpaceForDisplay: { spaceManager.currentSpaceID(forDisplayID: $0) },
+                pendingBefore: pendingBeforeCatchUp,
+                pendingAfter: pendingResumeScreenIDs
+            )
+            var hasPendingUnaffectedWindow = false
+            for window in currentWindows {
+                let winScreenID = screenIDForWindow?(window)
+                    ?? screenManager.identifier(for: screenManager.screen(for: window))
+                if affectedScreenIDs.contains(winScreenID) {
+                    lastKnownWindowIDs.insert(window.windowID)
+                } else if !lastKnownWindowIDs.contains(window.windowID) {
+                    hasPendingUnaffectedWindow = true
+                }
+            }
+            if !hasPendingUnaffectedWindow && !hiddenWindowIDs.isEmpty {
+                for window in listedWindows where hiddenWindowIDs.contains(window.windowID) && !lastKnownWindowIDs.contains(window.windowID) {
+                    let winScreenID = screenIDForWindow?(window)
+                        ?? screenManager.identifier(for: screenManager.screen(for: window))
+                    let omittedByHiddenCGS = wasMissingInHiddenSnapshot(winScreenID)
+                    let wasMissingBeforeCatchUp = displaysMissingBeforeCatchUp.contains(winScreenID)
+                    let stillMissingAfterCatchUp = requiresAuthoritativeSpaceCheck
+                        && (displayIDByScreenID[winScreenID].map { resolveAuthoritativeSpaceID($0) == nil } ?? false)
+                    if omittedByHiddenCGS || wasMissingBeforeCatchUp || stillMissingAfterCatchUp {
+                        hasPendingUnaffectedWindow = true
+                        break
+                    }
+                }
+            }
+            if hasPendingUnaffectedWindow {
+                scheduleNewWindowCheck(delay: 0.2)
+            }
             return
         }
         
@@ -818,12 +982,40 @@ extension AppState {
         var deferredWindowIDs = Set<CGWindowID>()
         var focusSkippedWindowIDs = Set<CGWindowID>()
         var needsShortRetry = false
+        if !hiddenWindowIDs.isEmpty {
+            // If a partial Spaces snapshot temporarily omitted a display, windows on that display
+            // may be flagged hidden; keep retrying until its authoritative Space ID returns.
+            for window in listedWindows where hiddenWindowIDs.contains(window.windowID) && !lastKnownWindowIDs.contains(window.windowID) {
+                let winScreenID = screenIDForWindow?(window)
+                    ?? screenManager.identifier(for: screenManager.screen(for: window))
+                let omittedByHiddenCGS = wasMissingInHiddenSnapshot(winScreenID)
+                let missingInSpaceCache = requiresAuthoritativeSpaceCheck
+                    && (displayIDByScreenID[winScreenID].map { resolveAuthoritativeSpaceID($0) == nil } ?? false)
+                if omittedByHiddenCGS || missingInSpaceCache {
+                    needsShortRetry = true
+                    break
+                }
+            }
+        }
         if !trulyNewWindowIDs.isEmpty {
             logger.info("Detected \(trulyNewWindowIDs.count) new window(s)")
             
             for newWindowID in trulyNewWindowIDs {
                 if let newWindow = currentWindows.first(where: { $0.windowID == newWindowID }) {
-                    let windowScreenID = screenManager.identifier(for: screenManager.screen(for: newWindow))
+                    let windowScreen = screenManager.screen(for: newWindow)
+                    let windowScreenID = screenIDForWindow?(newWindow) ?? screenManager.identifier(for: windowScreen)
+                    if isScreenPendingResume(windowScreenID) {
+                        debugLog("AppState", " Display '\(windowScreenID)' is pending resume - skipping new window '\(newWindow.ownerName)'")
+                        deferredWindowIDs.insert(newWindowID)
+                        continue
+                    }
+                    let windowDisplayID = displayIDByScreenID[windowScreenID] ?? screenManager.displayIdentifier(for: windowScreen)
+                    if requiresAuthoritativeSpaceCheck && resolveAuthoritativeSpaceID(windowDisplayID) == nil {
+                        debugLog("AppState", " Display '\(windowScreenID)' lacks confirmed Space ID in partial snapshot - deferring new window '\(newWindow.ownerName)'")
+                        deferredWindowIDs.insert(newWindowID)
+                        needsShortRetry = true
+                        continue
+                    }
                     if Self.shouldSkipForFocusMode(screenID: windowScreenID, screensInFocusMode: screensInFocusMode) {
                         debugLog("AppState", " Focus mode active on screen '\(windowScreenID)' - deferring new window '\(newWindow.ownerName)'")
                         focusSkippedWindowIDs.insert(newWindowID)
@@ -859,9 +1051,7 @@ extension AppState {
         
         lastKnownWindowIDs = currentWindowIDs.subtracting(deferredWindowIDs).subtracting(focusSkippedWindowIDs)
         if needsShortRetry {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.scheduleNewWindowCheck()
-            }
+            scheduleNewWindowCheck(delay: 0.4)
         }
     }
 
@@ -895,7 +1085,7 @@ extension AppState {
     }
     
     func checkGroupsForClosedWindows() {
-        guard isGroupingEnabled else { return }
+        guard !isPaused, isGroupingEnabled else { return }
         let currentWindows = windowManager.enumerateWindows()
         let currentWindowIDs = Set(currentWindows.map { $0.windowID })
         checkForClosedWindowsInGroups(currentWindowIDs: currentWindowIDs)
@@ -1121,7 +1311,7 @@ extension AppState {
                 var screenWithSameApp: String? = nil
                 let activeLayouts = layoutManager.screensWithActiveLayouts
                 
-                for activeScreenID in activeLayouts where activeScreenID != positionBasedScreenID {
+                for activeScreenID in activeLayouts where activeScreenID != positionBasedScreenID && !isScreenPendingResume(activeScreenID) {
                     let screenState = layoutManager.state(forScreenID: activeScreenID)
                     let hasSameApp = screenState.slots.contains { slot in
                         slot.windows.contains { window in
@@ -1150,6 +1340,11 @@ extension AppState {
         debugLog("AppState"," ========== tryAutoGroupWindow ==========")
         debugLog("AppState"," New window: '\(newWindow.title)', Owner: \(newWindow.ownerName), PID: \(newWindow.ownerPID)")
         debugLog("AppState"," Target screen: \(targetScreenID)")
+
+        guard !isScreenPendingResume(windowScreenID), !isScreenPendingResume(targetScreenID) else {
+            debugLog("AppState", " Screen pending resume (window='\(windowScreenID)', target='\(targetScreenID)') - skipping auto-group")
+            return
+        }
 
         let focusedScreens = providedFocusedScreens ?? (focusModeService?.screensShowingFocusedWindow() ?? [])
         if Self.shouldSkipNewWindowForFocusMode(
@@ -1217,6 +1412,14 @@ extension AppState {
         
         // Get the correct spaceID for the target screen (each display can have independent Spaces)
         let targetScreen = screenManager.screen(for: targetScreenID) ?? screenManager.activeScreen()
+        if startsServices || spaceManager.snapshotProvider != nil {
+            let targetDisplayID = screenManager.displayIdentifier(for: targetScreen)
+            if spaceManager.authoritativeSpaceID(forDisplayID: targetDisplayID) == nil {
+                debugLog("AppState", " Target screen '\(targetScreenID)' lacks authoritative Space ID - deferring auto-group")
+                onDefer?()
+                return
+            }
+        }
         let targetSpaceID = spaceID(for: targetScreen)
         
         let screenConfig = configuration(
@@ -1308,9 +1511,11 @@ extension AppState {
                     accessibilityService.setWindowPosition(newWindow, position: cgFrame.origin)
                     
                     // AutoTilingService will pick it up - trigger redistribution after a short delay
+                    let capturedPauseGen = pauseGeneration
                     Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 200_000_000) // 0.2 sec
-                        self?.autoTilingService?.redistributeNow(forScreenID: targetScreenID)
+                        guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+                        self.autoTilingService?.redistributeNow(forScreenID: targetScreenID)
                     }
                 }
             }
@@ -1610,8 +1815,9 @@ extension AppState {
     private static let maxPlacementRetries = 2
     
     private func retryPositionWindowInZone(_ windowID: CGWindowID, zoneIndex: Int, screenID: String, attempt: Int) {
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             let slots = self.layoutManager.state(forScreenID: screenID).slots
             // Skip windows closed, floated, awaiting floating return, moved to another slot or being dragged meanwhile
             guard NSEvent.pressedMouseButtons == 0,
@@ -1639,16 +1845,22 @@ extension AppState {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, !self.windowsToPlaceAfterUnlock.isEmpty else { return }
+                guard let self, !self.isPaused, !self.windowsToPlaceAfterUnlock.isEmpty else { return }
+                let capturedPauseGen = self.pauseGeneration
                 // Windows are not accessible again the moment the lock screen goes away
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    self?.placeWindowsAfterUnlock()
+                    guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+                    self.placeWindowsAfterUnlock()
                 }
             }
         }
     }
     
     private func placeWindowsAfterUnlock() {
+        guard !isPaused else {
+            windowsToPlaceAfterUnlock.removeAll()
+            return
+        }
         let pending = windowsToPlaceAfterUnlock
         windowsToPlaceAfterUnlock.removeAll()
         let openWindows = Dictionary(windowManager.enumerateWindows().map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })

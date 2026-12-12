@@ -44,11 +44,13 @@ nonisolated enum WindowCornerProbe {
     /// reliably (for example, a window with see-through content at the edges).
     @MainActor
     static func measure(windowID: CGWindowID) async -> WindowCornerShape? {
+        guard !Task.isCancelled else { return nil }
         // Never trigger the Screen Recording prompt from here
         guard CGPreflightScreenCaptureAccess() else { return nil }
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            guard !Task.isCancelled else { return nil }
             guard let scWindow = content.windows.first(where: { $0.windowID == windowID }),
                   scWindow.frame.width > 0, scWindow.frame.height > 0 else {
                 return nil
@@ -64,7 +66,9 @@ nonisolated enum WindowCornerProbe {
             configuration.ignoreShadowsSingleWindow = true
             configuration.shouldBeOpaque = false
 
+            guard !Task.isCancelled else { return nil }
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            guard !Task.isCancelled else { return nil }
             let pointWidth = scWindow.frame.width
             let shape = await Task.detached(priority: .utility) {
                 analyze(image, pointWidth: pointWidth)

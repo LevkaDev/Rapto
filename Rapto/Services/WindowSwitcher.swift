@@ -221,12 +221,13 @@ final class WindowSwitcherController {
     func toggle() {
         if isVisible {
             close()
-        } else {
+        } else if !spaceBar.isPaused {
             show()
         }
     }
 
     func show() {
+        guard !spaceBar.isPaused else { return }
         var entries = spaceBar.switcherWindows()
         for index in entries.indices where entries[index].lacksListedTitle {
             entries[index].resolvedTitle = titleCache[entries[index].id]
@@ -296,6 +297,7 @@ final class WindowSwitcherController {
 
     private func activate(_ entry: WindowSwitcherEntry) {
         close()
+        guard !spaceBar.isPaused else { return }
         debugLog("WindowSwitcher", "Activating '\(entry.appName)' window \(entry.window.windowID) on desktop \(entry.desktopNumber)")
         spaceBar.focusWindow(entry.window, on: entry.spaceID, displayID: entry.displayID)
     }

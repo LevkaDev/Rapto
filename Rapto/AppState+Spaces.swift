@@ -128,6 +128,19 @@ extension AppState {
     func handleDisplaySpaceChanged(displayID: String, to newSpaceID: String) {
         // The login window's desktop shows up here during a user switch; the return is reconciled in resyncWindowsAfterSessionReturn
         guard UserSession.isActive else { return }
+        let screenForDisplay = screenManager.screen(forDisplayID: displayID)
+        let screenIDForDisplay = screenForDisplay.map { screenManager.identifier(for: $0) }
+
+        if Self.shouldDeferDisplaySpaceChange(
+            screenID: screenIDForDisplay,
+            resumingScreenIDs: resumingScreenIDs,
+            pendingResumeScreenIDs: pendingResumeScreenIDs,
+            pendingResumeAfterSpaceSync: pendingResumeAfterSpaceSync
+        ) {
+            debugLog("AppState", " Display \(displayID) Space change deferred to resume coordinator")
+            return
+        }
+
         let oldSpaceID = previousDisplaySpaceIDs[displayID] ?? ""
         guard oldSpaceID != newSpaceID else { return }
         previousDisplaySpaceIDs[displayID] = newSpaceID
@@ -145,7 +158,7 @@ extension AppState {
         }
         
         // Find the screen for this display (displayID is a CGS UUID, not our screenID)
-        guard let screen = screenManager.screen(forDisplayID: displayID) else {
+        guard let screen = screenForDisplay else {
             debugLog("AppState", " handleDisplaySpaceChanged: Screen not found for displayID=\(displayID)")
             return
         }
@@ -199,6 +212,11 @@ extension AppState {
                     dragSnapService?.start(forScreenID: screenID)
                 }
                 dragSnapService?.applyPendingRescales(forScreenID: screenID)
+                let dragKey = AutoTilingService.desktopGapKey(screenID: screenID, spaceID: newSpaceID)
+                if let pendingDragGaps = pendingDragSnapGapsByDesktop.removeValue(forKey: dragKey),
+                   pendingDragGaps != screenManager.currentGaps {
+                    dragSnapService?.reapplyGaps(forScreenID: screenID)
+                }
                 markVisibleAreaSynced(spaceID: newSpaceID, screenID: screenID)
             }
             
@@ -208,14 +226,17 @@ extension AppState {
         // Trigger a delayed refresh to avoid transient windows during Space transitions
         scheduleGroupIndicatorRefreshAfterSpaceChange()
 
+        let capturedPauseGen = pauseGeneration
+
         // Runs after the restore above, so a moved window is not matched to a slot by its old frame.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.placeSpaceBarMovedWindows(onSpaceKey: newSpaceID, displayID: displayID)
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+            self.placeSpaceBarMovedWindows(onSpaceKey: newSpaceID, displayID: displayID)
         }
 
         // Entering and leaving full screen end with a desktop change; wait for the animation.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             let visibleWindowIDs = Set(self.windowManager.enumerateWindows().map(\.windowID))
             self.focusModeService?.endIfFocusedWindowHidden(visibleWindowIDs: visibleWindowIDs)
             self.floatingWindowService?.endForHiddenWindows()
@@ -233,6 +254,7 @@ extension AppState {
 
     /// Remember the Manual slot a window is leaving, so moving it back puts it there again.
     func spaceBarWillMoveWindow(_ windowID: CGWindowID, fromSpaceKey spaceKey: String, displayID: String) {
+        guard !isPaused else { return }
         guard let screen = screenManager.screen(forDisplayID: displayID) else { return }
         let screenID = screenManager.identifier(for: screen)
         guard configuration(forSpaceID: spaceKey, screenID: screenID).mode == .manualAssignment else { return }
@@ -316,6 +338,7 @@ extension AppState {
 
     /// A window moved onto a Manual desktop gets a slot there as soon as that desktop is on screen.
     func spaceBarDidMoveWindow(_ windowID: CGWindowID, toSpaceKey spaceKey: String, displayID: String) {
+        guard !isPaused else { return }
         for key in spaceBarPendingPlacements.keys {
             spaceBarPendingPlacements[key]?.remove(windowID)
         }
@@ -323,12 +346,15 @@ extension AppState {
         let screenID = screenManager.identifier(for: screen)
         guard configuration(forSpaceID: spaceKey, screenID: screenID).mode == .manualAssignment else { return }
         spaceBarPendingPlacements[spaceKey, default: []].insert(windowID)
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.placeSpaceBarMovedWindows(onSpaceKey: spaceKey, displayID: displayID)
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+            self.placeSpaceBarMovedWindows(onSpaceKey: spaceKey, displayID: displayID)
         }
     }
 
     private func placeSpaceBarMovedWindows(onSpaceKey spaceKey: String, displayID: String) {
+        guard !isPaused else { return }
         guard var pending = spaceBarPendingPlacements[spaceKey], !pending.isEmpty,
               let screen = screenManager.screen(forDisplayID: displayID),
               spaceID(for: screen) == spaceKey else { return }
@@ -420,9 +446,11 @@ extension AppState {
 
     /// Perform a delayed indicator refresh after Space changes to clear transient artifacts
     private func scheduleGroupIndicatorRefreshAfterSpaceChange() {
+        let capturedPauseGen = pauseGeneration
         // While Mission Control is open this hides the indicators; they return when it closes
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            self?.groupIndicatorManager?.updateIndicators()
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+            self.groupIndicatorManager?.updateIndicators()
         }
     }
 
@@ -465,9 +493,10 @@ extension AppState {
         screenID: String,
         screen: NSScreen,
         windowsOnScreen: [WindowInfo],
-        allowIdentityFallbackWithoutOverlap: Bool = false
+        allowIdentityFallbackWithoutOverlap: Bool = false,
+        fromGaps: ScreenManager.GapSettings? = nil
     ) -> Bool {
-        guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID) else {
+        guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID, fromGaps: fromGaps) else {
             debugLog("AppState", " No saved layout for space '\(spaceID)' screen '\(screenID)' - clearing stale layout state")
             layoutManager.clearLayout(forScreenID: screenID)
             snapBackService?.stop(forScreenID: screenID)
@@ -498,9 +527,16 @@ extension AppState {
 
     private func restoreLayoutForDisplaySpace(spaceID: String, screenID: String, screen: NSScreen) {
         debugLog("AppState", " Restoring layout for display space='\(spaceID)', screen='\(screenID)'...")
-        
-        guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID) else {
+
+        let gapKey = AutoTilingService.desktopGapKey(screenID: screenID, spaceID: spaceID)
+        let pendingManualGaps = pendingManualGapsByDesktop[gapKey]
+        guard let loaded = layoutManager.loadSavedLayout(
+            forSpaceID: spaceID,
+            screenID: screenID,
+            fromGaps: pendingManualGaps
+        ) else {
             debugLog("AppState", " No saved layout for space '\(spaceID)' screen '\(screenID)' - clearing stale layout state")
+            pendingManualGapsByDesktop.removeValue(forKey: gapKey)
             layoutManager.clearLayout(forScreenID: screenID)
             snapBackService?.stop(forScreenID: screenID)
             // Still update indicators in case there are groups on other screens
@@ -535,9 +571,11 @@ extension AppState {
             screenID: screenID,
             screen: screen,
             windowsOnScreen: windowsOnScreen,
-            allowIdentityFallbackWithoutOverlap: needsResync
+            allowIdentityFallbackWithoutOverlap: needsResync,
+            fromGaps: pendingManualGaps
         ) {
             debugLog("AppState", " ✅ Layout state restored for space '\(spaceID)' screen '\(screenID)'")
+            pendingManualGapsByDesktop.removeValue(forKey: gapKey)
             
             if snapBackEnabled {
                 snapBackService?.start(forScreenID: screenID)
@@ -550,7 +588,19 @@ extension AppState {
                 forScreenID: screenID,
                 repositionMoved: !needsResync
             )
-            if needsResync {
+            let needsAbortedResizeRealign = windowResizeService?.consumeNeedsRealignAfterAbort(
+                forScreenID: screenID,
+                spaceID: spaceID
+            ) == true
+            let needsFullReposition = needsResync || needsAbortedResizeRealign
+            _ = promoteDeferredIgnoredWindowsIfNeeded(
+                savedInfo: savedInfo,
+                spaceID: spaceID,
+                screenID: screenID,
+                visibleWindowIDs: Set(currentWindows.map(\.windowID)),
+                positionWindow: needsFullReposition ? { _, _, _ in } : nil
+            )
+            if needsFullReposition {
                 repositionRestoredSlots(forScreenID: screenID)
                 layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
             }
@@ -573,13 +623,19 @@ extension AppState {
         // Clear the AXUIElement cache before restoring: after being away from a Space,
         // cached elements may be invalid
         accessibilityService.clearAllAXCache()
-        
-        guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID) else {
+
+        let pendingGaps = autoTilingService?.pendingSavedGaps(forScreenID: screenID, spaceID: spaceID)
+        guard let loaded = layoutManager.loadSavedLayout(
+            forSpaceID: spaceID,
+            screenID: screenID,
+            fromGaps: pendingGaps
+        ) else {
             debugLog("AppState", " No saved layout for auto-tiling - using current state")
             if needsVisibleAreaResync(spaceID: spaceID, screenID: screenID, savedLayoutWasRescaled: false) {
                 autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: spaceID)
                 markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
             } else {
+                _ = autoTilingService?.consumePendingSavedGaps(forScreenID: screenID, spaceID: spaceID)
                 autoTilingService?.updateKnownWindowsWithoutRedistribute()
             }
             return
@@ -652,8 +708,10 @@ extension AppState {
             }
 
             debugLog("AppState", " ✅ Layout state restored for auto-tiling space '\(spaceID)'")
+            _ = autoTilingService?.consumePendingSavedGaps(forScreenID: screenID, spaceID: spaceID)
+            _ = windowResizeService?.consumeNeedsRealignAfterAbort(forScreenID: screenID, spaceID: spaceID)
             repositionRestoredSlots(forScreenID: screenID)
-            if needsResync {
+            if needsResync || pendingGaps != nil {
                 layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
             }
             markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
@@ -667,22 +725,40 @@ extension AppState {
         autoTilingService?.updateKnownWindowsWithoutRedistribute()
     }
     
-    func updateSlotFramesFromWindows(forScreenID screenID: String) {
+    func updateSlotFramesFromWindows(
+        forScreenID screenID: String,
+        currentWindows overrideWindows: [WindowInfo]? = nil,
+        screenFrame overrideScreenFrame: CGRect? = nil,
+        isShownAtRealFrame: ((WindowInfo) -> Bool)? = nil
+    ) {
         let screenState = layoutManager.state(forScreenID: screenID)
         guard screenState.isActive else { return }
         
-        guard let screen = screenManager.screen(for: screenID) else { return }
+        let screenFrame: CGRect
+        if let overrideScreenFrame {
+            screenFrame = overrideScreenFrame
+        } else if let screen = screenManager.screen(for: screenID) {
+            screenFrame = screenManager.visibleFrame(for: screen)
+        } else {
+            return
+        }
         
-        let currentWindows = windowManager.enumerateWindows()
-        let screenFrame = screenManager.visibleFrame(for: screen)
+        let currentWindows = overrideWindows ?? windowManager.enumerateWindows()
+        let shownAtRealFrame = isShownAtRealFrame ?? { self.accessibilityService.isShownAtRealFrame($0) }
         
         for (index, slot) in screenState.slots.enumerated() {
             guard let primaryWindow = slot.primaryWindow,
                   let currentWindow = currentWindows.first(where: { $0.windowID == primaryWindow.windowID }) else {
                 continue
             }
+
+            if focusModeService?.isFocusedWindow(primaryWindow.windowID) == true
+                || focusModeService?.hasPendingReturn(windowID: primaryWindow.windowID) == true
+                || isWindowFloatingOrPendingReturn(windowID: primaryWindow.windowID) {
+                continue
+            }
             
-            guard accessibilityService.isShownAtRealFrame(currentWindow) else { continue }
+            guard shownAtRealFrame(currentWindow) else { continue }
 
             // MARK: - Workaround: A window held by a desktop move is not where its slot is
             // Cause: The Desktops Bar holds the window by its title bar while the desktop

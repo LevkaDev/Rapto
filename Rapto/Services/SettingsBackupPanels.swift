@@ -77,12 +77,24 @@ enum SettingsBackupPanels {
 
     // MARK: - Import
 
-    static func importSettings() {
+    nonisolated static func canImportSettings(isPaused: Bool) -> Bool {
+        !isPaused
+    }
+
+    static func importSettings(isPaused: (() -> Bool)? = nil) {
+        guard canImportSettings(isPaused: isPaused?() ?? false) else {
+            showAlert(title: "Rapto Is Paused", message: "Resume Rapto before importing settings.")
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         panel.message = "Choose a settings file exported from Rapto"
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard canImportSettings(isPaused: isPaused?() ?? false) else {
+            showAlert(title: "Rapto Is Paused", message: "Resume Rapto before importing settings.")
+            return
+        }
 
         let archive: SettingsBackup.Archive
         do {
@@ -92,6 +104,10 @@ enum SettingsBackupPanels {
             return
         }
         guard confirmImport(of: archive) else { return }
+        guard canImportSettings(isPaused: isPaused?() ?? false) else {
+            showAlert(title: "Rapto Is Paused", message: "Resume Rapto before importing settings.")
+            return
+        }
 
         do {
             // Nothing else runs between here and the restart, so the running app

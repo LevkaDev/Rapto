@@ -399,6 +399,8 @@ final class WindowFlowController {
     private let keyTapContext = WindowFlowKeyTapContext()
     private var workspaceObserver: NSObjectProtocol?
     private var isOpening = false
+    private var openingTask: Task<Void, Never>?
+    private(set) var openGeneration: UInt64 = 0
     /// Bounded LRU cache of card previews shown immediately until fresh captures arrive.
     /// Kept between openings, so the pictures are stored at side-card size: at centre-card size
     /// one took up to 30 MB on a 5K-wide display.
@@ -499,15 +501,34 @@ final class WindowFlowController {
             stripView.cancel()
             return
         }
+        guard !spaceBar.isPaused else { return }
         guard !isOpening else { return }
         isOpening = true
-        Task {
-            await open(preferredDisplayID: preferredDisplayID)
-            isOpening = false
+        openGeneration &+= 1
+        let generation = openGeneration
+        openingTask?.cancel()
+        openingTask = Task { [weak self] in
+            guard let self else { return }
+            await self.open(preferredDisplayID: preferredDisplayID, generation: generation)
+            if self.openGeneration == generation {
+                self.isOpening = false
+                self.openingTask = nil
+            }
         }
     }
 
-    private func open(preferredDisplayID: String? = nil) async {
+    func dismissIfOpen() {
+        openGeneration &+= 1
+        openingTask?.cancel()
+        openingTask = nil
+        isOpening = false
+        if stripView != nil || panel != nil {
+            close()
+        }
+    }
+
+    private func open(preferredDisplayID: String? = nil, generation: UInt64) async {
+        guard !Task.isCancelled, !spaceBar.isPaused, openGeneration == generation else { return }
         let started = Date()
         let rawEntries = spaceBar.switcherWindows()
         guard !rawEntries.isEmpty else { return }
@@ -555,6 +576,7 @@ final class WindowFlowController {
         var fallbackWallpaper: SCWindow?
         if hasLivePreviews {
             if let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) {
+                guard !Task.isCancelled, !spaceBar.isPaused, openGeneration == generation else { return }
                 shareable = Dictionary(content.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
                 let displayNumber = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
                 display = content.displays.first { $0.displayID == displayNumber }
@@ -658,6 +680,7 @@ final class WindowFlowController {
             }
 
             let (capturedHero, initialScreenShot, neighborShots) = await (heroShot, displayShot, preloadedNeighbors)
+            guard !Task.isCancelled, !spaceBar.isPaused, openGeneration == generation else { return }
             heroImage = capturedHero
             screenShot = initialScreenShot
             preloaded = neighborShots
@@ -679,7 +702,7 @@ final class WindowFlowController {
             let skyTheme: WindowFlowTheme = (theme == .glass) ? .azure : theme
             backdrop = self.backdrop(skyTheme, art: art, shot: nil)
         }
-        guard stripView == nil else { return }
+        guard !Task.isCancelled, !spaceBar.isPaused, openGeneration == generation, stripView == nil else { return }
 
         // Keep full 3D depth and micro-motion active even when macOS "Reduce motion" is turned on
         // solely to disable slow Mission Control desktop slides.
@@ -762,8 +785,12 @@ final class WindowFlowController {
             }
         }
         view.focus = { [weak self] item, done in
-            self?.usageTracker.recordExplicitSelection(item.id)
-            self?.spaceBar.focusWindow(
+            guard let self, !self.spaceBar.isPaused, self.openGeneration == generation else {
+                done()
+                return
+            }
+            self.usageTracker.recordExplicitSelection(item.id)
+            self.spaceBar.focusWindow(
                 item.entry.window,
                 on: item.entry.spaceID,
                 displayID: item.entry.displayID,

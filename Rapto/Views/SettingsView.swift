@@ -810,13 +810,17 @@ struct GeneralSettingsView: View {
                         }
 
                         Button("Import…") {
-                            SettingsBackupPanels.importSettings()
+                            SettingsBackupPanels.importSettings(isPaused: { appState.isPaused })
                         }
                         .buttonStyle(.neu)
+                        .disabled(appState.isPaused)
+                        .help(appState.isPaused ? "Resume Rapto before importing settings." : "Import a settings file and restart Rapto.")
                     }
                 }
 
-                Text("Saves your settings, shortcuts, layouts and workspaces to one file. Importing replaces your current settings and restarts Rapto. The settings you had are kept as a backup.")
+                Text(appState.isPaused
+                    ? "Resume Rapto before importing settings. Exporting remains available while paused."
+                    : "Saves your settings, shortcuts, layouts and workspaces to one file. Importing replaces your current settings and restarts Rapto. The settings you had are kept as a backup.")
                     .font(.caption)
                     .foregroundStyle(.neuTextSecondary)
                     .padding(.vertical, 4)

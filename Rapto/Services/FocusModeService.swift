@@ -57,7 +57,7 @@ class FocusModeService: ObservableObject {
     struct FocusedWindow {
         let window: WindowInfo
         /// Where the window was before focus mode, i.e. its slot
-        let slotFrame: CGRect
+        var slotFrame: CGRect
         let focusFrame: CGRect
         let screenID: String
         let spaceID: String
@@ -78,6 +78,18 @@ class FocusModeService: ObservableObject {
 
     /// Called when a window enters Focus Mode (windowID, AppKit targetFrame, screen).
     var onWindowExpanded: ((CGWindowID, CGRect, NSScreen) -> Void)?
+
+    /// Dynamic set of display screenIDs currently awaiting authoritative Space sync after Pause;
+    /// pending returns and hidden checks for those displays stay deferred across all callers.
+    var excludedPendingReturnScreenIDs: (() -> Set<String>)?
+
+    /// Optional test/dependency seams (default to live system services when nil).
+    var enumerateWindowsProvider: (() -> [WindowInfo])?
+    var windowExistsChecker: ((CGWindowID) -> Bool)?
+    var setFrameHandler: ((WindowInfo, CGRect) -> Bool)?
+    var raiseWindowHandler: ((WindowInfo) -> Void)?
+    var isWindowFullScreenChecker: ((WindowInfo) -> Bool)?
+    var restoreDelaySeconds: TimeInterval = 0.05
     
     // MARK: - Dependencies
     
@@ -106,6 +118,10 @@ class FocusModeService: ObservableObject {
     private let doubleTapInterval: TimeInterval = 0.3
     private let maxDragDistance: CGFloat = 10 // If mouse moves more than this, it's a drag
     
+    private(set) var isPaused: Bool = false
+    private var pauseGeneration: UInt64 = 0
+    private let observeMouseEvents: Bool
+
     var doubleTapEnabled: Bool = true
     
     var doubleTapModifier: FocusModeModifierKey = .option
@@ -116,21 +132,47 @@ class FocusModeService: ObservableObject {
     
     // MARK: - Initialization
     
-    init(accessibilityService: AccessibilityService, screenManager: ScreenManager, windowManager: WindowManager) {
+    init(
+        accessibilityService: AccessibilityService,
+        screenManager: ScreenManager,
+        windowManager: WindowManager,
+        observeMouseEvents: Bool = true
+    ) {
         self.accessibilityService = accessibilityService
         self.screenManager = screenManager
         self.windowManager = windowManager
+        self.observeMouseEvents = observeMouseEvents
         FocusModeService.sharedInstance = self
     }
     
     // MARK: - Public Methods
     
+    /// Temporarily suspends Focus Mode interactions while Rapto is paused without restoring or moving
+    /// any currently expanded windows. Re-attaches double-tap monitoring on resume when active.
+    func setPaused(_ paused: Bool) {
+        guard isPaused != paused else { return }
+        isPaused = paused
+        if paused {
+            pauseGeneration &+= 1
+            removeDoubleTapMonitor()
+            lastClickTime = nil
+            lastClickWindowID = nil
+            mouseDownPosition = nil
+            debugLog("FocusModeService", "Paused focus mode monitoring without moving focused windows")
+        } else if isActive, observeMouseEvents {
+            setupDoubleTapMonitor()
+            debugLog("FocusModeService", "Resumed focus mode monitoring")
+        }
+    }
+
     func start() {
         guard !isActive else { return }
         
         logger.info("Starting FocusModeService")
-        setupDoubleTapMonitor()
         isActive = true
+        if !isPaused && observeMouseEvents {
+            setupDoubleTapMonitor()
+        }
     }
     
     /// Restores every focused window and removes the monitors and hotkey
@@ -141,16 +183,20 @@ class FocusModeService: ObservableObject {
         removeDoubleTapMonitor()
         unregisterHotkey()
         
-        for focused in focusedWindows.values {
+        for focused in Array(focusedWindows.values) {
             restoreWindow(focused)
         }
-        pendingReturns = [:]
+        // Prune only confirmed-closed windows; keep pending returns for off-desktop,
+        // minimized, or pause-interrupted windows so their slot frame is never lost.
+        let exists: (CGWindowID) -> Bool = windowExistsChecker ?? { self.windowManager.windowExists($0) }
+        pendingReturns = pendingReturns.filter { exists($0.key) }
         
         isActive = false
     }
     
     /// Toggle focus mode on the frontmost window's desktop: return its focused window, or focus the frontmost one
     func toggleFocusMode() {
+        guard isActive, !isPaused else { return }
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
             logger.warning("No frontmost application")
             return
@@ -170,7 +216,7 @@ class FocusModeService: ObservableObject {
     }
 
     func isDoubleTapModifierHeld(_ flags: NSEvent.ModifierFlags) -> Bool {
-        isActive && doubleTapEnabled && doubleTapModifier.matches(flags)
+        isActive && !isPaused && doubleTapEnabled && doubleTapModifier.matches(flags)
     }
     
     func unregisterHotkey() {
@@ -202,7 +248,7 @@ class FocusModeService: ObservableObject {
         Set(focusedWindows.values.filter(isOnCurrentDesktop).map(\.screenID))
     }
 
-    private func expand(_ window: WindowInfo, on screen: NSScreen) {
+    func expand(_ window: WindowInfo, on screen: NSScreen) {
         pendingReturns.removeValue(forKey: window.windowID)
         
         let screenFrame = screenManager.visibleFrame(for: screen)
@@ -222,10 +268,16 @@ class FocusModeService: ObservableObject {
         
         let cgFrame = screenManager.convertToCGCoordinates(frame: targetFrame)
         
-        let posSuccess = accessibilityService.setWindowPosition(window, position: cgFrame.origin)
-        let sizeSuccess = accessibilityService.setWindowSize(window, size: cgFrame.size)
+        let expanded: Bool
+        if let setFrameHandler {
+            expanded = setFrameHandler(window, cgFrame)
+        } else {
+            let posSuccess = accessibilityService.setWindowPosition(window, position: cgFrame.origin)
+            let sizeSuccess = accessibilityService.setWindowSize(window, size: cgFrame.size)
+            expanded = posSuccess && sizeSuccess
+        }
         
-        if posSuccess && sizeSuccess {
+        if expanded {
             let (screenID, spaceID) = desktop(of: screen)
             focusedWindows[window.windowID] = FocusedWindow(window: window, slotFrame: window.frame,
                                                             focusFrame: cgFrame, screenID: screenID, spaceID: spaceID)
@@ -235,11 +287,33 @@ class FocusModeService: ObservableObject {
             logger.error("Failed to expand window to focus mode")
         }
     }
+
+    /// Updates the saved slot frame a focused or pending-return window will restore to (e.g. after gap edits).
+    func updateSlotFrame(_ newSlotFrame: CGRect, for windowID: CGWindowID) {
+        if var focused = focusedWindows[windowID] {
+            focused.slotFrame = newSlotFrame
+            focusedWindows[windowID] = focused
+        }
+        if var pending = pendingReturns[windowID] {
+            pending.slotFrame = newSlotFrame
+            pendingReturns[windowID] = pending
+        }
+    }
+
+    func hasPendingReturn(windowID: CGWindowID) -> Bool {
+        pendingReturns[windowID] != nil
+    }
+
+    func pendingReturnFrame(for windowID: CGWindowID) -> CGRect? {
+        pendingReturns[windowID]?.slotFrame
+    }
     
     /// Leaves focus mode when its window was closed. Returns whether it did.
     @discardableResult
     func endIfFocusedWindowClosed() -> Bool {
-        let closed = focusedWindows.values.filter { !windowManager.windowExists($0.windowID) }
+        guard !isPaused else { return false }
+        let exists: (CGWindowID) -> Bool = windowExistsChecker ?? { self.windowManager.windowExists($0) }
+        let closed = focusedWindows.values.filter { !exists($0.windowID) }
         for focused in closed {
             debugLog("FocusModeService", "Focused window \(focused.windowID) was closed, leaving focus mode")
             leaveUntilWindowReturns(focused)
@@ -249,12 +323,18 @@ class FocusModeService: ObservableObject {
 
     /// Leaves focus mode when its window was minimized (missing from the visible windows of the desktop it is on)
     /// or went full screen.
-    func endIfFocusedWindowHidden(visibleWindowIDs: Set<CGWindowID>) {
-        for focused in focusedWindows.values {
+    func endIfFocusedWindowHidden(visibleWindowIDs: Set<CGWindowID>, excludingScreenIDs: Set<String> = []) {
+        guard !isPaused else { return }
+        let excluded = excludingScreenIDs.union(excludedPendingReturnScreenIDs?() ?? [])
+        let isFullScreen: (WindowInfo) -> Bool = isWindowFullScreenChecker ?? { self.accessibilityService.isWindowFullScreen($0) }
+        for focused in Array(focusedWindows.values) {
+            if excluded.contains(focused.screenID) {
+                continue
+            }
             if isOnCurrentDesktop(focused) && !visibleWindowIDs.contains(focused.windowID) {
                 debugLog("FocusModeService", "Focused window \(focused.windowID) was minimized, leaving focus mode")
                 leaveUntilWindowReturns(focused)
-            } else if accessibilityService.isWindowFullScreen(focused.window) {
+            } else if isFullScreen(focused.window) {
                 debugLog("FocusModeService", "Focused window \(focused.windowID) went full screen, leaving focus mode")
                 leaveUntilWindowReturns(focused)
             }
@@ -268,24 +348,48 @@ class FocusModeService: ObservableObject {
     }
 
     /// A window that left focus mode comes back from the Dock or from full screen at the focus frame;
-    /// put it back in its slot.
-    func returnPendingWindows() {
-        guard !pendingReturns.isEmpty else { return }
-        for window in windowManager.enumerateWindows() {
+    /// put it back in its slot. Keeps the pending entry if AX frame restoration fails so a later attempt can retry.
+    func returnPendingWindows(
+        excludingScreenIDs: Set<String> = [],
+        screenIDForWindow: ((WindowInfo) -> String)? = nil
+    ) {
+        guard !isPaused, !pendingReturns.isEmpty else { return }
+        let excluded = excludingScreenIDs.union(excludedPendingReturnScreenIDs?() ?? [])
+        let visibleWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
+        let isFullScreen: (WindowInfo) -> Bool = isWindowFullScreenChecker ?? { self.accessibilityService.isWindowFullScreen($0) }
+        for window in visibleWindows {
             guard let focused = pendingReturns[window.windowID],
-                  !accessibilityService.isWindowFullScreen(window) else { continue }
-            pendingReturns.removeValue(forKey: window.windowID)
+                  !excluded.contains(focused.screenID),
+                  !isFullScreen(window) else { continue }
+            if !excluded.isEmpty {
+                let currentScreenID = screenIDForWindow?(window) ?? screenManager.identifier(for: screenManager.screen(for: window))
+                if excluded.contains(currentScreenID) {
+                    continue
+                }
+            }
             debugLog("FocusModeService", "Window \(window.windowID) is back, returning it to its slot \(focused.slotFrame)")
-            accessibilityService.setWindowPosition(window, position: focused.slotFrame.origin)
-            accessibilityService.setWindowSize(window, size: focused.slotFrame.size)
+            let restored: Bool
+            if let setFrameHandler {
+                restored = setFrameHandler(window, focused.slotFrame)
+            } else {
+                let posSuccess = accessibilityService.setWindowPosition(window, position: focused.slotFrame.origin)
+                let sizeSuccess = accessibilityService.setWindowSize(window, size: focused.slotFrame.size)
+                restored = posSuccess && sizeSuccess
+            }
+            if restored {
+                pendingReturns.removeValue(forKey: window.windowID)
+            } else {
+                logger.warning("Failed to return pending focus window \(window.windowID); keeping pending return")
+            }
         }
     }
 
     /// Leaves focus mode without moving the window, when something else takes over its frame (floating, an Auto Tiling layout change).
     func forgetWindow(_ windowID: CGWindowID) {
-        guard isFocusedWindow(windowID) else { return }
-        debugLog("FocusModeService", "Window \(windowID) leaves focus mode, its frame is set elsewhere")
-        focusedWindows.removeValue(forKey: windowID)
+        let removedFocused = focusedWindows.removeValue(forKey: windowID) != nil
+        let removedPending = pendingReturns.removeValue(forKey: windowID) != nil
+        guard removedFocused || removedPending else { return }
+        debugLog("FocusModeService", "Window \(windowID) leaves focus mode (focused=\(removedFocused), pendingReturn=\(removedPending)), its frame is set elsewhere")
     }
 
     /// The focused window can't be moved, swapped or resized with its neighbours.
@@ -295,38 +399,104 @@ class FocusModeService: ObservableObject {
 
     /// Puts a dragged focused window back where focus mode placed it.
     func putBackFocusedWindow(_ window: WindowInfo) {
+        guard !isPaused else { return }
         guard let focusFrame = focusedWindows[window.windowID]?.focusFrame else { return }
         // Auto Tiling calls this on every mouse up; size is not compared because of windows with a minimum size
         let offset = hypot(window.frame.origin.x - focusFrame.origin.x, window.frame.origin.y - focusFrame.origin.y)
         guard offset > 4 else { return }
         debugLog("FocusModeService", "Focused window \(window.windowID) was moved, putting it back to \(focusFrame)")
-        accessibilityService.setWindowPosition(window, position: focusFrame.origin)
-        accessibilityService.setWindowSize(window, size: focusFrame.size)
+        if let setFrameHandler {
+            _ = setFrameHandler(window, focusFrame)
+        } else {
+            accessibilityService.setWindowPosition(window, position: focusFrame.origin)
+            accessibilityService.setWindowSize(window, size: focusFrame.size)
+        }
     }
 
-    private func restoreWindow(_ focused: FocusedWindow) {
+    func restoreWindow(_ focused: FocusedWindow) {
         // Cleared first so rapid toggles don't restore twice
         focusedWindows.removeValue(forKey: focused.windowID)
-        let frameToRestore = focused.slotFrame
-        
-        guard let window = windowManager.enumerateWindows().first(where: { $0.windowID == focused.windowID }) else {
-            logger.warning("Original window no longer exists")
+
+        let visibleWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
+        guard let window = visibleWindows.first(where: { $0.windowID == focused.windowID }) else {
+            let exists: (CGWindowID) -> Bool = windowExistsChecker ?? { self.windowManager.windowExists($0) }
+            if exists(focused.windowID) {
+                pendingReturns[focused.windowID] = focused
+                debugLog("FocusModeService", "Window \(focused.windowID) is off-desktop or hidden during restore; queued for return")
+            } else {
+                logger.warning("Original window no longer exists")
+            }
+            return
+        }
+
+        // Register pendingReturn synchronously so a fast Pause -> Resume within the 50 ms delay
+        // finds and restores this window immediately instead of stranding it expanded.
+        pendingReturns[focused.windowID] = focused
+
+        let excluded = excludedPendingReturnScreenIDs?() ?? []
+        let isExcludedDisplay = !excluded.isEmpty && (
+            excluded.contains(focused.screenID)
+                || excluded.contains(screenManager.identifier(for: screenManager.screen(for: window)))
+        )
+        if isPaused || isExcludedDisplay {
+            debugLog("FocusModeService", "Restore of window \(focused.windowID) deferred (paused=\(isPaused), excludedDisplay=\(isExcludedDisplay)); queued for return")
             return
         }
         
         // The window is raised first; the frame is set a moment later, once the raise has taken effect
-        accessibilityService.raiseWindow(window)
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard self != nil else { return }
-            
-            let posSuccess = self?.accessibilityService.setWindowPosition(window, position: frameToRestore.origin) ?? false
-            let sizeSuccess = self?.accessibilityService.setWindowSize(window, size: frameToRestore.size) ?? false
-            
-            if posSuccess && sizeSuccess {
+        if let raiseWindowHandler {
+            raiseWindowHandler(window)
+        } else {
+            accessibilityService.raiseWindow(window)
+        }
+
+        let capturedPauseGeneration = pauseGeneration
+        let applyRestore: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            guard !self.isPaused, self.pauseGeneration == capturedPauseGeneration else {
+                // Keep pendingReturn if the window still exists and wasn't already returned or re-expanded.
+                if let pending = self.pendingReturns[focused.windowID] {
+                    let exists: (CGWindowID) -> Bool = self.windowExistsChecker ?? { self.windowManager.windowExists($0) }
+                    if !exists(pending.windowID) {
+                        self.pendingReturns.removeValue(forKey: pending.windowID)
+                    }
+                }
+                return
+            }
+            guard let pending = self.pendingReturns[focused.windowID] else {
+                return
+            }
+            let currentExcluded = self.excludedPendingReturnScreenIDs?() ?? []
+            if !currentExcluded.isEmpty && (
+                currentExcluded.contains(pending.screenID)
+                    || currentExcluded.contains(self.screenManager.identifier(for: self.screenManager.screen(for: window)))
+            ) {
+                return
+            }
+            let frameToRestore = pending.slotFrame
+
+            let restored: Bool
+            if let setFrameHandler = self.setFrameHandler {
+                restored = setFrameHandler(window, frameToRestore)
+            } else {
+                let posSuccess = self.accessibilityService.setWindowPosition(window, position: frameToRestore.origin)
+                let sizeSuccess = self.accessibilityService.setWindowSize(window, size: frameToRestore.size)
+                restored = posSuccess && sizeSuccess
+            }
+
+            if restored {
+                self.pendingReturns.removeValue(forKey: focused.windowID)
                 logger.info("Restored '\(window.title)' from focus mode")
             } else {
-                logger.warning("Failed to fully restore window")
+                logger.warning("Failed to fully restore window; keeping pending return for retry")
+            }
+        }
+
+        if restoreDelaySeconds <= 0 {
+            applyRestore()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelaySeconds) {
+                applyRestore()
             }
         }
     }
@@ -334,6 +504,7 @@ class FocusModeService: ObservableObject {
     // MARK: - Double-tap Detection
     
     private func setupDoubleTapMonitor() {
+        guard mouseDownMonitor == nil else { return }
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
             Task { @MainActor in
                 self?.handleMouseDown(event)
@@ -363,7 +534,7 @@ class FocusModeService: ObservableObject {
 
     /// A click DoubleClickGuard hid from apps, which the monitors above don't get
     func handleHiddenClick(_ event: NSEvent) {
-        guard mouseDownMonitor != nil else { return }
+        guard isActive, !isPaused, mouseDownMonitor != nil else { return }
         if event.type == .leftMouseDown {
             handleMouseDown(event)
         } else if event.type == .leftMouseUp {
@@ -381,7 +552,7 @@ class FocusModeService: ObservableObject {
     }
     
     private func handleMouseDown(_ event: NSEvent) {
-        guard doubleTapEnabled, isNewClick(event) else { return }
+        guard isActive, !isPaused, doubleTapEnabled, isNewClick(event) else { return }
         
         let modifierPressed = doubleTapModifier.matches(DoubleClickGuard.heldModifiers(of: event))
         guard modifierPressed else {
@@ -394,7 +565,7 @@ class FocusModeService: ObservableObject {
     }
     
     private func handleMouseUp(_ event: NSEvent) {
-        guard doubleTapEnabled, isNewClick(event) else { return }
+        guard isActive, !isPaused, doubleTapEnabled, isNewClick(event) else { return }
         
         let modifierPressed = doubleTapModifier.matches(event.modifierFlags)
         guard modifierPressed else {
@@ -445,7 +616,8 @@ class FocusModeService: ObservableObject {
                 // Raised first so it is frontmost when it expands
                 accessibilityService.raiseWindow(windowUnderCursor)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                    self?.expand(windowUnderCursor, on: screen)
+                    guard let self, self.isActive, !self.isPaused else { return }
+                    self.expand(windowUnderCursor, on: screen)
                 }
             }
             

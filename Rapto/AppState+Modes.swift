@@ -19,49 +19,780 @@ extension AppState {
     func setupModeObservation() {
     }
     
+    // MARK: - Pause / Resume Coordination
+
+    nonisolated struct ReadyResumeScreen: Equatable, Sendable {
+        let screenID: String
+        let displayID: String
+        let spaceID: String
+    }
+
+    nonisolated struct PauseResumePlan: Equatable, Sendable {
+        let syncResult: SpaceManager.SyncResult
+        let readyScreens: [ReadyResumeScreen]
+        let deferredScreenIDs: Set<String>
+
+        var shouldDeferAll: Bool {
+            syncResult == .unavailable || (readyScreens.isEmpty && !deferredScreenIDs.isEmpty)
+        }
+    }
+
+    /// Pure decision rule for resuming from Pause:
+    /// - When macOS Spaces are `.unavailable`, defer every screen so stale cached Space IDs never
+    ///   overwrite or tile the wrong desktop.
+    /// - When a snapshot is partial, resume only displays with an authoritative Space ID and defer the rest.
+    nonisolated static func planPauseResume(
+        syncResult: SpaceManager.SyncResult,
+        screens: [(screenID: String, displayID: String)],
+        authoritativeSpaceID: (String) -> String?
+    ) -> PauseResumePlan {
+        guard syncResult != .unavailable else {
+            return PauseResumePlan(
+                syncResult: syncResult,
+                readyScreens: [],
+                deferredScreenIDs: Set(screens.map(\.screenID))
+            )
+        }
+        var ready: [ReadyResumeScreen] = []
+        var deferred: Set<String> = []
+        for entry in screens {
+            if let authSpaceID = authoritativeSpaceID(entry.displayID) {
+                ready.append(ReadyResumeScreen(screenID: entry.screenID, displayID: entry.displayID, spaceID: authSpaceID))
+            } else {
+                deferred.insert(entry.screenID)
+            }
+        }
+        return PauseResumePlan(syncResult: syncResult, readyScreens: ready, deferredScreenIDs: deferred)
+    }
+
+    /// Pure decision rule determining whether a `handleDisplaySpaceChanged` notification should be
+    /// deferred to the pause-resume coordinator. Only displays currently owned by the coordinator
+    /// (in `resumingScreenIDs` or `pendingResumeScreenIDs`) are deferred; already-resumed displays
+    /// process their Space transitions immediately even while another display awaits Spaces sync.
+    nonisolated static func shouldDeferDisplaySpaceChange(
+        screenID: String?,
+        resumingScreenIDs: Set<String>,
+        pendingResumeScreenIDs: Set<String>,
+        pendingResumeAfterSpaceSync: Bool
+    ) -> Bool {
+        if let screenID {
+            return resumingScreenIDs.contains(screenID) || pendingResumeScreenIDs.contains(screenID)
+        }
+        return pendingResumeAfterSpaceSync && pendingResumeScreenIDs.isEmpty
+    }
+
+    struct PauseResumeScreenEntry {
+        let screenID: String
+        let displayID: String
+        let visibleFrame: CGRect
+        let screen: NSScreen?
+    }
+
+    /// Injectable actions invoked by `performResumeFromPause`, letting unit tests exercise the
+    /// exact production resume pipeline without touching live screens, windows, or UserDefaults.
+    struct PauseResumeActions {
+        var syncSpaces: () -> SpaceManager.SyncResult
+        var screens: () -> [PauseResumeScreenEntry]
+        var authoritativeSpaceID: (String) -> String?
+        var modeForScreen: (PauseResumeScreenEntry, String) -> TilingMode
+        var applyModeForScreen: (PauseResumeScreenEntry, String, TilingMode) -> Void
+        var reapplyManualGaps: (String, String) -> Void
+        var deferAutoTilingGaps: (String, String, ScreenManager.GapSettings) -> Void
+        var reapplyDragSnapGaps: (String) -> Void
+        var flushDragSnapVisibleAreaRescale: (String, CGRect, CGRect) -> Void
+        var evictIgnoredApp: (String, Set<String>) -> Void
+        var promoteGroupedWindowsOnManualScreen: (String, String) -> Void
+        var reconcileFocusModeState: () -> Void
+        var reconcileFloatingAndFocus: () -> Void
+        var handleScreensChanged: () -> Void
+        var setupGlobalServices: () -> Void
+        var finalizeResume: () -> Void
+        var realignResizedGroupWindows: ((String) -> Void)? = nil
+    }
+
     /// Suspends or resumes all active window-management services without altering saved modes or layouts.
     func handlePauseStateChanged() {
         if isPaused {
-            cancelPendingWorkspaceOpen(reason: "paused")
-        }
-        guard startsServices else { return }
-        if isPaused {
+            pauseGeneration &+= 1
+            didRunGlobalResumeSetupForCurrentCycle = false
+            // Capture connected screens at Pause so displays unplugged while paused (even Auto Tiling
+            // or Drag to Snap screens whose active state is cleared on Pause) are marked lost on Resume.
+            let connectedAtPause = Set(
+                pauseResumeActionsOverride?.screens().map(\.screenID)
+                    ?? screenManager.allScreens().map { screenManager.identifier(for: $0) }
+            )
+            screenIDsConnectedAtPause.formUnion(connectedAtPause)
+            // Capture non-None desktops active at Pause BEFORE stopping services so gap changes made
+            // during Pause still apply to those desktops even if Resume occurs on a different desktop.
             for screen in screenManager.allScreens() {
                 let screenID = screenManager.identifier(for: screen)
-                if layoutManager.state(forScreenID: screenID).isActive {
-                    updateSlotFramesFromWindows(forScreenID: screenID)
-                    layoutManager.saveLayoutInfo(forSpaceID: spaceID(for: screen), screenID: screenID)
+                let currentSpaceID = spaceID(for: screen)
+                let stateSpaceID = layoutManager.state(forScreenID: screenID).spaceID ?? ""
+                let resolvedSpaceID = currentSpaceID.isEmpty ? stateSpaceID : currentSpaceID
+                let resolvedMode: TilingMode
+                if autoTilingService?.isActive(forScreenID: screenID) == true {
+                    resolvedMode = .autoTiling
+                } else if dragSnapService?.isActive(forScreenID: screenID) == true {
+                    resolvedMode = .dragSnap
+                } else if layoutManager.state(forScreenID: screenID).isActive {
+                    resolvedMode = .manualAssignment
+                } else {
+                    resolvedMode = mode(for: screen)
+                }
+                if resolvedMode != .none,
+                   !resolvedSpaceID.isEmpty,
+                   !desktopsActiveAtPause.contains(where: { $0.screenID == screenID && $0.spaceID == resolvedSpaceID }) {
+                    desktopsActiveAtPause.append((screenID: screenID, spaceID: resolvedSpaceID, mode: resolvedMode))
                 }
             }
-            if isOverlayVisible {
-                isOverlayVisible = false
+            // Preserve any unconsumed per-desktop Auto Tiling pre-pause gaps before stopping services
+            // so a second Pause prior to delayed restore or after switching desktops never loses them.
+            if let pendingAutoGaps = autoTilingService?.allPendingSavedGaps() {
+                for (key, gaps) in pendingAutoGaps where pendingAutoTilingGapsByDesktop[key] == nil {
+                    pendingAutoTilingGapsByDesktop[key] = gaps
+                }
             }
-            dragSnapService?.stop()
-            autoTilingService?.stop()
-            snapBackService?.stop()
-            windowSwapService?.stop()
-            windowResizeService?.stop()
-            windowHighlightService?.stop()
-            focusModeService?.stop()
-            removeManualModeGroupingObservers()
+            pendingResumeAfterSpaceSync = false
+            pendingResumeScreenIDs.removeAll()
+            resumingScreenIDs.removeAll()
+            resumeSpaceSyncTask?.cancel()
+            resumeSpaceSyncTask = nil
+            cancelPendingWorkspaceOpen(reason: "paused")
+        }
+        spaceBarController.setPaused(isPaused)
+        floatingWindowService?.setPaused(isPaused)
+        doubleClickGuard.setPaused(isPaused)
+        if isPaused {
+            focusModeService?.setPaused(true)
+            if isOverlayVisible {
+                dismissOverlay()
+            }
+            if didCreateWindowFlow {
+                windowFlow.dismissIfOpen()
+            }
+            if didCreateWindowSwitcher {
+                windowSwitcher.close()
+            }
+            screenLossCheck?.cancel()
+            screenLossCheck = nil
+            newWindowCheckWorkItem?.cancel()
+            newWindowCheckWorkItem = nil
+            indicatorUpdateWorkItem?.cancel()
+            indicatorUpdateWorkItem = nil
+            integrationCheckWorkItem?.cancel()
+            integrationCheckWorkItem = nil
+            spaceBarPendingPlacements.removeAll()
+            windowsToPlaceAfterUnlock.removeAll()
+            // Keep the earliest pre-pause ignored-apps snapshot if a previous Resume never finished.
+            if ignoredAppsBeforePause == nil {
+                ignoredAppsBeforePause = ignoredApps
+            }
             groupIndicatorManager?.hideAll()
-            checkPassthroughState()
+            // Cancel in-flight neighbor resize writes BEFORE snapshotting live slot frames,
+            // and save active layouts (including Auto Tiling) BEFORE autoTilingService.stop() clears them.
+            windowResizeService?.stop()
+            let abortedResizeScreenID = windowResizeService?.consumeLastAbortedResizeScreenID()
+            if startsServices || layoutManager.storageDefaults !== UserDefaults.standard {
+                snapshotActiveLayoutsForPause(abortedResizeScreenID: abortedResizeScreenID)
+            }
+            autoTilingService?.stop()
+            if startsServices {
+                dragSnapService?.stop()
+                snapBackService?.stop()
+                windowSwapService?.stop()
+                windowHighlightService?.stop()
+                removeManualModeGroupingObservers()
+                checkPassthroughState()
+            }
             logger.info("Rapto paused: window management and shortcuts suspended")
             debugLog("AppState", " Rapto paused")
+            return
+        }
+        guard startsServices || pauseResumeActionsOverride != nil else {
+            reconcileFocusModeStateOnResume()
+            applyDeferredGapChangesIfNeeded()
+            if let beforePause = ignoredAppsBeforePause {
+                deferredIgnoredBundleIDsForSavedDesktops.formUnion(ignoredApps.subtracting(beforePause))
+                ignoredAppsBeforePause = nil
+            }
+            screenIDsConnectedAtPause.removeAll()
+            desktopsActiveAtPause.removeAll()
+            return
+        }
+        let actions = pauseResumeActionsOverride ?? makeLivePauseResumeActions()
+        performResumeFromPause(actions: actions)
+        logger.info("Rapto resumed: window management and shortcuts active")
+        debugLog("AppState", " Rapto resumed")
+    }
+
+    func snapshotActiveLayoutsForPause(abortedResizeScreenID: String? = nil) {
+        for screen in screenManager.allScreens() {
+            let screenID = screenManager.identifier(for: screen)
+            let currentSpaceID = spaceID(for: screen)
+            let state = layoutManager.state(forScreenID: screenID)
+            guard state.isActive && state.belongsTo(spaceID: currentSpaceID) else { continue }
+            let hasUnrealignedResizeAbort = screenID == abortedResizeScreenID
+                || windowResizeService?.needsRealignAfterAbort(forScreenID: screenID, spaceID: currentSpaceID) == true
+            if hasUnrealignedResizeAbort {
+                // Skip reading live window frames after an aborted neighbor resize (including on a
+                // second Pause after an unavailable Resume) so half-written intermediate frames never
+                // overwrite clean slot geometry; keep this desktop marked for realignment.
+                windowResizeService?.markDesktopNeedsRealignAfterAbort(screenID: screenID, spaceID: currentSpaceID)
+            } else if !needsVisibleAreaResync(spaceID: currentSpaceID, screenID: screenID, savedLayoutWasRescaled: false) {
+                if startsServices || pauseSnapshotWindowsProvider != nil {
+                    updateSlotFramesFromWindows(
+                        forScreenID: screenID,
+                        currentWindows: pauseSnapshotWindowsProvider?(),
+                        isShownAtRealFrame: pauseSnapshotShownAtRealFrame ?? (startsServices ? nil : { _ in true })
+                    )
+                }
+            }
+            layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
+        }
+    }
+
+    func makeLivePauseResumeActions() -> PauseResumeActions {
+        PauseResumeActions(
+            syncSpaces: { [weak self] in
+                self?.spaceManager.syncSpacesResult() ?? .unavailable
+            },
+            screens: { [weak self] in
+                guard let self else { return [] }
+                return self.screenManager.allScreens().map { screen in
+                    PauseResumeScreenEntry(
+                        screenID: self.screenManager.identifier(for: screen),
+                        displayID: self.screenManager.displayIdentifier(for: screen),
+                        visibleFrame: self.screenManager.visibleCGFrame(for: screen),
+                        screen: screen
+                    )
+                }
+            },
+            authoritativeSpaceID: { [weak self] displayID in
+                self?.spaceManager.authoritativeSpaceID(forDisplayID: displayID)
+            },
+            modeForScreen: { [weak self] entry, spaceID in
+                guard let self else { return .none }
+                let key = ConfigurationKey.make(spaceID: spaceID, screenID: entry.screenID)
+                if let config = self.screenConfigurations[key] {
+                    return config.mode
+                }
+                return self.startsServices ? ScreenConfiguration.userDefault.mode : self.defaultModeForNewSpaces
+            },
+            applyModeForScreen: { [weak self] entry, _, mode in
+                guard let self, let screen = entry.screen else { return }
+                self.handleModeChange(to: mode, for: screen, inheritAutoTilingLayout: false)
+            },
+            reapplyManualGaps: { [weak self] screenID, spaceID in
+                guard let self, let snapBackService = self.snapBackService, snapBackService.hasActiveLayout else { return }
+                snapBackService.reapplyLayout(forScreenIDs: [screenID])
+                if self.layoutManager.state(forScreenID: screenID).isActive {
+                    self.layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
+                }
+            },
+            deferAutoTilingGaps: { [weak self] screenID, spaceID, previousGaps in
+                self?.autoTilingService?.setPendingSavedGaps(previousGaps, forScreenID: screenID, spaceID: spaceID)
+            },
+            reapplyDragSnapGaps: { [weak self] screenID in
+                self?.dragSnapService?.reapplyGaps(forScreenID: screenID)
+            },
+            flushDragSnapVisibleAreaRescale: { [weak self] screenID, old, new in
+                self?.dragSnapService?.rescaleSnappedWindows(forScreenID: screenID, from: old, to: new)
+                self?.dragSnapService?.applyPendingRescales(forScreenID: screenID)
+            },
+            evictIgnoredApp: { [weak self] bundleID, screenIDs in
+                self?.evictIgnoredAppFromLayouts(bundleID, screenIDs: screenIDs, redistributeAutoTiling: false)
+            },
+            promoteGroupedWindowsOnManualScreen: { [weak self] screenID, spaceID in
+                guard let self, self.isGroupingEnabled else { return }
+                let visibleIDs = Set(self.windowManager.enumerateWindows().map(\.windowID))
+                self.promoteGroupedWindowsIntoEmptySlots(on: screenID, visibleWindowIDs: visibleIDs)
+                if self.layoutManager.state(forScreenID: screenID).isActive {
+                    self.layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
+                    self.windowResizeService?.setManagedLayout(windows: self.layoutManager.allWindows)
+                }
+            },
+            reconcileFocusModeState: { [weak self] in
+                self?.reconcileFocusModeStateOnResume()
+            },
+            reconcileFloatingAndFocus: { [weak self] in
+                self?.reconcileFloatingAndFocusAfterResume()
+            },
+            handleScreensChanged: { [weak self] in
+                self?.handleScreensChanged()
+            },
+            setupGlobalServices: { [weak self] in
+                guard let self else { return }
+                if self.isMultiMonitor && !self.snapBackEnabled {
+                    self.snapBackEnabled = true
+                }
+                self.checkPassthroughState()
+                if self.isGroupingEnabled && self.autoGroupSameApp {
+                    self.setupWindowMonitoring()
+                }
+            },
+            finalizeResume: { [weak self] in
+                guard let self else { return }
+                self.setupSwapHotkeys()
+                self.updateHighlightForCurrentMode()
+                self.groupIndicatorManager?.updateIndicators()
+            },
+            realignResizedGroupWindows: { [weak self] screenID in
+                self?.repositionRestoredSlots(forScreenID: screenID)
+            }
+        )
+    }
+
+    func reconcileFocusModeStateOnResume() {
+        if focusModeEnabled {
+            focusModeService?.setPaused(false)
+            focusModeService?.start()
+            focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
         } else {
-            checkPassthroughState()
-            if focusModeEnabled {
-                focusModeService?.start()
-                focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
+            focusModeService?.stop()
+            focusModeService?.setPaused(false)
+        }
+    }
+
+    func reconcileFloatingAndFocusAfterResume(
+        visibleWindowIDs: Set<CGWindowID>? = nil,
+        excludingScreenIDs: Set<String>? = nil,
+        screenIDForWindow: ((WindowInfo) -> String)? = nil
+    ) {
+        guard !isPaused else { return }
+        let excluded = excludingScreenIDs ?? pendingResumeScreenIDs
+        let visibleIDs = visibleWindowIDs ?? Set(windowManager.enumerateWindows().map(\.windowID))
+        _ = floatingWindowService?.cleanupClosedWindows()
+        _ = focusModeService?.endIfFocusedWindowClosed()
+        focusModeService?.endIfFocusedWindowHidden(visibleWindowIDs: visibleIDs, excludingScreenIDs: excluded)
+        _ = floatingWindowService?.endForHiddenWindows()
+        focusModeService?.returnPendingWindows(excludingScreenIDs: excluded, screenIDForWindow: screenIDForWindow)
+        floatingWindowService?.returnPendingWindows(excludingScreenIDs: excluded, screenIDForWindow: screenIDForWindow)
+    }
+
+    /// Executes post-pause restoration using authoritative Spaces state, pre-restore visible-area
+    /// reconciliation, per-screen deferred gap handling, Ignored Apps diff reconciliation, and
+    /// Focus/Floating state synchronization.
+    @discardableResult
+    func performResumeFromPause(
+        onlyScreenIDs: Set<String>? = nil,
+        alreadySyncedResult: SpaceManager.SyncResult? = nil,
+        fromRetryTask: Bool = false,
+        callHandleScreensChanged: Bool = true,
+        actions: PauseResumeActions
+    ) -> PauseResumePlan {
+        let allEntries = actions.screens()
+        let connectedScreenIDs = Set(allEntries.map(\.screenID))
+
+        // Reconcile pending and pause-era displays against currently connected monitors so a
+        // display unplugged during Pause or while pending never gets stranded or missed on reconnect.
+        let disconnectedPending = pendingResumeScreenIDs.subtracting(connectedScreenIDs)
+        if !disconnectedPending.isEmpty {
+            pendingResumeScreenIDs.subtract(disconnectedPending)
+            lostScreenIDs.formUnion(disconnectedPending)
+        }
+        let disconnectedDuringPause = screenIDsConnectedAtPause.subtracting(connectedScreenIDs)
+        if !disconnectedDuringPause.isEmpty {
+            lostScreenIDs.formUnion(disconnectedDuringPause)
+            screenIDsConnectedAtPause.subtract(disconnectedDuringPause)
+        }
+
+        if let pendingGaps = pendingGapsBeforePause {
+            let gapTargetScreenIDs = connectedScreenIDs.union(disconnectedDuringPause)
+            for screenID in gapTargetScreenIDs where pendingGapsBeforePauseByScreen[screenID] == nil {
+                pendingGapsBeforePauseByScreen[screenID] = pendingGaps
             }
-            if isGroupingEnabled && autoGroupSameApp {
-                setupWindowMonitoring()
+            if pendingGaps != screenManager.currentGaps {
+                for desktop in desktopsActiveAtPause {
+                    let key = AutoTilingService.desktopGapKey(screenID: desktop.screenID, spaceID: desktop.spaceID)
+                    switch desktop.mode {
+                    case .autoTiling:
+                        if pendingAutoTilingGapsByDesktop[key] == nil {
+                            pendingAutoTilingGapsByDesktop[key] = pendingGaps
+                        }
+                    case .manualAssignment:
+                        if pendingManualGapsByDesktop[key] == nil {
+                            pendingManualGapsByDesktop[key] = pendingGaps
+                        }
+                    case .dragSnap:
+                        if pendingDragSnapGapsByDesktop[key] == nil {
+                            pendingDragSnapGapsByDesktop[key] = pendingGaps
+                        }
+                    case .none:
+                        break
+                    }
+                }
             }
-            applyInitialModesToAllScreens()
-            setupSwapHotkeys()
-            groupIndicatorManager?.updateIndicators()
-            logger.info("Rapto resumed: window management and shortcuts active")
-            debugLog("AppState", " Rapto resumed")
+            pendingGapsBeforePause = nil
+        }
+
+        let targetEntries: [PauseResumeScreenEntry]
+        if let onlyScreenIDs {
+            targetEntries = allEntries.filter { onlyScreenIDs.contains($0.screenID) }
+        } else {
+            targetEntries = allEntries
+        }
+
+        let syncResult: SpaceManager.SyncResult
+        if let alreadySyncedResult {
+            syncResult = alreadySyncedResult
+        } else {
+            resumingScreenIDs = Set(targetEntries.map(\.screenID))
+            isSyncingSpacesForResume = true
+            syncResult = actions.syncSpaces()
+            isSyncingSpacesForResume = false
+            resumingScreenIDs.removeAll()
+        }
+
+        let plan = Self.planPauseResume(
+            syncResult: syncResult,
+            screens: targetEntries.map { ($0.screenID, $0.displayID) },
+            authoritativeSpaceID: actions.authoritativeSpaceID
+        )
+
+        if onlyScreenIDs == nil {
+            pendingResumeScreenIDs = plan.deferredScreenIDs
+        } else {
+            pendingResumeScreenIDs.subtract(plan.readyScreens.map(\.screenID))
+            pendingResumeScreenIDs.formUnion(plan.deferredScreenIDs)
+            pendingResumeScreenIDs.formIntersection(connectedScreenIDs)
+        }
+        pendingResumeAfterSpaceSync = (plan.syncResult == .unavailable && !connectedScreenIDs.isEmpty)
+            || !pendingResumeScreenIDs.isEmpty
+
+        if plan.shouldDeferAll {
+            debugLog("AppState", " Resume deferred until authoritative Spaces snapshot is available (result=\(plan.syncResult), deferred=\(plan.deferredScreenIDs.count))")
+            if startsServices && !fromRetryTask {
+                schedulePendingResumeRetryIfNeeded()
+            }
+            return plan
+        }
+
+        if targetEntries.isEmpty {
+            if !pendingResumeAfterSpaceSync {
+                if let beforePause = ignoredAppsBeforePause {
+                    deferredIgnoredBundleIDsForSavedDesktops.formUnion(ignoredApps.subtracting(beforePause))
+                    ignoredAppsBeforePause = nil
+                }
+                if !fromRetryTask {
+                    resumeSpaceSyncTask?.cancel()
+                    resumeSpaceSyncTask = nil
+                }
+                actions.reconcileFloatingAndFocus()
+            }
+            return plan
+        }
+
+        if !pendingAutoTilingGapsByDesktop.isEmpty {
+            autoTilingService?.restorePendingSavedGaps(pendingAutoTilingGapsByDesktop)
+            pendingAutoTilingGapsByDesktop.removeAll()
+        }
+
+        if startsServices && !plan.deferredScreenIDs.isEmpty {
+            // Clear stale pre-pause layouts on displays still awaiting authoritative Spaces so
+            // global services starting for ready displays never act on unconfirmed screens.
+            for deferredScreenID in plan.deferredScreenIDs {
+                layoutManager.clearLayout(forScreenID: deferredScreenID)
+            }
+        }
+
+        let entriesByScreenID = Dictionary(targetEntries.map { ($0.screenID, $0) }, uniquingKeysWith: { first, _ in first })
+        let readyPairs: [(ready: ReadyResumeScreen, entry: PauseResumeScreenEntry)] = plan.readyScreens.compactMap { ready in
+            guard let entry = entriesByScreenID[ready.screenID] else { return nil }
+            return (ready, entry)
+        }
+
+        if let firstReady = readyPairs.first {
+            previousSpaceID = spaceManager.currentSpaceID.isEmpty ? firstReady.ready.spaceID : spaceManager.currentSpaceID
+        }
+        for (ready, _) in readyPairs {
+            previousDisplaySpaceIDs[ready.displayID] = ready.spaceID
+            // Clear any stale lost-screen marker so the subsequent handleScreensChanged()
+            // does not double-initialize a display we are restoring right now.
+            lostScreenIDs.remove(ready.screenID)
+        }
+
+        // Reconcile visible-area changes BEFORE restoring modes so Manual restores once via
+        // fitted(...) and subsequent handleScreensChanged() never double-scales slot frames,
+        // while Drag to Snap retains any pending rescale until flush below.
+        for (ready, entry) in readyPairs {
+            if let oldVisible = knownVisibleFrames[ready.screenID], oldVisible != entry.visibleFrame {
+                screenVisibleAreaGeneration[ready.screenID] = (screenVisibleAreaGeneration[ready.screenID] ?? 0) + 1
+                recordPendingDragSnapVisibleAreaRescale(forScreenID: ready.screenID, from: oldVisible, to: entry.visibleFrame)
+            }
+            knownVisibleFrames[ready.screenID] = entry.visibleFrame
+        }
+
+        // Snapshot which ready Manual desktops had saved/active slots belonging to still-unhandled
+        // newly-ignored apps BEFORE mode restore filters those windows out via `windowManager.enumerateWindows()`.
+        let newlyIgnored = ignoredAppsBeforePause.map { ignoredApps.subtracting($0) } ?? []
+        if !newlyIgnored.isEmpty {
+            deferredIgnoredBundleIDsForSavedDesktops.formUnion(newlyIgnored)
+        }
+        var manualPendingIgnoredByScreen: [String: Set<String>] = [:]
+        if !newlyIgnored.isEmpty {
+            for (ready, entry) in readyPairs where actions.modeForScreen(entry, ready.spaceID) == .manualAssignment {
+                let key = Self.deferredIgnoredDesktopKey(spaceID: ready.spaceID, screenID: ready.screenID)
+                let pendingForDesktop = newlyIgnored.subtracting(handledDeferredIgnoredByDesktop[key] ?? [])
+                if !pendingForDesktop.isEmpty,
+                   savedOrActiveLayoutReferencesAnyBundle(pendingForDesktop, spaceID: ready.spaceID, screenID: ready.screenID) {
+                    manualPendingIgnoredByScreen[ready.screenID] = pendingForDesktop
+                }
+            }
+        }
+
+        if !didRunGlobalResumeSetupForCurrentCycle {
+            didRunGlobalResumeSetupForCurrentCycle = true
+            actions.setupGlobalServices()
+            actions.reconcileFocusModeState()
+        }
+
+        var modeByReadyScreen: [String: TilingMode] = [:]
+        var authoritativeManualGapsBeforeApply: [String: ScreenManager.GapSettings] = [:]
+        var authoritativeDragGapsBeforeApply: [String: ScreenManager.GapSettings] = [:]
+        for (ready, entry) in readyPairs {
+            let screenMode = actions.modeForScreen(entry, ready.spaceID)
+            modeByReadyScreen[ready.screenID] = screenMode
+            let readyGapKey = AutoTilingService.desktopGapKey(screenID: ready.screenID, spaceID: ready.spaceID)
+            let screenPendingGaps = pendingGapsBeforePauseByScreen[ready.screenID]
+            if let desktopManualGaps = pendingManualGapsByDesktop[readyGapKey] {
+                if desktopManualGaps == screenManager.currentGaps {
+                    // Desktop's own saved gaps already match current gaps (e.g. 8 -> 24 -> 8):
+                    // drop the pending entry and suppress screen-level reapply so custom proportions stay intact.
+                    pendingManualGapsByDesktop.removeValue(forKey: readyGapKey)
+                    authoritativeManualGapsBeforeApply[ready.screenID] = desktopManualGaps
+                } else if desktopManualGaps == screenPendingGaps {
+                    // Same pause cycle: clear duplicate per-desktop entry so the gap loop runs once cleanly.
+                    pendingManualGapsByDesktop.removeValue(forKey: readyGapKey)
+                } else {
+                    // Earlier pause cycle's gaps take precedence over screenPendingGaps; keep for applyModeForScreen.
+                    authoritativeManualGapsBeforeApply[ready.screenID] = desktopManualGaps
+                }
+            }
+            if let desktopDragGaps = pendingDragSnapGapsByDesktop[readyGapKey] {
+                if desktopDragGaps == screenManager.currentGaps {
+                    pendingDragSnapGapsByDesktop.removeValue(forKey: readyGapKey)
+                    authoritativeDragGapsBeforeApply[ready.screenID] = desktopDragGaps
+                } else if desktopDragGaps == screenPendingGaps {
+                    pendingDragSnapGapsByDesktop.removeValue(forKey: readyGapKey)
+                } else {
+                    authoritativeDragGapsBeforeApply[ready.screenID] = desktopDragGaps
+                }
+            }
+            actions.applyModeForScreen(entry, ready.spaceID, screenMode)
+            if windowResizeService?.consumeNeedsRealignAfterAbort(forScreenID: ready.screenID, spaceID: ready.spaceID) == true {
+                actions.realignResizedGroupWindows?(ready.screenID)
+            }
+            if let pendingRescale = pendingDragSnapVisibleAreaRescales.removeValue(forKey: ready.screenID) {
+                actions.flushDragSnapVisibleAreaRescale(ready.screenID, pendingRescale.old, pendingRescale.new)
+            }
+        }
+
+        // Apply deferred gap changes per ready screen so deferred displays retain their pre-pause
+        // gaps and Auto Tiling receives per-desktop pending saved gaps for its delayed restore.
+        for (ready, _) in readyPairs {
+            let screenPending = pendingGapsBeforePauseByScreen.removeValue(forKey: ready.screenID)
+            guard let screenMode = modeByReadyScreen[ready.screenID] else {
+                continue
+            }
+            let readyGapKey = AutoTilingService.desktopGapKey(screenID: ready.screenID, spaceID: ready.spaceID)
+            switch screenMode {
+            case .manualAssignment:
+                if authoritativeManualGapsBeforeApply[ready.screenID] != nil {
+                    // Per-desktop gaps take precedence over screenPending from another desktop:
+                    // only invoke reapplyManualGaps if applyModeForScreen did not already consume & rescale them.
+                    if let remaining = pendingManualGapsByDesktop.removeValue(forKey: readyGapKey),
+                       remaining != screenManager.currentGaps {
+                        actions.reapplyManualGaps(ready.screenID, ready.spaceID)
+                    }
+                } else if let screenPending, screenPending != screenManager.currentGaps {
+                    actions.reapplyManualGaps(ready.screenID, ready.spaceID)
+                }
+            case .autoTiling:
+                if let screenPending, screenPending != screenManager.currentGaps {
+                    actions.deferAutoTilingGaps(ready.screenID, ready.spaceID, screenPending)
+                }
+            case .dragSnap:
+                if authoritativeDragGapsBeforeApply[ready.screenID] != nil {
+                    if let remaining = pendingDragSnapGapsByDesktop.removeValue(forKey: readyGapKey),
+                       remaining != screenManager.currentGaps {
+                        actions.reapplyDragSnapGaps(ready.screenID)
+                    }
+                } else if let screenPending, screenPending != screenManager.currentGaps {
+                    actions.reapplyDragSnapGaps(ready.screenID)
+                }
+            case .none:
+                break
+            }
+        }
+
+        if !newlyIgnored.isEmpty {
+            let readyScreenIDs = Set(readyPairs.map { $0.ready.screenID })
+            for bundleID in newlyIgnored {
+                actions.evictIgnoredApp(bundleID, readyScreenIDs)
+            }
+            for (ready, _) in readyPairs {
+                guard let pendingForDesktop = manualPendingIgnoredByScreen[ready.screenID] else { continue }
+                let key = Self.deferredIgnoredDesktopKey(spaceID: ready.spaceID, screenID: ready.screenID)
+                let remaining = pendingForDesktop.subtracting(handledDeferredIgnoredByDesktop[key] ?? [])
+                if !remaining.isEmpty {
+                    handledDeferredIgnoredByDesktop[key, default: []].formUnion(remaining)
+                    actions.promoteGroupedWindowsOnManualScreen(ready.screenID, ready.spaceID)
+                }
+            }
+        }
+
+        for (ready, _) in readyPairs {
+            screenIDsConnectedAtPause.remove(ready.screenID)
+        }
+
+        if !pendingResumeAfterSpaceSync {
+            ignoredAppsBeforePause = nil
+            screenIDsConnectedAtPause.removeAll()
+            desktopsActiveAtPause.removeAll()
+            if !fromRetryTask {
+                resumeSpaceSyncTask?.cancel()
+                resumeSpaceSyncTask = nil
+            }
+        }
+
+        actions.reconcileFloatingAndFocus()
+        if callHandleScreensChanged {
+            actions.handleScreensChanged()
+        }
+        actions.finalizeResume()
+
+        if pendingResumeAfterSpaceSync && startsServices && !fromRetryTask {
+            schedulePendingResumeRetryIfNeeded()
+        }
+
+        return plan
+    }
+
+    func savedLayoutReferencesAnyBundle(
+        _ savedInfo: SavedLayoutInfo,
+        bundleIDs: Set<String>
+    ) -> Bool {
+        guard !bundleIDs.isEmpty else { return false }
+        for slot in savedInfo.slots {
+            if let bid = slot.bundleIdentifier, bundleIDs.contains(bid) {
+                return true
+            }
+            if let groupIDs = slot.groupBundleIDs, !bundleIDs.isDisjoint(with: groupIDs) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func deferredIgnoredDesktopKey(spaceID: String, screenID: String) -> String {
+        "\(spaceID)|\(screenID)"
+    }
+
+    @discardableResult
+    func promoteDeferredIgnoredWindowsIfNeeded(
+        savedInfo: SavedLayoutInfo,
+        spaceID: String,
+        screenID: String,
+        visibleWindowIDs: Set<CGWindowID>,
+        positionWindow: ((WindowInfo, Int, String) -> Void)? = nil
+    ) -> Bool {
+        let key = Self.deferredIgnoredDesktopKey(spaceID: spaceID, screenID: screenID)
+        let pendingForDesktop = deferredIgnoredBundleIDsForSavedDesktops.subtracting(handledDeferredIgnoredByDesktop[key] ?? [])
+        guard isGroupingEnabled,
+              !pendingForDesktop.isEmpty,
+              savedLayoutReferencesAnyBundle(savedInfo, bundleIDs: pendingForDesktop) else {
+            return false
+        }
+        handledDeferredIgnoredByDesktop[key, default: []].formUnion(pendingForDesktop)
+        promoteGroupedWindowsIntoEmptySlots(
+            on: screenID,
+            visibleWindowIDs: visibleWindowIDs,
+            positionWindow: positionWindow
+        )
+        if layoutManager.state(forScreenID: screenID).isActive {
+            layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
+        }
+        return true
+    }
+
+    private func savedOrActiveLayoutReferencesAnyBundle(
+        _ bundleIDs: Set<String>,
+        spaceID: String,
+        screenID: String
+    ) -> Bool {
+        let activeState = layoutManager.state(forScreenID: screenID)
+        if activeState.isActive && activeState.belongsTo(spaceID: spaceID) {
+            for slot in activeState.slots {
+                for window in slot.windows {
+                    if let bid = window.bundleIdentifier, bundleIDs.contains(bid) {
+                        return true
+                    }
+                }
+            }
+        }
+        if let saved = layoutManager.loadSavedLayoutInfo(forSpaceID: spaceID, screenID: screenID),
+           savedLayoutReferencesAnyBundle(saved, bundleIDs: bundleIDs) {
+            return true
+        }
+        if let manual = layoutManager.loadManualLayout(forSpaceID: spaceID, screenID: screenID) {
+            for slot in manual.slots where !bundleIDs.isDisjoint(with: slot.bundleIDs) {
+                return true
+            }
+        }
+        return false
+    }
+
+    func completePendingResumeIfPossible() {
+        guard !isPaused, !isSyncingSpacesForResume, pendingResumeAfterSpaceSync else { return }
+        guard startsServices || pauseResumeActionsOverride != nil else { return }
+        let actions = pauseResumeActionsOverride ?? makeLivePauseResumeActions()
+        let onlyScreens = pendingResumeScreenIDs.isEmpty ? nil : pendingResumeScreenIDs
+        _ = performResumeFromPause(onlyScreenIDs: onlyScreens, alreadySyncedResult: .unchanged, actions: actions)
+    }
+
+    func schedulePendingResumeRetryIfNeeded() {
+        guard resumeSpaceSyncTask == nil else { return }
+        let capturedPauseGen = pauseGeneration
+        resumeSpaceSyncTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.pauseGeneration == capturedPauseGen {
+                    self.resumeSpaceSyncTask = nil
+                }
+            }
+            for delayNs: UInt64 in [200_000_000, 500_000_000, 1_000_000_000] {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard let self,
+                      !Task.isCancelled,
+                      !self.isPaused,
+                      self.pauseGeneration == capturedPauseGen,
+                      self.pendingResumeAfterSpaceSync else {
+                    return
+                }
+                let actions = self.pauseResumeActionsOverride ?? self.makeLivePauseResumeActions()
+                let onlyScreens = self.pendingResumeScreenIDs.isEmpty ? nil : self.pendingResumeScreenIDs
+                _ = self.performResumeFromPause(onlyScreenIDs: onlyScreens, fromRetryTask: true, actions: actions)
+                if !self.pendingResumeAfterSpaceSync {
+                    return
+                }
+            }
+            // After the three fast retries, keep polling gently until macOS Spaces confirm
+            // or Rapto is paused again so Resume never gets stranded unfinished.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard let self,
+                      !Task.isCancelled,
+                      !self.isPaused,
+                      self.pauseGeneration == capturedPauseGen,
+                      self.pendingResumeAfterSpaceSync else {
+                    return
+                }
+                let actions = self.pauseResumeActionsOverride ?? self.makeLivePauseResumeActions()
+                let onlyScreens = self.pendingResumeScreenIDs.isEmpty ? nil : self.pendingResumeScreenIDs
+                _ = self.performResumeFromPause(onlyScreenIDs: onlyScreens, fromRetryTask: true, actions: actions)
+                if !self.pendingResumeAfterSpaceSync {
+                    return
+                }
+            }
         }
     }
 
@@ -232,9 +963,17 @@ extension AppState {
     }
 
     /// Repositions every restored slot window on `screenID` to its current slot frame in one quiet
-    /// parallel batch (skipping any Focus-mode window) and silently raises each multi-window slot's front window.
+    /// parallel batch (skipping any Focus-mode window while updating its saved slot frame) and silently
+    /// raises each multi-window slot's front window.
     func repositionRestoredSlots(forScreenID screenID: String) {
         let screenState = layoutManager.state(forScreenID: screenID)
+        // Always update saved Focus Mode slot frames (including pending returns) before skipping
+        // focused windows so exiting Focus Mode after a resolution change uses the rescaled slot.
+        for slot in screenState.slots {
+            for window in slot.windows {
+                focusModeService?.updateSlotFrame(slot.frame, for: window.windowID)
+            }
+        }
         let allSlotWindows = screenState.slots.flatMap(\.windows).filter {
             focusModeService?.isFocusedWindow($0.windowID) != true
                 && !isWindowFloating(windowID: $0.windowID)
@@ -299,15 +1038,41 @@ extension AppState {
             forScreenID: screenID,
             repositionMoved: false
         )
+        let deferredKey = Self.deferredIgnoredDesktopKey(spaceID: spaceID, screenID: screenID)
+        let pendingDeferredIgnored = deferredIgnoredBundleIDsForSavedDesktops.subtracting(handledDeferredIgnoredByDesktop[deferredKey] ?? [])
+        if isGroupingEnabled,
+           !pendingDeferredIgnored.isEmpty,
+           snapshot.slots.contains(where: { !pendingDeferredIgnored.isDisjoint(with: $0.bundleIDs) }) {
+            handledDeferredIgnoredByDesktop[deferredKey, default: []].formUnion(pendingDeferredIgnored)
+            promoteGroupedWindowsIntoEmptySlots(
+                on: screenID,
+                visibleWindowIDs: Set(windowsOnScreen.map(\.windowID)),
+                positionWindow: { _, _, _ in }
+            )
+        }
+        if let pendingManualGaps = pendingManualGapsByDesktop.removeValue(
+            forKey: AutoTilingService.desktopGapKey(screenID: screenID, spaceID: spaceID)
+        ), pendingManualGaps != screenManager.currentGaps {
+            layoutManager.recalculateFrames(forScreenIDs: [screenID])
+        }
+        _ = windowResizeService?.consumeNeedsRealignAfterAbort(forScreenID: screenID, spaceID: spaceID)
 
         let finalState = layoutManager.state(forScreenID: screenID)
-        let allSlotWindows = finalState.slots.flatMap(\.windows)
+        for slot in finalState.slots {
+            for window in slot.windows {
+                focusModeService?.updateSlotFrame(slot.frame, for: window.windowID)
+            }
+        }
+        let allSlotWindows = finalState.slots.flatMap(\.windows).filter {
+            focusModeService?.isFocusedWindow($0.windowID) != true
+        }
         let axCache = accessibilityService.batchGetAXWindows(for: allSlotWindows)
 
         var batchTargets: [AccessibilityService.BatchFrameTarget] = []
         batchTargets.reserveCapacity(allSlotWindows.count)
         for slot in finalState.slots {
             for window in slot.windows.reversed() {
+                guard focusModeService?.isFocusedWindow(window.windowID) != true else { continue }
                 batchTargets.append(
                     AccessibilityService.BatchFrameTarget(
                         window: window,
@@ -336,7 +1101,7 @@ extension AppState {
         layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
         windowResizeService?.setManagedLayout(windows: finalState.allWindows)
         if isGroupingEnabled && autoGroupSameApp {
-            setupManualModeGroupingObservers()
+            setupManualModeGroupingObservers(forScreenID: screenID)
         }
         setupSwapHotkeys()
         groupIndicatorManager?.updateIndicators()
@@ -425,7 +1190,7 @@ extension AppState {
                 }
                 
                 if isGroupingEnabled && autoGroupSameApp {
-                    setupManualModeGroupingObservers()
+                    setupManualModeGroupingObservers(forScreenID: screenID)
                 }
                 setupSwapHotkeys()
                 groupIndicatorManager?.updateIndicators()
@@ -444,7 +1209,13 @@ extension AppState {
             }
             
             // PRIORITY 2: Try to restore saved layout (for Space switches within Manual mode)
-            if let loaded = layoutManager.loadSavedLayout(forSpaceID: currentSpaceID, screenID: screenID),
+            let manualGapKey = AutoTilingService.desktopGapKey(screenID: screenID, spaceID: currentSpaceID)
+            let pendingManualGaps = pendingManualGapsByDesktop[manualGapKey]
+            if let loaded = layoutManager.loadSavedLayout(
+                forSpaceID: currentSpaceID,
+                screenID: screenID,
+                fromGaps: pendingManualGaps
+            ),
                let template = allTemplates.first(where: { $0.id == loaded.info.templateID }) {
                 let savedInfo = loaded.info
                 let needsResync = needsVisibleAreaResync(
@@ -470,11 +1241,12 @@ extension AppState {
                     allowIdentityFallbackWithoutOverlap: needsResync
                 ) {
                     debugLog("AppState", " ✅ Restored saved layout for space '\(currentSpaceID)' screen '\(screenID)' (resync=\(needsResync))")
+                    pendingManualGapsByDesktop.removeValue(forKey: manualGapKey)
                     
                     let restoredWindows = layoutManager.state(forScreenID: screenID).allWindows
                     
                     if isGroupingEnabled && autoGroupSameApp {
-                        setupManualModeGroupingObservers()
+                        setupManualModeGroupingObservers(forScreenID: screenID)
                     }
                     setupSwapHotkeys()
                     
@@ -486,7 +1258,19 @@ extension AppState {
                         forScreenID: screenID,
                         repositionMoved: !needsResync
                     )
-                    if needsResync {
+                    let needsAbortedResizeRealign = windowResizeService?.consumeNeedsRealignAfterAbort(
+                        forScreenID: screenID,
+                        spaceID: currentSpaceID
+                    ) == true
+                    let needsFullReposition = needsResync || needsAbortedResizeRealign
+                    _ = promoteDeferredIgnoredWindowsIfNeeded(
+                        savedInfo: savedInfo,
+                        spaceID: currentSpaceID,
+                        screenID: screenID,
+                        visibleWindowIDs: Set(currentWindows.map(\.windowID)),
+                        positionWindow: needsFullReposition ? { _, _, _ in } : nil
+                    )
+                    if needsFullReposition {
                         repositionRestoredSlots(forScreenID: screenID)
                         layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
                     }
@@ -504,6 +1288,7 @@ extension AppState {
                 }
             }
             
+            pendingManualGapsByDesktop.removeValue(forKey: manualGapKey)
             debugLog("AppState", " No saved layout for space '\(currentSpaceID)' screen '\(screenID)' - applying template")
             applyManualModeTemplate(for: screen)
             markVisibleAreaSynced(spaceID: currentSpaceID, screenID: screenID)
@@ -513,7 +1298,13 @@ extension AppState {
         case .dragSnap:
             dragSnapService?.start(forScreenID: screenID)
             dragSnapService?.applyPendingRescales(forScreenID: screenID)
-            markVisibleAreaSynced(spaceID: spaceID(for: screen), screenID: screenID)
+            let dragSpaceID = spaceID(for: screen)
+            let dragKey = AutoTilingService.desktopGapKey(screenID: screenID, spaceID: dragSpaceID)
+            if let pendingDragGaps = pendingDragSnapGapsByDesktop.removeValue(forKey: dragKey),
+               pendingDragGaps != screenManager.currentGaps {
+                dragSnapService?.reapplyGaps(forScreenID: screenID)
+            }
+            markVisibleAreaSynced(spaceID: dragSpaceID, screenID: screenID)
             logger.info("Drag-snap mode started for screen: \(screenName)")
             
         case .autoTiling:
@@ -544,6 +1335,7 @@ extension AppState {
             // Redistribute after the Space transition animation completes.
             // savedSpaceID restores the window order from the saved layout, so windows keep their slots on the first return to the Space.
             let capturedSpaceID = currentSpaceID
+            let capturedPauseGen = pauseGeneration
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 600_000_000) // 0.6 sec - after Space animation
                 guard let self else { return }
@@ -561,7 +1353,9 @@ extension AppState {
                     currentMode: currentMode,
                     isAutoTilingActive: isActive,
                     isDrivingMouse: SpaceBarController.isDrivingMouse,
-                    isPaused: self.isPaused
+                    isPaused: self.isPaused,
+                    capturedPauseGeneration: capturedPauseGen,
+                    currentPauseGeneration: self.pauseGeneration
                 ) else {
                     debugLog("AppState", " Skipping delayed auto-tiling redistribute (captured=\(capturedSpaceID), current=\(currentSpace), mode=\(currentMode.displayName), active=\(isActive), drivingMouse=\(SpaceBarController.isDrivingMouse))")
                     return
@@ -575,8 +1369,9 @@ extension AppState {
             
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 700_000_000) // 0.7 sec
-                self?.setupSwapHotkeys()
-                self?.groupIndicatorManager?.updateIndicators()
+                guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+                self.setupSwapHotkeys()
+                self.groupIndicatorManager?.updateIndicators()
             }
             logger.info("Auto-tiling mode started for screen: \(screenName) (delayed redistribute)")
         }
@@ -589,16 +1384,23 @@ extension AppState {
     
     /// Whether a delayed post-space-switch Auto-tiling redistribution is still valid.
     /// Aborts if the desktop changed during the settle delay, the current desktop is no longer in
-    /// Auto-tiling mode, the Desktops Bar is mid-move, Auto-tiling stopped, or Rapto is paused.
+    /// Auto-tiling mode, the Desktops Bar is mid-move, Auto-tiling stopped, or Rapto was paused.
     nonisolated static func shouldRunDelayedAutoTilingRedistribute(
         capturedSpaceID: String,
         currentSpaceID: String,
         currentMode: TilingMode,
         isAutoTilingActive: Bool,
         isDrivingMouse: Bool,
-        isPaused: Bool
+        isPaused: Bool,
+        capturedPauseGeneration: UInt64 = 0,
+        currentPauseGeneration: UInt64 = 0
     ) -> Bool {
-        guard !isPaused, !isDrivingMouse, isAutoTilingActive else { return false }
+        guard !isPaused,
+              capturedPauseGeneration == currentPauseGeneration,
+              !isDrivingMouse,
+              isAutoTilingActive else {
+            return false
+        }
         return currentSpaceID == capturedSpaceID && currentMode == .autoTiling
     }
 
@@ -772,9 +1574,10 @@ extension AppState {
         windowIDsAtLayoutApply = Set(currentWindows.map { $0.windowID })
         
         let windowsForResize = allAssignedWindows
+        let capturedPauseGen = pauseGeneration
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 sec
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             
             self.windowResizeService?.setManagedLayout(windows: windowsForResize)
             

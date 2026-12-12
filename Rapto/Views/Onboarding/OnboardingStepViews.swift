@@ -376,12 +376,12 @@ struct QuickStartStepView: View {
                         Button("Put Back") {
                             if let onUndo {
                                 onUndo()
-                            } else {
-                                appState.undoFirstRunArrange()
+                            } else if appState.undoFirstRunArrange() {
                                 didArrange = false
                             }
                         }
                         .buttonStyle(WindowFlowSecondaryButtonStyle(compact: true))
+                        .disabled(appState.isPaused)
                     }
 
                     if openWindowCount >= 2 {
@@ -392,12 +392,14 @@ struct QuickStartStepView: View {
                             }
                         }
                         .buttonStyle(WindowFlowPrimaryButtonStyle(compact: true))
+                        .disabled(appState.isPaused)
                     } else {
                         Button("Open 2 Windows") {
                             appState.openTourSandboxWindows()
                             refreshCount()
                         }
                         .buttonStyle(WindowFlowPrimaryButtonStyle(compact: true))
+                        .disabled(appState.isPaused)
                     }
                 }
                 .padding(.vertical, 10)

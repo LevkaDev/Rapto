@@ -140,6 +140,181 @@ struct SpaceBarNavigationTracker {
         }
         return (cancelledSwitch, false, nil)
     }
+
+    /// Cancels every active switch and pending desktop creation (used when Rapto pauses).
+    mutating func cancelAll() -> (
+        shouldCloseMissionControl: Bool,
+        addDesktopCompletions: [AddDesktopCompletion]
+    ) {
+        switchGeneration += 1
+        activeSwitchHandle = nil
+        let shouldCloseMissionControl = activeAddDesktopHandle != nil
+        activeAddDesktopHandle = nil
+        let completions = Array(pendingAddDesktopCompletions.values)
+        pendingAddDesktopCompletions.removeAll()
+        return (shouldCloseMissionControl, completions)
+    }
+}
+
+/// Tracks an in-flight Desktops Bar window move across its async wake, probe, carry, and post-release
+/// callbacks so Pause can abort safely at any phase while restoring synthetic mouse, cursor, and hotkey state,
+/// without a quick follow-up move cancelling the prior move's post-release finalization.
+@MainActor
+struct SpaceBarMoveLifecycle {
+    nonisolated struct MoveToken: Equatable, Sendable {
+        let moveID: UInt64
+        let pauseEpoch: UInt64
+    }
+
+    struct AbortCleanup {
+        /// Point where the synthetic mouse button was held down (used when the drag was already confirmed).
+        let releaseMousePoint: CGPoint?
+        /// Safe outside-window point to drag to before releasing when aborting an unconfirmed probe grab,
+        /// avoiding accidental button clicks inside the window.
+        let safeDragBeforeReleasePoint: CGPoint?
+        /// Original cursor location to warp back to (kept independently of mouse button up/down until restored).
+        let cursorRestorePoint: CGPoint?
+        let shouldReassociateMouse: Bool
+        let mouseSource: CGEventSource?
+        let restoreHotKey: (() -> Void)?
+    }
+
+    private(set) var currentMoveID: UInt64 = 0
+    /// Incremented ONLY on Pause (`abortActiveMoveForPause()`), keeping post-release finalization of an
+    /// earlier move intact when a second quick move starts without any Pause.
+    private(set) var pauseEpoch: UInt64 = 0
+    private(set) var activeMoveID: UInt64?
+    private(set) var heldMousePoint: CGPoint?
+    private(set) var safeReleasePoint: CGPoint?
+    private(set) var cursorRestorePoint: CGPoint?
+    private(set) var shouldReassociateMouse: Bool = false
+    private var mouseSource: CGEventSource?
+    private var restoreHotKey: (() -> Void)?
+
+    var hasActiveMove: Bool { activeMoveID != nil }
+
+    mutating func beginMove() -> MoveToken {
+        currentMoveID &+= 1
+        activeMoveID = currentMoveID
+        heldMousePoint = nil
+        safeReleasePoint = nil
+        cursorRestorePoint = nil
+        shouldReassociateMouse = false
+        mouseSource = nil
+        restoreHotKey = nil
+        return MoveToken(moveID: currentMoveID, pauseEpoch: pauseEpoch)
+    }
+
+    /// True while `token` is the currently active pre-release move and no Pause has occurred since it started.
+    func isActiveMove(_ token: MoveToken) -> Bool {
+        activeMoveID == token.moveID && pauseEpoch == token.pauseEpoch
+    }
+
+    /// True while no Pause has occurred since `token` started (used for post-release finalization so a
+    /// quick second move does not cancel the first move's `undoProbeShift` / `onDidMoveWindow`).
+    func isPauseEpochCurrent(_ token: MoveToken) -> Bool {
+        pauseEpoch == token.pauseEpoch
+    }
+
+    /// True while `token` is still the newest move started and no Pause has occurred since (used for
+    /// `returnHome` and `performFocus` so an earlier move's callback never hijacks a newer move).
+    func isLatestMove(_ token: MoveToken) -> Bool {
+        currentMoveID == token.moveID && pauseEpoch == token.pauseEpoch
+    }
+
+    mutating func noteCursorCaptured(_ cursor: CGPoint, for token: MoveToken) {
+        guard isActiveMove(token) else { return }
+        cursorRestorePoint = cursor
+        shouldReassociateMouse = true
+    }
+
+    mutating func noteMouseDown(
+        at point: CGPoint,
+        safeReleasePoint: CGPoint?,
+        cursor: CGPoint,
+        source: CGEventSource?,
+        for token: MoveToken
+    ) {
+        guard isActiveMove(token) else { return }
+        heldMousePoint = point
+        self.safeReleasePoint = safeReleasePoint
+        cursorRestorePoint = cursor
+        shouldReassociateMouse = true
+        mouseSource = source
+    }
+
+    mutating func noteGrabConfirmed(for token: MoveToken) {
+        guard isActiveMove(token) else { return }
+        safeReleasePoint = nil
+    }
+
+    /// Clears only the held mouse button state; keeps `cursorRestorePoint` and `shouldReassociateMouse`
+    /// intact until the cursor is explicitly restored or the active move finishes.
+    mutating func noteMouseUp(for token: MoveToken) {
+        guard isActiveMove(token) else { return }
+        heldMousePoint = nil
+        safeReleasePoint = nil
+        mouseSource = nil
+    }
+
+    mutating func noteCursorRestored(for token: MoveToken) {
+        guard isActiveMove(token) else { return }
+        cursorRestorePoint = nil
+        shouldReassociateMouse = false
+    }
+
+    mutating func noteHotKeyRestore(_ restore: (() -> Void)?, for token: MoveToken) {
+        guard isActiveMove(token) else { return }
+        restoreHotKey = restore
+    }
+
+    mutating func noteHotKeyRestored(for token: MoveToken) {
+        guard isActiveMove(token) else { return }
+        restoreHotKey = nil
+    }
+
+    /// Marks the active physical drag finished (e.g. after `release()` restores mouse/cursor/hotkey)
+    /// without bumping `pauseEpoch`, so post-release finalization callbacks remain valid.
+    mutating func finishActiveMove(_ token: MoveToken) {
+        guard activeMoveID == token.moveID else { return }
+        activeMoveID = nil
+        heldMousePoint = nil
+        safeReleasePoint = nil
+        cursorRestorePoint = nil
+        shouldReassociateMouse = false
+        mouseSource = nil
+        restoreHotKey = nil
+    }
+
+    /// Aborts any active move AND invalidates every pending post-release callback by incrementing `pauseEpoch`.
+    /// Returns cleanup instructions whenever mouse/cursor/hotkey or an active move needs teardown.
+    mutating func abortAllForPause() -> AbortCleanup? {
+        pauseEpoch &+= 1
+        let hadActive = activeMoveID != nil
+            || heldMousePoint != nil
+            || safeReleasePoint != nil
+            || cursorRestorePoint != nil
+            || shouldReassociateMouse
+            || restoreHotKey != nil
+        guard hadActive else { return nil }
+        let cleanup = AbortCleanup(
+            releaseMousePoint: heldMousePoint,
+            safeDragBeforeReleasePoint: safeReleasePoint,
+            cursorRestorePoint: cursorRestorePoint,
+            shouldReassociateMouse: shouldReassociateMouse,
+            mouseSource: mouseSource,
+            restoreHotKey: restoreHotKey
+        )
+        currentMoveID &+= 1
+        activeMoveID = nil
+        heldMousePoint = nil
+        safeReleasePoint = nil
+        cursorRestorePoint = nil
+        shouldReassociateMouse = false
+        mouseSource = nil
+        restoreHotKey = nil
+        return cleanup
+    }
 }
 
 private let logger = Logger(subsystem: "app.rapto.mac", category: "SpaceBar")
@@ -319,6 +494,8 @@ final class SpaceBarController: ObservableObject {
     var onAccessibilityWarningClicked: (() -> Void)?
     /// Whether Window Flow is currently open (highlights the Flow button on the bar).
     @Published var isWindowFlowOpen = false
+    /// Whether Rapto is currently paused; blocks desktop switching, focusing, moving, and desktop creation.
+    @Published private(set) var isPaused = false
     /// Live shortcut string for Window Flow shown in the bar button tooltip, or nil when unbound.
     @Published var windowFlowShortcut: String?
     /// Fired when the user clicks the Window Flow button on a display's bar.
@@ -361,6 +538,7 @@ final class SpaceBarController: ObservableObject {
     /// Remembers each desktop's app icon order across refreshes so focus changes do not shuffle icons.
     private var glyphOrderBySpace: [UInt64: [pid_t]] = [:]
     private var navigationTracker = SpaceBarNavigationTracker()
+    private var moveLifecycle = SpaceBarMoveLifecycle()
     private var didAskForSwitchPermission = false
     /// Work to do once a desktop is on screen. Returns false to try again later.
     private var pendingAction: (
@@ -612,8 +790,31 @@ final class SpaceBarController: ObservableObject {
         }
     }
 
+    /// Suspends or resumes Desktops Bar window/desktop actions without hiding the bar itself,
+    /// so the user can always right-click to resume Rapto even when the menu bar icon is hidden.
+    func setPaused(_ paused: Bool) {
+        guard paused != isPaused else { return }
+        isPaused = paused
+        if paused {
+            endGlyphDrag()
+            abortActiveMove()
+            clearPendingAction(notify: .cancelled)
+            let cancelled = navigationTracker.cancelAll()
+            if cancelled.shouldCloseMissionControl {
+                closeMissionControl()
+            }
+            for completion in cancelled.addDesktopCompletions {
+                completion(.cancelled)
+            }
+            updateUserDragLearning(needed: false)
+        } else if started {
+            updateUserDragLearning(needed: isEnabled || !pendingTeachRequests.isEmpty)
+        }
+    }
+
     /// Switch to a desktop. A click on the number does not activate an app.
     func switchTo(spaceID: UInt64, displayID: String) {
+        guard !isPaused else { return }
         onUserUsedDesktopsBar?()
         clearPendingAction(notify: .cancelled)
         askForSwitchPermissionIfNeeded()
@@ -637,6 +838,7 @@ final class SpaceBarController: ObservableObject {
     /// Works even when the Desktops Bar is hidden.
     @discardableResult
     func switchDesktop(to target: SpaceBarMoveTarget, onDisplayID displayID: String) -> Bool {
+        guard !isPaused else { return false }
         guard let display = makeSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
             return false
         }
@@ -661,13 +863,14 @@ final class SpaceBarController: ObservableObject {
 
     /// Toggles Window Flow for the display owning this bar.
     func openWindowFlow(displayID: String) {
+        guard !isPaused else { return }
         onWindowFlowClicked?(displayID)
     }
 
     /// Open the app shown by this icon. If its desktop is hidden, switch there
     /// first and activate the window only after that desktop is on screen.
     func focus(_ glyph: SpaceBarGlyph, on spaceID: UInt64, displayID: String) {
-        guard !glyph.windows.isEmpty else { return }
+        guard !isPaused, !glyph.windows.isEmpty else { return }
         onUserUsedDesktopsBar?()
         let key = "\(spaceID)-\(glyph.pid)"
         let index = cycleIndex[key] ?? 0
@@ -702,6 +905,10 @@ final class SpaceBarController: ObservableObject {
         handle: SpaceBarNavigationHandle?,
         completion: @escaping (SpaceBarNavigationOutcome) -> Void
     ) {
+        guard !isPaused else {
+            completion(.cancelled)
+            return
+        }
         var finished = false
         let finish: (SpaceBarNavigationOutcome) -> Void = { outcome in
             guard !finished else { return }
@@ -740,6 +947,7 @@ final class SpaceBarController: ObservableObject {
     /// Move the app's front window on one desktop to another desktop. With `follow`,
     /// the user ends up on the target desktop. Otherwise they stay where they were.
     func move(_ glyph: SpaceBarGlyph, from sourceID: UInt64, to targetID: UInt64, displayID: String, follow: Bool) {
+        guard !isPaused else { return }
         onUserUsedDesktopsBar?()
         let spaces = displays.first { $0.id == displayID }?.spaces ?? []
         move(glyph, from: sourceID, to: targetID, displayID: displayID, follow: follow, spaces: spaces)
@@ -753,7 +961,7 @@ final class SpaceBarController: ObservableObject {
 
     @discardableResult
     func moveFrontWindow(to target: SpaceBarMoveTarget, followOverride: Bool?) -> Bool {
-        guard !isMovingWindow,
+        guard !isPaused, !isMovingWindow,
               let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
         let focusedID = focusedWindowID(pid: pid)
         // Windows come front to back, so without a focused window the app's first one is the front one
@@ -801,6 +1009,9 @@ final class SpaceBarController: ObservableObject {
         to target: SpaceBarMoveTarget,
         followOverride: Bool?
     ) -> Result<String, RaptoCommandError> {
+        guard !isPaused else {
+            return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
+        }
         guard !isMovingWindow else {
             return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
         }
@@ -1053,6 +1264,7 @@ final class SpaceBarController: ObservableObject {
         targetSpaceID: UInt64?,
         displayID: String
     ) {
+        guard !isPaused else { return }
         let shouldPreWake = DesktopMoveGrabPlanner.shouldPreWakeDraggedApp(
             previousDraggedPID: activeGlyphDrag?.pid,
             draggedPID: pid,
@@ -1186,7 +1398,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     func moveToNewDesktop(_ glyph: SpaceBarGlyph, from sourceID: UInt64, displayID: String, follow: Bool) {
-        guard !isMovingWindow,
+        guard !isPaused, !isMovingWindow,
               let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID),
               !refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) else { return }
         addDesktop(displayID: displayID) { [weak self] newID in
@@ -1238,6 +1450,10 @@ final class SpaceBarController: ObservableObject {
         handle: SpaceBarNavigationHandle?,
         completion: @escaping (SpaceBarAddDesktopOutcome) -> Void
     ) {
+        guard !isPaused else {
+            completion(.cancelled)
+            return
+        }
         let opHandle = handle ?? allocateNavigationHandle()
         guard !navigationTracker.isAddingDesktop else {
             completion(.failed(reason: "already adding desktop"))
@@ -1479,7 +1695,7 @@ final class SpaceBarController: ObservableObject {
                     let wrapped = matched.map(SendableAXElement.init)
                     let succeeded = (result == .success)
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, self.moveWakeGeneration == generation else { return }
+                        guard let self, !self.isPaused, self.moveWakeGeneration == generation else { return }
                         if succeeded {
                             AppResponsiveness.shared.noteResponded(pid)
                         }
@@ -1538,12 +1754,14 @@ final class SpaceBarController: ObservableObject {
         _ window: SpaceBarWindowRef, to targetID: UInt64, displayID: String, home: UInt64?,
         keys: (source: String?, target: String?)
     ) {
+        guard !isPaused else { return }
         guard !AppResponsiveness.shared.notRespondingPIDs.contains(window.pid) else {
             logger.notice("Move: skipping \(window.ownerName, privacy: .public) window \(window.windowID) (app confirmed not responding)")
             NSSound.beep()
             return
         }
         cancelBackgroundAXWakeProbe()
+        let token = moveLifecycle.beginMove()
         let cgFrame = cgWindowFrame(windowID: window.windowID)
         // Mark the move active BEFORE waking/focusing the target window so WindowHighlightService,
         // SettingsWindowDetector, WindowUsageTracker and drag watchers stand down and never block
@@ -1562,6 +1780,7 @@ final class SpaceBarController: ObservableObject {
         let initialFrame = axWin.flatMap { frame(of: $0) } ?? cgFrame
         guard let initialFrame else {
             logger.notice("Move: no accessibility or Core Graphics window for \(window.windowID)")
+            moveLifecycle.finishActiveMove(token)
             endDrivingMouse()
             NSSound.beep()
             return
@@ -1584,7 +1803,26 @@ final class SpaceBarController: ObservableObject {
             logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) has no AX window, using Core Graphics fallback")
         }
         grabWhenRaised(window, axWindow: axWin, frame: initialFrame, to: targetID, displayID: displayID, home: home,
-                       targetKey: keys.target, deadline: raiseDeadline, started: started)
+                       targetKey: keys.target, deadline: raiseDeadline, started: started, token: token)
+    }
+
+    private func abortActiveMove() {
+        guard let cleanup = moveLifecycle.abortAllForPause() else { return }
+        logger.notice("Move: aborting in-flight desktop move due to Pause")
+        if let safePoint = cleanup.safeDragBeforeReleasePoint {
+            postMouse(.leftMouseDragged, at: safePoint, source: cleanup.mouseSource)
+            postMouse(.leftMouseUp, at: safePoint, source: cleanup.mouseSource)
+        } else if let releasePoint = cleanup.releaseMousePoint {
+            postMouse(.leftMouseUp, at: releasePoint, source: cleanup.mouseSource)
+        }
+        if let cursor = cleanup.cursorRestorePoint {
+            CGWarpMouseCursorPosition(cursor)
+        }
+        if cleanup.shouldReassociateMouse {
+            CGAssociateMouseAndMouseCursorPosition(1)
+        }
+        cleanup.restoreHotKey?()
+        endDrivingMouse()
     }
 
     private func endDrivingMouse() {
@@ -1600,8 +1838,10 @@ final class SpaceBarController: ObservableObject {
     private func grabWhenRaised(
         _ window: SpaceBarWindowRef, axWindow: AXUIElement?, frame: CGRect,
         to targetID: UInt64, displayID: String, home: UInt64?, targetKey: String?,
-        deadline: Date, started: Date = Date(), completedNudges: Int = 0, didRetrySlowAX: Bool = false
+        deadline: Date, started: Date = Date(), completedNudges: Int = 0, didRetrySlowAX: Bool = false,
+        token: SpaceBarMoveLifecycle.MoveToken
     ) {
+        guard !isPaused, moveLifecycle.isActiveMove(token) else { return }
         let effectiveAX = axWindow ?? wakingAXWindow
         let liveFrame = effectiveAX.flatMap { self.frame(of: $0) } ?? cgWindowFrame(windowID: window.windowID) ?? frame
         let windows = SpaceBarController.windowsFrontToBack()
@@ -1629,7 +1869,7 @@ final class SpaceBarController: ObservableObject {
                 self?.grabWhenRaised(window, axWindow: effectiveAX, frame: liveFrame, to: targetID,
                                      displayID: displayID, home: home, targetKey: targetKey,
                                      deadline: deadline, started: started, completedNudges: nudges,
-                                     didRetrySlowAX: didRetrySlowAX)
+                                     didRetrySlowAX: didRetrySlowAX, token: token)
             }
             return
         }
@@ -1658,7 +1898,7 @@ final class SpaceBarController: ObservableObject {
                                      displayID: displayID, home: home, targetKey: targetKey,
                                      deadline: max(deadline, Date().addingTimeInterval(0.2)),
                                      started: started, completedNudges: completedNudges,
-                                     didRetrySlowAX: true)
+                                     didRetrySlowAX: true, token: token)
             }
             return
         case .none:
@@ -1667,11 +1907,12 @@ final class SpaceBarController: ObservableObject {
                     self?.grabWhenRaised(window, axWindow: resolvedAX, frame: liveFrame, to: targetID,
                                          displayID: displayID, home: home, targetKey: targetKey,
                                          deadline: deadline, started: started, completedNudges: completedNudges,
-                                         didRetrySlowAX: didRetrySlowAX)
+                                         didRetrySlowAX: didRetrySlowAX, token: token)
                 }
                 return
             }
             logger.notice("Move: no free title bar spot in \(window.ownerName, privacy: .public), frame \(String(describing: liveFrame), privacy: .public)")
+            moveLifecycle.finishActiveMove(token)
             endDrivingMouse()
             NSSound.beep()
             showTeachGrabPromptIfNeeded(
@@ -1686,8 +1927,10 @@ final class SpaceBarController: ObservableObject {
             let screenBounds = screen(forDisplayID: displayID).map { axRect(of: $0.frame) }
             let cursor = CGEvent(source: nil)?.location ?? plan.points[0]
             let appKitCursor = NSEvent.mouseLocation
+            moveLifecycle.noteCursorCaptured(cursor, for: token)
             cursorMask.freeze(atAppKitLocation: appKitCursor)
             let grab = Grab(
+                token: token,
                 window: window, appKey: appKey, axWindow: resolvedAX, frame: liveFrame,
                 buttonFrame: button, screenBounds: screenBounds, targetID: targetID,
                 targetKey: targetKey, displayID: displayID, home: home,
@@ -1730,6 +1973,7 @@ final class SpaceBarController: ObservableObject {
 
     /// What a move needs from the moment the mouse goes down until the desktop switches.
     private struct Grab {
+        let token: SpaceBarMoveLifecycle.MoveToken
         let window: SpaceBarWindowRef
         let appKey: String
         var axWindow: AXUIElement?
@@ -1791,10 +2035,31 @@ final class SpaceBarController: ObservableObject {
     /// windows, then a wider drag for Catalyst/Electron/Qt windows with an 8–12 pt drag threshold.
     private static let probeOffsets: [CGFloat] = [5, 14]
 
-    private func press(at point: CGPoint, grab: Grab) {
+    private func press(at point: CGPoint, grab: Grab) -> Bool {
+        guard DesktopMoveGrabPlanner.canPressGrab(
+            at: point, windowFrame: grab.frame, screenBounds: grab.screenBounds, confirmedDrag: grab.confirmedDrag
+        ) else {
+            logger.notice("Move: skipping unconfirmed grab at \(String(describing: point), privacy: .public) (no safe outside release point)")
+            abortUnstartedGrab(grab)
+            return false
+        }
+        let safeRelease: CGPoint? = grab.confirmedDrag
+            ? nil
+            : DesktopMoveGrabPlanner.safeOutsideReleasePoint(for: point, windowFrame: grab.frame, screenBounds: grab.screenBounds)
         logger.notice("Move: grabbing at \(String(describing: point), privacy: .public)\(grab.usedCache ? " (cached)" : "", privacy: .public)")
+        moveLifecycle.noteMouseDown(at: point, safeReleasePoint: safeRelease, cursor: grab.cursor, source: grab.source, for: grab.token)
         postMouse(.mouseMoved, at: point, source: grab.source)
         postMouse(.leftMouseDown, at: point, source: grab.source)
+        return true
+    }
+
+    private func abortUnstartedGrab(_ grab: Grab) {
+        CGWarpMouseCursorPosition(grab.cursor)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        moveLifecycle.noteCursorRestored(for: grab.token)
+        moveLifecycle.finishActiveMove(grab.token)
+        endDrivingMouse()
+        NSSound.beep()
     }
 
     // MARK: - Workaround: A window that starts following the mouse late or needs a longer drag
@@ -1813,8 +2078,9 @@ final class SpaceBarController: ObservableObject {
     private static let cachedWakeRetryDelay: TimeInterval = 0.15
 
     private func pressAndCarry(from point: CGPoint, grab: Grab) {
+        guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
         let before = originSnapshot(for: grab)
-        press(at: point, grab: grab)
+        guard press(at: point, grab: grab) else { return }
         let target = DesktopMoveGrabPlanner.probeDragTarget(
             from: point, windowFrame: grab.frame, offset: DesktopMoveGrabPlanner.followStageOffsets[0]
         )
@@ -1824,7 +2090,7 @@ final class SpaceBarController: ObservableObject {
 
     private func waitForFollow(from point: CGPoint, grab: Grab, before: OriginSnapshot, started: Date, stage: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.followPoll) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
             let waited = Date().timeIntervalSince(started)
             let now = self.originSnapshot(for: grab)
             let stageOffset = DesktopMoveGrabPlanner.followStageOffsets[stage]
@@ -1836,6 +2102,7 @@ final class SpaceBarController: ObservableObject {
             if followed {
                 logger.notice("Move: window follows after \(String(format: "%.2f", waited), privacy: .public)s (stage \(stage))")
                 self.grabMemory.remember(point: point, in: grab.frame, buttonFrame: grab.buttonFrame, for: grab.appKey)
+                self.moveLifecycle.noteGrabConfirmed(for: grab.token)
                 var confirmed = grab
                 confirmed.confirmedDrag = true
                 self.carry(from: point, grab: confirmed)
@@ -1879,11 +2146,13 @@ final class SpaceBarController: ObservableObject {
     //          follower like Hark), re-grab that same winning spot. Otherwise invalidate any stale
     //          cache entry and lazily probe structural empty gaps and multi-row candidates.
     private func tryFallbacks(after point: CGPoint, before: OriginSnapshot, grab: Grab) {
+        guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
         let outside = DesktopMoveGrabPlanner.releasePoint(for: point, windowFrame: grab.frame, screenBounds: grab.screenBounds)
         postMouse(.leftMouseDragged, at: outside, source: grab.source)
         postMouse(.leftMouseUp, at: outside, source: grab.source)
+        moveLifecycle.noteMouseUp(for: grab.token)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
             let after = self.originSnapshot(for: grab)
             let followedLate = DesktopMoveGrabPlanner.didWindowFollow(
                 beforeAX: before.ax, nowAX: after.ax,
@@ -1892,7 +2161,7 @@ final class SpaceBarController: ObservableObject {
             )
             self.putBack(grab)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
                 if followedLate {
                     logger.notice("Move: window followed late at \(String(describing: point), privacy: .public)")
                     self.grabMemory.remember(point: point, in: grab.frame, buttonFrame: grab.buttonFrame, for: grab.appKey)
@@ -1943,6 +2212,7 @@ final class SpaceBarController: ObservableObject {
                     ).filter { SpaceBarController.windowIsOnTop(pid: grab.window.pid, at: $0, among: windows) }
                 }
                 let next = Grab(
+                    token: grab.token,
                     window: grab.window, appKey: grab.appKey, axWindow: resolvedAX, frame: grab.frame,
                     buttonFrame: grab.buttonFrame, screenBounds: grab.screenBounds, targetID: grab.targetID,
                     targetKey: grab.targetKey, displayID: grab.displayID, home: grab.home,
@@ -1968,6 +2238,7 @@ final class SpaceBarController: ObservableObject {
     //          go outside the window, so nothing under it is clicked. A window that moved only on
     //          that way out follows late (Hark): the spot does drag it, so we re-grab it.
     private func probe(_ points: [CGPoint], at index: Int, grab: Grab) {
+        guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
         guard index < points.count else {
             // None followed within the wait. Moving from the first spot is what worked before
             // spots were probed, for windows that are only slow to follow.
@@ -1979,7 +2250,7 @@ final class SpaceBarController: ObservableObject {
         }
         let point = points[index]
         let before = originSnapshot(for: grab)
-        press(at: point, grab: grab)
+        guard press(at: point, grab: grab) else { return }
         dragProbe(points, at: index, grab: grab, before: before, stage: 0)
     }
 
@@ -1993,7 +2264,7 @@ final class SpaceBarController: ObservableObject {
     private func checkProbe(_ points: [CGPoint], at index: Int, grab: Grab, before: OriginSnapshot, stage: Int, attempt: Int) {
         // The app needs a moment to move its window after the drag event
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
             let point = points[index]
             let now = self.originSnapshot(for: grab)
             if DesktopMoveGrabPlanner.didWindowFollow(
@@ -2003,6 +2274,7 @@ final class SpaceBarController: ObservableObject {
             ) {
                 logger.notice("Move: window followed at \(String(describing: point), privacy: .public), stage \(stage)")
                 self.grabMemory.remember(point: point, in: grab.frame, buttonFrame: grab.buttonFrame, for: grab.appKey)
+                self.moveLifecycle.noteGrabConfirmed(for: grab.token)
                 var confirmed = grab
                 confirmed.confirmedDrag = true
                 self.carry(from: point, grab: confirmed)
@@ -2021,8 +2293,9 @@ final class SpaceBarController: ObservableObject {
             let outside = DesktopMoveGrabPlanner.releasePoint(for: point, windowFrame: grab.frame, screenBounds: grab.screenBounds)
             self.postMouse(.leftMouseDragged, at: outside, source: grab.source)
             self.postMouse(.leftMouseUp, at: outside, source: grab.source)
+            self.moveLifecycle.noteMouseUp(for: grab.token)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                guard let self else { return }
+                guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
                 let after = self.originSnapshot(for: grab)
                 let followedLate = DesktopMoveGrabPlanner.didWindowFollow(
                     beforeAX: before.ax, nowAX: after.ax,
@@ -2031,7 +2304,7 @@ final class SpaceBarController: ObservableObject {
                 )
                 self.putBack(grab)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
                     if followedLate {
                         logger.notice("Move: window followed late at \(String(describing: point), privacy: .public)")
                         self.grabMemory.remember(point: point, in: grab.frame, buttonFrame: grab.buttonFrame, for: grab.appKey)
@@ -2074,7 +2347,12 @@ final class SpaceBarController: ObservableObject {
 
     /// The mouse is down on `point` and the window follows it: switch the desktop under it.
     private func carry(from point: CGPoint, grab: Grab) {
+        guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
+        if grab.confirmedDrag {
+            moveLifecycle.noteGrabConfirmed(for: grab.token)
+        }
         var move = WindowMove(
+            token: grab.token,
             window: grab.window, appKey: grab.appKey, axWindow: grab.axWindow,
             origin: grab.frame.origin, frame: grab.frame, buttonFrame: grab.buttonFrame,
             targetID: grab.targetID, targetKey: grab.targetKey, displayID: grab.displayID,
@@ -2087,7 +2365,7 @@ final class SpaceBarController: ObservableObject {
         // The Dock ignores the instant swipe while a mouse button is held, so this
         // uses the system shortcut, which macOS animates.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(move.token) else { return }
             self.switchByHotKey(&move)
             move.phaseStarted = Date()
             self.waitForCarry(move)
@@ -2095,6 +2373,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private struct WindowMove {
+        let token: SpaceBarMoveLifecycle.MoveToken
         let window: SpaceBarWindowRef
         let appKey: String
         let axWindow: AXUIElement?
@@ -2118,6 +2397,7 @@ final class SpaceBarController: ObservableObject {
     private func switchByHotKey(_ move: inout WindowMove) {
         navigationTracker.invalidateSwitch()
         move.restoreHotKey = pressSwitchHotKey(toward: move.targetID, displayID: move.displayID)
+        moveLifecycle.noteHotKeyRestore(move.restoreHotKey, for: move.token)
         if move.restoreHotKey == nil {
             logger.notice("Move: no desktop shortcut, falling back to the swipe")
             _ = startSwitch(spaceID: move.targetID, displayID: move.displayID, handle: nil)
@@ -2126,6 +2406,7 @@ final class SpaceBarController: ObservableObject {
 
     /// Releases the window as soon as it is on the target desktop.
     private func waitForCarry(_ move: WindowMove) {
+        guard !isPaused, moveLifecycle.isActiveMove(move.token) else { return }
         var move = move
         let now = Date()
         let arrived = spaceIsCurrent(move.targetID, on: move.displayID)
@@ -2202,12 +2483,17 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func release(_ move: WindowMove, moved: Bool) {
+        guard !isPaused, moveLifecycle.isActiveMove(move.token) else { return }
         let window = move.window
         postMouse(.leftMouseUp, at: move.grab, source: move.source)
+        moveLifecycle.noteMouseUp(for: move.token)
         CGWarpMouseCursorPosition(move.cursor)
         CGAssociateMouseAndMouseCursorPosition(1)
+        moveLifecycle.noteCursorRestored(for: move.token)
         cursorMask.unfreeze()
         move.restoreHotKey?()
+        moveLifecycle.noteHotKeyRestored(for: move.token)
+        moveLifecycle.finishActiveMove(move.token)
         isMovingWindow = false
         // The release above reaches the watchers a moment later
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -2219,15 +2505,21 @@ final class SpaceBarController: ObservableObject {
 
         // The user moved the window out of the way, so stay where they were.
         // The swipe must come after the mouse-up, or the window rides back.
+        let releaseNavGen = navigationTracker.switchGeneration
         let returnHome = move.home.flatMap { $0 == move.targetID ? nil : $0 }
         if let returnHome {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-                self?.startSwitch(spaceID: returnHome, displayID: move.displayID)
+                guard let self,
+                      !self.isPaused,
+                      !self.isMovingWindow,
+                      self.moveLifecycle.isLatestMove(move.token),
+                      self.navigationTracker.switchGeneration == releaseNavGen else { return }
+                self.startSwitch(spaceID: returnHome, displayID: move.displayID)
             }
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.moveLifecycle.isPauseEpochCurrent(move.token) else { return }
             let done = moved && self.window(window.windowID, isOn: move.targetID)
             logger.notice("Move \(window.ownerName, privacy: .public) window \(window.windowID) to desktop \(move.targetID): \(done ? "done" : "failed", privacy: .public)")
             if done {
@@ -2239,7 +2531,10 @@ final class SpaceBarController: ObservableObject {
                 if let targetKey = move.targetKey {
                     self.onDidMoveWindow?(window.windowID, targetKey, move.displayID)
                 }
-                if returnHome == nil {
+                if returnHome == nil,
+                   !self.isMovingWindow,
+                   self.moveLifecycle.isLatestMove(move.token),
+                   self.navigationTracker.switchGeneration == releaseNavGen {
                     self.performFocus(pid: window.pid, windowID: window.windowID)
                 }
             } else {
@@ -2909,7 +3204,7 @@ final class SpaceBarController: ObservableObject {
     private func step(
         toward spaceID: UInt64, on displayID: String, generation: Int, remaining: Int, resentDropped: Bool = false
     ) {
-        guard generation == navigationTracker.switchGeneration, remaining > 0 else { return }
+        guard !isPaused, generation == navigationTracker.switchGeneration, remaining > 0 else { return }
         guard let layout = desktopLayout(on: displayID),
               let target = layout.ids.firstIndex(of: spaceID) else { return }
         if layout.currentIndex == target {
@@ -2946,6 +3241,7 @@ final class SpaceBarController: ObservableObject {
     //        nothing or moves the window to the visible desktop.
     // Context: The icon and the menu act only once the target desktop has settled on screen.
     private func tryPendingAction(token: Int) {
+        guard !isPaused else { return }
         noteCurrentSpaces()
         guard var pending = pendingAction, pending.token == token else { return }
         let onTargetSpace = spaceBecameCurrent[pending.displayID]?.id == pending.spaceID
@@ -3294,7 +3590,8 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func updateUserDragLearning(needed: Bool) {
-        if needed, userDragDownMonitor == nil {
+        let active = !isPaused && needed
+        if active, userDragDownMonitor == nil {
             userDragDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
                 let location = event.cgEvent?.location ?? CGEvent(source: nil)?.location
                 let modifiers = event.modifierFlags
@@ -3302,7 +3599,7 @@ final class SpaceBarController: ObservableObject {
                     self?.handleUserDragMouseDown(at: location, modifiers: modifiers)
                 }
             }
-        } else if !needed {
+        } else if !active {
             if let monitor = userDragDownMonitor {
                 NSEvent.removeMonitor(monitor)
                 userDragDownMonitor = nil
@@ -4576,7 +4873,13 @@ final class SpaceBarController: ObservableObject {
     // MARK: - Window switcher
 
     /// Every open window on every desktop, most recently used first.
+    /// Optional test seam overriding live CGS desktop/window enumeration in `switcherWindows()`.
+    var switcherWindowsProvider: (() -> [WindowSwitcherEntry])?
+
     func switcherWindows() -> [WindowSwitcherEntry] {
+        if let switcherWindowsProvider {
+            return switcherWindowsProvider()
+        }
         let connection = SpaceBarMainConnectionID()
         guard let map = readDesktops(connection: connection) else { return [] }
         let showsDisplay = map.desktopsByDisplay.count > 1
@@ -4607,6 +4910,7 @@ final class SpaceBarController: ObservableObject {
         fastSettle: Bool = false,
         completion: (() -> Void)? = nil
     ) {
+        guard !isPaused else { return }
         if spaceIsCurrent(spaceID, on: displayID) {
             clearPendingAction(notify: .cancelled)
             performFocus(pid: window.pid, windowID: window.windowID)

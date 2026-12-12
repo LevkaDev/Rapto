@@ -269,8 +269,9 @@ struct OnboardingView: View {
                     return arranged
                 },
                 onUndo: {
-                    appState.undoFirstRunArrange()
-                    flow.recordUndo()
+                    if appState.undoFirstRunArrange() {
+                        flow.recordUndo()
+                    }
                 }
             )
         }

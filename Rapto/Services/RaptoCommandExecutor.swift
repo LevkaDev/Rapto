@@ -34,7 +34,12 @@ enum RaptoCommandExecutor {
         }
     }
 
+    nonisolated static let pausedErrorMessage = "Rapto is paused. Resume Rapto before running this command."
+
     static func execute(_ command: RaptoCommand, appState: AppState) -> RaptoControlResponse {
+        if appState.isPaused && !command.isAllowedWhilePaused {
+            return .failure(pausedErrorMessage)
+        }
         switch command {
         case .help:
             return .success(RaptoCommandParser.helpText + "\n")
@@ -421,8 +426,9 @@ enum RaptoCommandExecutor {
         var slots: [SlotPayload] = []
         switch mode {
         case .manualAssignment, .autoTiling:
+            let currentSpaceID = appState.spaceID(for: screen)
             let screenState = appState.layoutManager.state(forScreenID: screenID)
-            if screenState.isActive {
+            if screenState.isActive && screenState.belongsTo(spaceID: currentSpaceID) {
                 slots = screenState.slots.enumerated().map { idx, slot in
                     let primaryID = slot.primaryWindow?.windowID
                     let entries = slot.windows.map { win in
@@ -946,10 +952,12 @@ enum RaptoCommandExecutor {
     ) -> GridTemplate? {
         switch mode {
         case .manualAssignment:
-            if let live = appState.layoutManager.state(forScreenID: screenID).template {
+            let currentSpaceID = appState.spaceID(for: screen)
+            let screenState = appState.layoutManager.state(forScreenID: screenID)
+            if screenState.belongsTo(spaceID: currentSpaceID), let live = screenState.template {
                 return live
             }
-            let config = appState.configuration(forSpaceID: appState.spaceID(for: screen), screenID: screenID)
+            let config = appState.configuration(forSpaceID: currentSpaceID, screenID: screenID)
             return config.templateID.flatMap { appState.template(withID: $0) }
         case .dragSnap:
             return appState.dragSnapTemplate(for: screen)

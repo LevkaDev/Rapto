@@ -86,16 +86,26 @@ extension AppState {
         syncedVisibleAreaGeneration[key] = screenVisibleAreaGeneration[screenID] ?? 0
     }
 
+    func recordPendingDragSnapVisibleAreaRescale(forScreenID screenID: String, from old: CGRect, to new: CGRect) {
+        if let existing = pendingDragSnapVisibleAreaRescales[screenID] {
+            pendingDragSnapVisibleAreaRescales[screenID] = (old: existing.old, new: new)
+        } else {
+            pendingDragSnapVisibleAreaRescales[screenID] = (old: old, new: new)
+        }
+    }
+
     /// Slots and snapped windows are kept in points. When a screen's visible area changes
     /// (another resolution, a resized Dock), they are moved to the same place on the new one.
     private func followVisibleAreaChanges() {
         var changes: [(screenID: String, old: CGRect, new: CGRect, capturedSpaceID: String, generation: Int)] = []
         for screen in screenManager.allScreens() {
             let screenID = screenManager.identifier(for: screen)
+            guard !isScreenPendingResume(screenID), !lostScreenIDs.contains(screenID) else { continue }
             let new = screenManager.visibleCGFrame(for: screen)
             if let old = knownVisibleFrames[screenID], old != new {
                 let nextGen = (screenVisibleAreaGeneration[screenID] ?? 0) + 1
                 screenVisibleAreaGeneration[screenID] = nextGen
+                recordPendingDragSnapVisibleAreaRescale(forScreenID: screenID, from: old, to: new)
                 changes.append((screenID, old, new, spaceID(for: screen), nextGen))
             }
             knownVisibleFrames[screenID] = new
@@ -108,10 +118,11 @@ extension AppState {
             layoutManager.rescaleFrames(forScreenID: change.screenID, from: change.old, to: change.new)
         }
         
+        let capturedPauseGen = pauseGeneration
         Task { @MainActor [weak self] in
             // macOS is still moving windows to fit the new screen; frames set now would be overridden
             try? await Task.sleep(nanoseconds: 500_000_000)
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             for change in slotScreens {
                 guard let screen = self.screenManager.screen(for: change.screenID),
                       self.spaceID(for: screen) == change.capturedSpaceID else { continue }
@@ -121,7 +132,9 @@ extension AppState {
                 }
             }
             for change in changes {
-                self.dragSnapService?.rescaleSnappedWindows(forScreenID: change.screenID, from: change.old, to: change.new)
+                if let pending = self.pendingDragSnapVisibleAreaRescales.removeValue(forKey: change.screenID) {
+                    self.dragSnapService?.rescaleSnappedWindows(forScreenID: change.screenID, from: pending.old, to: pending.new)
+                }
                 if let screen = self.screenManager.screen(for: change.screenID),
                    self.spaceID(for: screen) == change.capturedSpaceID {
                     let key = self.visibleAreaSyncKey(spaceID: change.capturedSpaceID, screenID: change.screenID)
@@ -140,35 +153,49 @@ extension AppState {
         let connectedScreenIDs = Set(screenManager.allScreens().map { screenManager.identifier(for: $0) })
         
         let disconnectedScreenIDs = layoutManager.screenStates.keys.filter { !connectedScreenIDs.contains($0) }
+        let disconnectedPendingResumeIDs = pendingResumeScreenIDs.subtracting(connectedScreenIDs)
 
         screenLossCheck?.cancel()
         screenLossCheck = nil
         // A monitor that wakes up or switches its input is gone for a moment and comes back with the same ID.
         // Its layout is cleared only if it stays away.
-        if !disconnectedScreenIDs.isEmpty, !confirmScreenLoss {
-            debugLog("AppState", " Screens gone: \(disconnectedScreenIDs), clearing their layouts if still gone in 3 s")
+        if (!disconnectedScreenIDs.isEmpty || !disconnectedPendingResumeIDs.isEmpty), !confirmScreenLoss {
+            debugLog("AppState", " Screens gone: \(Set(disconnectedScreenIDs).union(disconnectedPendingResumeIDs)), clearing their layouts if still gone in 3 s")
+            let capturedPauseGen = pauseGeneration
             screenLossCheck = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
-                guard !Task.isCancelled else { return }
-                self?.handleScreensChanged(confirmScreenLoss: true)
+                guard let self, !Task.isCancelled, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+                self.handleScreensChanged(confirmScreenLoss: true)
             }
             return
         }
         
-        if !disconnectedScreenIDs.isEmpty {
-            logger.info("Detected disconnected screens: \(disconnectedScreenIDs)")
+        let allDisconnectedIDs = Set(disconnectedScreenIDs).union(disconnectedPendingResumeIDs)
+        if !allDisconnectedIDs.isEmpty {
+            logger.info("Detected disconnected screens: \(allDisconnectedIDs)")
             
             let currentDisplayIDs = Set(spaceManager.allDisplayIDs)
             
-            for screenID in disconnectedScreenIDs {
+            for screenID in allDisconnectedIDs {
                 autoTilingService?.stop(forScreenID: screenID)
                 dragSnapService?.stop(forScreenID: screenID)
                 
                 // Clear layout state for this screen; its saved layout brings it back when the screen returns
                 layoutManager.clearLayout(forScreenID: screenID)
+                pendingResumeScreenIDs.remove(screenID)
                 lostScreenIDs.insert(screenID)
                 
                 logger.info("Cleaned up services and layout for disconnected screen: \(screenID)")
+            }
+            if pendingResumeAfterSpaceSync && pendingResumeScreenIDs.isEmpty {
+                pendingResumeAfterSpaceSync = false
+                if let beforePause = ignoredAppsBeforePause {
+                    deferredIgnoredBundleIDsForSavedDesktops.formUnion(ignoredApps.subtracting(beforePause))
+                    ignoredAppsBeforePause = nil
+                }
+                resumeSpaceSyncTask?.cancel()
+                resumeSpaceSyncTask = nil
+                reconcileFloatingAndFocusAfterResume()
             }
             
             for displayID in previousDisplaySpaceIDs.keys {
@@ -197,13 +224,36 @@ extension AppState {
             }
         }
 
-        // A screen that comes back gets its layout the way it gets it at launch
+        // A screen that comes back gets its layout the way it gets it at launch,
+        // once an authoritative Space ID is confirmed for that display.
         var restoredScreen = false
         for screen in screenManager.allScreens() {
             let screenID = screenManager.identifier(for: screen)
-            guard lostScreenIDs.remove(screenID) != nil else { continue }
+            guard !pendingResumeScreenIDs.contains(screenID), lostScreenIDs.contains(screenID) else { continue }
+            let displayID = screenManager.displayIdentifier(for: screen)
+            if (startsServices || spaceManager.snapshotProvider != nil)
+                && spaceManager.authoritativeSpaceID(forDisplayID: displayID) == nil {
+                pendingResumeScreenIDs.insert(screenID)
+                pendingResumeAfterSpaceSync = true
+                if startsServices {
+                    schedulePendingResumeRetryIfNeeded()
+                }
+                debugLog("AppState", " Reconnected screen \(screenID) lacks authoritative Space ID; deferring restore")
+                continue
+            }
             debugLog("AppState", " Screen \(screenID) is back, restoring its layout")
-            handleModeChange(to: mode(for: screen), for: screen, inheritAutoTilingLayout: false)
+            if startsServices || pauseResumeActionsOverride != nil {
+                let actions = pauseResumeActionsOverride ?? makeLivePauseResumeActions()
+                _ = performResumeFromPause(
+                    onlyScreenIDs: [screenID],
+                    alreadySyncedResult: .unchanged,
+                    callHandleScreensChanged: false,
+                    actions: actions
+                )
+            } else {
+                lostScreenIDs.remove(screenID)
+                handleModeChange(to: mode(for: screen), for: screen, inheritAutoTilingLayout: false)
+            }
             restoredScreen = true
         }
         if restoredScreen {
@@ -233,7 +283,7 @@ extension AppState {
         let currentWindows = windowManager.enumerateWindows()
         var removedCount = 0
         
-        for screenID in layoutManager.screensWithActiveLayouts {
+        for screenID in layoutManager.screensWithActiveLayouts where !isScreenPendingResume(screenID) {
             let screenState = layoutManager.state(forScreenID: screenID)
             
             for slot in screenState.slots {
@@ -268,6 +318,7 @@ extension AppState {
     
     /// Move the frontmost window to another screen
     func moveWindowToScreen(direction: HotkeyManager.MoveToScreenDirection) {
+        guard !isPaused else { return }
         debugLog("AppState"," ⚠️ moveWindowToScreen CALLED with direction: \(direction)")
         
         guard screenManager.isMultiMonitor else {
@@ -357,19 +408,22 @@ extension AppState {
             let sourceScreenID = screenManager.identifier(for: currentScreen)
             let sourceIsAutoTiling = autoTilingService?.isActive(forScreenID: sourceScreenID) ?? false
             
+            let capturedPauseGen = pauseGeneration
             Task { @MainActor [weak self] in
                 // Small delay to let window settle in new position
                 try? await Task.sleep(nanoseconds: 100_000_000)
+                guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
                 
                 debugLog("AppState", " Triggering redistribute for target \(targetScreenID)")
-                self?.autoTilingService?.redistributeNow(forScreenID: targetScreenID)
+                self.autoTilingService?.redistributeNow(forScreenID: targetScreenID)
                 
                 // Also redistribute source screen if it's in auto-tiling mode
                 // Wait for target redistribute to complete before starting source
                 if sourceIsAutoTiling {
                     try? await Task.sleep(nanoseconds: 300_000_000) // 300ms for layout to complete
+                    guard !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
                     debugLog("AppState", " Triggering redistribute for source \(sourceScreenID)")
-                    self?.autoTilingService?.redistributeNow(forScreenID: sourceScreenID)
+                    self.autoTilingService?.redistributeNow(forScreenID: sourceScreenID)
                 }
             }
         } else if hasActiveLayout || hasSavedManualConfig {

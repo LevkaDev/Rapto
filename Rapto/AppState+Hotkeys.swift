@@ -43,6 +43,7 @@ extension AppState {
     }
     
     private func toggleGroupForFrontmostWindow() {
+        guard !isPaused else { return }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             logger.warning("toggleGroup: no focused app")
             return
@@ -98,6 +99,7 @@ extension AppState {
     }
     
     func cycleActiveWindowGroup(direction: CycleDirection) {
+        guard !isPaused else { return }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             logger.warning("Cannot cycle - no focused window")
             return
@@ -182,14 +184,17 @@ extension AppState {
             accessibilityService.raiseWindow(next)
         }
         groupIndicatorManager?.updateIndicators()
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.groupIndicatorManager?.updateIndicators()
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+            self.groupIndicatorManager?.updateIndicators()
         }
         return true
     }
     
     /// Setup swap and move-to-slot hotkeys using the current preset
     func setupSwapHotkeys() {
+        guard !isPaused else { return }
         // For auto-tiling mode, don't require isActive - layout activates dynamically
         // For manual mode, require isActive
         // Check ANY screen has active layout, not just the default "state"
@@ -213,6 +218,7 @@ extension AppState {
     }
     
     func swapWithAdjacentSlot(direction: HotkeyManager.SwapDirection) {
+        guard !isPaused else { return }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState"," Swap ignored - no frontmost application")
             return
@@ -268,6 +274,7 @@ extension AppState {
 
     /// Swaps the active (primary) windows of two slots on `screen` in one parallel frame batch.
     func swapSlots(_ sourceSlotIndex: Int, _ targetSlotIndex: Int, on screen: NSScreen) {
+        guard !isPaused else { return }
         let screenID = screenManager.identifier(for: screen)
         let preSwapState = layoutManager.state(forScreenID: screenID)
         guard preSwapState.isActive,
@@ -343,6 +350,7 @@ extension AppState {
     
     /// Move the focused window to an adjacent slot without swapping (Option+Shift+Arrows in the default preset)
     func moveToAdjacentSlot(direction: HotkeyManager.SwapDirection) {
+        guard !isPaused else { return }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState"," Move ignored - no frontmost application")
             return
@@ -521,6 +529,7 @@ extension AppState {
     /// Apply a template directly to current windows (without overlay)
     /// Groups windows intelligently: same-app windows together, excess windows in last slot
     func applyTemplateDirectly(templateID: UUID) {
+        guard !isPaused else { return }
         guard let template = template(withID: templateID) else {
             logger.warning("Template not found for ID: \(templateID)")
             return
@@ -699,9 +708,10 @@ extension AppState {
         
         windowIDsAtLayoutApply = Set(allFreshWindows.map { $0.windowID })
         
+        let capturedPauseGen = pauseGeneration
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             let updatedWindows = self.windowManager.enumerateWindows().filter { window in
                 assignedWindowIDs.contains(window.windowID)
             }
@@ -719,6 +729,7 @@ extension AppState {
     }
     
     func applyTemplateToScreen(template: GridTemplate, screen: NSScreen) {
+        guard !isPaused else { return }
         guard template.hasValidZones else {
             logger.warning("Refusing to apply template '\(template.name)' with no valid zones")
             return
@@ -839,6 +850,7 @@ extension AppState {
     /// `slotAssignments[i]` (first window in front, the rest grouped) and, when given,
     /// the frame `slotFrames[i]` in CG coordinates instead of the template's zone.
     func placeWindows(_ slotAssignments: [[WindowInfo]], in template: GridTemplate, on screen: NSScreen, slotFrames: [CGRect?]) {
+        guard !isPaused else { return }
         guard template.hasValidZones else {
             logger.warning("Refusing to place windows into template '\(template.name)' with no valid zones")
             return
@@ -1054,7 +1066,8 @@ extension AppState {
                 modifiers: openSwitcher.modifiers
             ) { [weak self] in
                 Task { @MainActor in
-                    self?.windowSwitcher.toggle()
+                    guard let self, !self.isPaused else { return }
+                    self.windowSwitcher.toggle()
                 }
             }
         }
@@ -1067,7 +1080,8 @@ extension AppState {
                 modifiers: openFlow.modifiers
             ) { [weak self] in
                 Task { @MainActor in
-                    self?.windowFlow.toggle()
+                    guard let self, !self.isPaused else { return }
+                    self.windowFlow.toggle()
                 }
             }
         }
@@ -1213,6 +1227,7 @@ extension AppState {
     }
     
     private func resizeActiveSlot(direction: HotkeyManager.ResizeDirection) {
+        guard !isPaused else { return }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState", " Resize ignored - no frontmost application")
             return
@@ -1253,6 +1268,7 @@ extension AppState {
     }
     
     func focusWindowInDirection(_ direction: HotkeyManager.SwapDirection) {
+        guard !isPaused else { return }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             debugLog("AppState", " Focus ignored - no frontmost application")
             return
@@ -1299,6 +1315,7 @@ extension AppState {
     /// Focus the window in a specific slot by index (0-based)
     /// Used by Focus Slot 1-9 hotkeys
     func focusWindowInSlot(_ slotIndex: Int) {
+        guard !isPaused else { return }
         let activeScreen = screenManager.activeScreen()
         let screenID = screenManager.identifier(for: activeScreen)
         let screenState = layoutManager.state(forScreenID: screenID)
@@ -1403,6 +1420,7 @@ extension AppState {
     
     /// Cycle through tiling modes (None → Manual → Auto → Drag → None)
     func cycleMode() {
+        guard !isPaused else { return }
         let screen = screenManager.activeScreen()
         let current = mode(for: screen)
         
@@ -1423,24 +1441,28 @@ extension AppState {
     }
     
     func switchToManualMode() {
+        guard !isPaused else { return }
         let screen = screenManager.activeScreen()
         setMode(.manualAssignment, for: screen)
         debugLog("AppState", " Switched to Manual mode")
     }
     
     func switchToAutoMode() {
+        guard !isPaused else { return }
         let screen = screenManager.activeScreen()
         setMode(.autoTiling, for: screen)
         debugLog("AppState", " Switched to Auto-tiling mode")
     }
     
     func switchToDragSnapMode() {
+        guard !isPaused else { return }
         let screen = screenManager.activeScreen()
         setMode(.dragSnap, for: screen)
         debugLog("AppState", " Switched to Drag-to-Snap mode")
     }
     
     func toggleFullscreen() {
+        guard !isPaused else { return }
         focusModeService?.toggleFocusMode()
     }
     

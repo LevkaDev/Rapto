@@ -1423,11 +1423,21 @@ class WindowLayoutManager: ObservableObject {
         screenManager.screen(for: screenID).map(screenManager.visibleCGFrame(for:))
     }
 
-    private func fitted(_ info: SavedLayoutInfo, toScreenID screenID: String) -> SavedLayoutInfo {
-        guard let old = info.visibleFrame, let new = visibleFrame(forScreenID: screenID), old != new else { return info }
+    private func fitted(
+        _ info: SavedLayoutInfo,
+        toScreenID screenID: String,
+        fromGaps: ScreenManager.GapSettings? = nil
+    ) -> SavedLayoutInfo {
+        guard let new = visibleFrame(forScreenID: screenID) else { return info }
+        let old = info.visibleFrame ?? new
+        let oldGaps = fromGaps ?? screenManager.currentGaps
+        let newGaps = screenManager.currentGaps
+        guard old != new || oldGaps != newGaps else { return info }
         var info = info
         for index in info.slots.indices {
-            info.slots[index].frame = info.slots[index].frame.map { screenManager.rescale($0, from: old, to: new) }
+            info.slots[index].frame = info.slots[index].frame.map {
+                screenManager.rescale($0, from: old, to: new, fromGaps: oldGaps, toGaps: newGaps)
+            }
         }
         info.visibleFrame = new
         return info
@@ -1622,7 +1632,11 @@ class WindowLayoutManager: ObservableObject {
         let wasRescaled: Bool
     }
 
-    func loadSavedLayout(forSpaceID spaceID: String, screenID: String) -> LoadedSavedLayout? {
+    func loadSavedLayout(
+        forSpaceID spaceID: String,
+        screenID: String,
+        fromGaps: ScreenManager.GapSettings? = nil
+    ) -> LoadedSavedLayout? {
         let key = Self.storageKey(forSpaceID: spaceID, screenID: screenID)
         let currentVisible = visibleFrame(forScreenID: screenID)
 
@@ -1630,9 +1644,14 @@ class WindowLayoutManager: ObservableObject {
             do {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
-                let wasRescaled = savedInfo.visibleFrame != nil && currentVisible != nil && savedInfo.visibleFrame != currentVisible
+                let visibleChanged = savedInfo.visibleFrame != nil && currentVisible != nil && savedInfo.visibleFrame != currentVisible
+                let gapsChanged = fromGaps != nil && fromGaps != screenManager.currentGaps
+                let wasRescaled = visibleChanged || gapsChanged
                 logger.info("Loaded layout for space \(spaceID), screen \(screenID): templateID=\(savedInfo.templateID), rescaled=\(wasRescaled)")
-                return LoadedSavedLayout(info: fitted(savedInfo, toScreenID: screenID), wasRescaled: wasRescaled)
+                return LoadedSavedLayout(
+                    info: fitted(savedInfo, toScreenID: screenID, fromGaps: fromGaps),
+                    wasRescaled: wasRescaled
+                )
             } catch {
                 logger.error("Failed to load saved layout info: \(error.localizedDescription)")
             }
@@ -1653,8 +1672,12 @@ class WindowLayoutManager: ObservableObject {
         return nil
     }
 
-    func loadSavedLayoutInfo(forSpaceID spaceID: String, screenID: String) -> SavedLayoutInfo? {
-        loadSavedLayout(forSpaceID: spaceID, screenID: screenID)?.info
+    func loadSavedLayoutInfo(
+        forSpaceID spaceID: String,
+        screenID: String,
+        fromGaps: ScreenManager.GapSettings? = nil
+    ) -> SavedLayoutInfo? {
+        loadSavedLayout(forSpaceID: spaceID, screenID: screenID, fromGaps: fromGaps)?.info
     }
 
     func restoreLayout(

@@ -90,6 +90,7 @@ extension AppState {
     /// so new users see immediate value during first-run setup, with one-click Undo.
     @discardableResult
     func arrangeWindowsForFirstRun(mode: TilingMode) -> Bool {
+        guard !isPaused else { return false }
         let screen = screenManager.activeScreen()
         let screenID = screenManager.identifier(for: screen)
         let windows = eligibleWindowsForFirstArrange(on: screen)
@@ -148,8 +149,9 @@ extension AppState {
 
     /// Restores every window moved by `arrangeWindowsForFirstRun` to its exact pre-arrange frame,
     /// temporarily disarming tiling/snap-back on that screen so windows stay where put.
-    func undoFirstRunArrange() {
-        guard !preArrangeWindowFrames.isEmpty else { return }
+    @discardableResult
+    func undoFirstRunArrange() -> Bool {
+        guard !isPaused, !preArrangeWindowFrames.isEmpty else { return false }
         let saved = preArrangeWindowFrames
         let savedScreenID = preArrangeScreenID
         let savedMode = preArrangeScreenMode
@@ -184,6 +186,7 @@ extension AppState {
             }
         }
         keepOnboardingInFrontIfVisible()
+        return true
     }
 
     func clearFirstRunArrangeUndo() {
@@ -196,17 +199,19 @@ extension AppState {
 
     /// Keeps the onboarding window above newly raised apps (such as Electron windows raised asynchronously).
     private func keepOnboardingInFrontIfVisible() {
-        guard isOnboardingVisible else { return }
+        guard !isPaused, isOnboardingVisible else { return }
+        let capturedPauseGeneration = pauseGeneration
         OnboardingWindowController.shared.bringToFront()
         for delay in [0.15, 0.35] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard self?.isOnboardingVisible == true else { return }
+                guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGeneration, self.isOnboardingVisible else { return }
                 OnboardingWindowController.shared.bringToFront()
             }
         }
     }
 
     func openTourSandboxWindows() {
+        guard !isPaused else { return }
         TourSandboxWindows.shared.openSamplePair(on: screenManager.activeScreen())
         keepOnboardingInFrontIfVisible()
     }
@@ -230,6 +235,7 @@ extension AppState {
 
     /// Creates a new macOS desktop on the active screen (used by Part 2 of the interactive tour).
     func addDesktopOnActiveScreen() {
+        guard !isPaused else { return }
         let displayID = screenManager.displayIdentifier(for: screenManager.activeScreen())
         guard !displayID.isEmpty else { return }
         spaceBarController.addDesktop(displayID: displayID)
@@ -238,11 +244,13 @@ extension AppState {
     /// Opens a Finder window on the current desktop so the user immediately has a real app
     /// to drag in the Desktops Bar and view in Window Flow during the tour.
     func openSampleFinderWindowForTour() {
+        guard !isPaused else { return }
         NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser)
     }
 
     /// Opens Window Flow directly from Part 2 of the interactive tour.
     func openWindowFlowFromTour() {
+        guard !isPaused else { return }
         windowFlow.toggle()
     }
 
@@ -342,7 +350,11 @@ extension AppState {
 
     /// Live display string for an action in the user's active shortcut preset, or `nil` when unbound.
     func shortcutDisplayString(for action: HotkeyAction) -> String? {
-        HotkeyPresetStorage().loadCurrentPreset().bindings[action]?.displayString
+        if action == .openWindowFlow, let activeWindowFlowBinding {
+            return activeWindowFlowBinding.displayString
+        }
+        guard startsServices else { return nil }
+        return HotkeyPresetStorage().loadCurrentPreset().bindings[action]?.displayString
     }
 
     func didEnterManualWithoutSavedTemplate(on screen: NSScreen) {
@@ -358,6 +370,7 @@ extension AppState {
             },
             stillValid: { [weak self] in
                 guard let self,
+                      !self.isPaused,
                       !self.isOnboardingVisible,
                       !self.isOverlayVisible,
                       let resolvedScreen = self.screenManager.screen(for: screenID) else { return false }
@@ -386,6 +399,7 @@ extension AppState {
             },
             stillValid: { [weak self] in
                 guard let self,
+                      !self.isPaused,
                       !self.isOnboardingVisible,
                       let screen = self.screenManager.screen(for: screenID) else { return false }
                 let activeMode = self.mode(for: screen)
@@ -445,6 +459,7 @@ extension AppState {
             },
             stillValid: { [weak self] in
                 guard let self,
+                      !self.isPaused,
                       !self.isOnboardingVisible,
                       !self.isInteractiveTourActive,
                       !self.isPaused,
@@ -528,7 +543,7 @@ extension AppState {
     /// Points to the notch on MacBooks where the Desktops Bar is hidden until hovered (max 2 times,
     /// retired immediately once the user hovers the notch and reveals the bar).
     func showNotchDesktopsBarHintIfNeeded(force: Bool = false) {
-        guard !isOnboardingVisible, showsSpaceBar, spaceBarPresentation != .always else { return }
+        guard !isPaused, !isOnboardingVisible, showsSpaceBar, spaceBarPresentation != .always else { return }
         let orderedScreens = [screenManager.activeScreen()] + screenManager.allScreens().filter { $0 != screenManager.activeScreen() }
         guard let targetScreen = orderedScreens.first(where: { spaceBarController.notchAnchor(on: $0) != nil }) else {
             return
@@ -559,6 +574,7 @@ extension AppState {
             },
             stillValid: { [weak self] in
                 guard let self,
+                      !self.isPaused,
                       !self.isOnboardingVisible,
                       self.showsSpaceBar,
                       self.spaceBarPresentation != .always,

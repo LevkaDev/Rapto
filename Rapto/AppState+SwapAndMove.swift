@@ -23,7 +23,7 @@ extension AppState {
         }
 
         snapBackService?.onCrossScreenMoveWithScreenInfo = { [weak self] crossScreenMoves in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             
             let windowNames = crossScreenMoves.map { $0.window.title }.joined(separator: ", ")
             logger.info("Cross-screen move detected: \(crossScreenMoves.count) windows [\(windowNames)]")
@@ -47,11 +47,13 @@ extension AppState {
             // Trigger redistribute for auto-tiling source screens
             // This will fill the freed slots from groups
             for screenID in autoTilingSourceScreens {
+                let capturedPauseGen = pauseGeneration
                 Task { @MainActor [weak self] in
                     // Small delay to let window settle on target screen
                     try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 sec
+                    guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
                     debugLog("AppState", " Triggering redistribute for auto-tiling source screen \(screenID)")
-                    self?.autoTilingService?.redistributeNow(forScreenID: screenID)
+                    self.autoTilingService?.redistributeNow(forScreenID: screenID)
                 }
             }
             
@@ -107,7 +109,7 @@ extension AppState {
         }
         
         windowSwapService?.onSwapPerformed = { [weak self] window1ID, window2ID in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             
             debugLog("AppState", "🔄 onSwapPerformed: window1=\(window1ID), window2=\(window2ID)")
 
@@ -150,7 +152,7 @@ extension AppState {
         }
         
         windowSwapService?.onMovePerformed = { [weak self] movedWindowID, targetWindowID in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             debugLog("AppState", " onMovePerformed: moving window \(movedWindowID) to slot of \(targetWindowID)")
 
             if let changed = self.dropAcrossScreens(movedWindowID, onto: targetWindowID, { dragged, target in
@@ -182,7 +184,7 @@ extension AppState {
         }
 
         windowSwapService?.onMoveToEmptySlot = { [weak self] movedWindowID, slotIndex, screenID in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             debugLog("AppState", " onMoveToEmptySlot: moving window \(movedWindowID) to empty slot \(slotIndex) on screen \(screenID)")
 
             if self.layoutManager.findWindowAcrossScreens(movedWindowID)?.screenID != screenID,
@@ -240,8 +242,10 @@ extension AppState {
     /// The window server commits a moved window's CGWindowList bounds shortly after Accessibility sets its frame.
     private func refreshGroupIndicatorsAfterWindowMove() {
         groupIndicatorManager?.updateIndicators()
+        let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-            self?.groupIndicatorManager?.updateIndicators()
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
+            self.groupIndicatorManager?.updateIndicators()
         }
     }
 
@@ -280,7 +284,7 @@ extension AppState {
     func setupWindowRepositioningSubscription() {
         layoutManager.windowNeedsRepositioning
             .sink { [weak self] (slotIndex, window) in
-                guard let self = self else { return }
+                guard let self, !self.isPaused else { return }
                 debugLog("AppState"," Window '\(window.title)' needs repositioning to slot \(slotIndex)")
                 self.positionWindowInZone(window, zoneIndex: slotIndex)
                 self.groupIndicatorManager?.updateIndicators()

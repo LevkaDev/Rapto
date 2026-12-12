@@ -55,6 +55,12 @@ struct SpaceBarView: View {
                 controller.endGlyphDrag()
             }
         }
+        .onChange(of: controller.isPaused) { _, paused in
+            if paused, drag != nil {
+                drag = nil
+                controller.endGlyphDrag()
+            }
+        }
     }
 
     private static let coordinateSpace = "SpaceBarPill"
@@ -108,8 +114,10 @@ struct SpaceBarView: View {
 
     private var windowFlowButton: some View {
         let isActive = controller.isWindowFlowOpen
-        let isHovered = isHoveringFlowButton
-        let tooltip = controller.windowFlowShortcut.map { "Window Flow (\($0))" } ?? "Window Flow"
+        let isHovered = isHoveringFlowButton && !controller.isPaused
+        let tooltip: String = controller.isPaused
+            ? "Rapto is paused — right-click to resume"
+            : (controller.windowFlowShortcut.map { "Window Flow (\($0))" } ?? "Window Flow")
         return WindowFlowBarIcon(
             color: isActive ? currentDesktopColor : ink,
             isHighlighted: isHovered || isActive
@@ -132,6 +140,7 @@ struct SpaceBarView: View {
             )
         }
         .padding(.horizontal, 2)
+        .opacity(controller.isPaused ? 0.45 : 1)
         .contentShape(Rectangle())
         .onHover { inside in
             isHoveringFlowButton = inside
@@ -158,6 +167,7 @@ struct SpaceBarView: View {
                 Circle().strokeBorder(ink.opacity(isTarget ? 0.9 : (isPlain ? 0 : 0.4)), lineWidth: 1)
             }
             .padding(.horizontal, 2)
+            .opacity(controller.isPaused ? 0.45 : 1)
             .contentShape(Rectangle())
             .onTapGesture {
                 controller.addDesktop(displayID: displayID)
@@ -170,7 +180,7 @@ struct SpaceBarView: View {
                     )
                 }
             )
-            .help("Add a desktop. Drop an app here to move its window to a new desktop.")
+            .help(controller.isPaused ? "Rapto is paused — right-click to resume" : "Add a desktop. Drop an app here to move its window to a new desktop.")
             .accessibilityLabel("Add desktop")
             .accessibilityAddTraits(.isButton)
     }
@@ -315,6 +325,7 @@ struct SpaceBarView: View {
             .gesture(
                 DragGesture(minimumDistance: 5, coordinateSpace: .named(SpaceBarView.coordinateSpace))
                     .onChanged { value in
+                        guard !controller.isPaused else { return }
                         let targetID = controller.spaceID(atX: value.location.x, displayID: displayID)
                         drag = GlyphDrag(
                             glyphID: glyph.id,
@@ -332,6 +343,7 @@ struct SpaceBarView: View {
                     .onEnded { value in
                         drag = nil
                         controller.endGlyphDrag()
+                        guard !controller.isPaused else { return }
                         guard let target = controller.spaceID(atX: value.location.x, displayID: displayID),
                               target != space.id, !isFullScreen(target) else { return }
                         let optionHeld = NSEvent.modifierFlags.contains(.option)

@@ -1077,6 +1077,8 @@ extension AppState {
     /// Closes the workspace's windows wherever they are. Apps are not quit, and ask
     /// to save changes as usual.
     func closeWorkspace(_ workspace: Workspace) {
+        guard !isPaused else { return }
+        let capturedPauseGeneration = pauseGeneration
         let allEntries = spaceBarController.switcherWindows()
         let appKey = WorkspaceSession.makeAppKeyLookup(for: allEntries)
         let selection = WorkspaceSession.closeSelection(
@@ -1114,6 +1116,8 @@ extension AppState {
             chosenEntries = picked
         }
 
+        guard !isPaused, pauseGeneration == capturedPauseGeneration else { return }
+
         var groups: [(spaceID: UInt64, displayID: String, windowIDs: Set<CGWindowID>)] = []
         for entry in chosenEntries.sorted(by: { $0.isOnCurrentDesktop && !$1.isOnCurrentDesktop }) {
             if let index = groups.firstIndex(where: { $0.spaceID == entry.spaceID }) {
@@ -1127,7 +1131,7 @@ extension AppState {
             homes[group.displayID] = spaceBarController.currentDesktopID(on: group.displayID)
         }
         debugLog("Workspaces", "Closing '\(workspace.name)': \(chosenEntries.count) windows on \(groups.count) desktops")
-        closeWindows(in: groups, workspace: workspace, homes: homes)
+        closeWindows(in: groups, workspace: workspace, homes: homes, pauseGen: capturedPauseGeneration)
     }
 
     private func confirmClosingRecordedWindows(
@@ -1228,15 +1232,17 @@ extension AppState {
 
     private func closeWindows(
         in groups: [(spaceID: UInt64, displayID: String, windowIDs: Set<CGWindowID>)],
-        workspace: Workspace, homes: [String: UInt64]
+        workspace: Workspace, homes: [String: UInt64],
+        pauseGen: UInt64
     ) {
+        guard !isPaused, pauseGeneration == pauseGen else { return }
         guard let group = groups.first else {
-            returnHome(Array(homes))
+            returnHome(Array(homes), pauseGen: pauseGen)
             return
         }
         let rest = Array(groups.dropFirst())
         spaceBarController.perform(on: group.spaceID, displayID: group.displayID) { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused, self.pauseGeneration == pauseGen else { return }
             let windows = self.windowManager.enumerateWindows().filter { group.windowIDs.contains($0.windowID) }
             let attemptedClosedIDs = Set(windows.filter { self.accessibilityService.closeWindow($0) }.map(\.windowID))
             debugLog("Workspaces", "Requested close for \(attemptedClosedIDs.count) of \(group.windowIDs.count) windows on desktop \(group.spaceID)")
@@ -1250,17 +1256,18 @@ extension AppState {
                         stillOpen: stillOpen
                     )
                 }
-                self.closeWindows(in: rest, workspace: workspace, homes: homes)
+                guard !self.isPaused, self.pauseGeneration == pauseGen else { return }
+                self.closeWindows(in: rest, workspace: workspace, homes: homes, pauseGen: pauseGen)
             }
         }
     }
 
     /// One display at a time: a new switch cancels the one still in progress
-    private func returnHome(_ homes: [(key: String, value: UInt64)]) {
-        guard let (displayID, home) = homes.first else { return }
+    private func returnHome(_ homes: [(key: String, value: UInt64)], pauseGen: UInt64) {
+        guard !isPaused, pauseGeneration == pauseGen, let (displayID, home) = homes.first else { return }
         let rest = Array(homes.dropFirst())
         spaceBarController.perform(on: home, displayID: displayID) { [weak self] in
-            self?.returnHome(rest)
+            self?.returnHome(rest, pauseGen: pauseGen)
         }
     }
 
@@ -1760,16 +1767,28 @@ extension AppState {
 
         for screen in NSScreen.screens {
             let screenID = screenManager.identifier(for: screen)
+            let currentSpaceID = spaceID(for: screen)
             let visible = cgVisibleFrame(of: screen)
             let state = layoutManager.state(forScreenID: screenID)
             let screenMode = mode(for: screen)
+            let onScreen = excludingFloatingWindows(windows).filter {
+                screenManager.identifier(for: screenManager.screen(for: $0)) == screenID
+            }
+            let onScreenIDs = Set(onScreen.map(\.windowID))
 
-            if [.manualAssignment, .autoTiling].contains(screenMode), state.isActive,
+            // While paused, users may have dragged windows freely across slots or displays without
+            // layoutManager updating, so always capture actual live window positions on each screen.
+            if !isPaused,
+               [.manualAssignment, .autoTiling].contains(screenMode),
+               state.isActive,
+               state.belongsTo(spaceID: currentSpaceID),
                let template = state.template, allTemplates.contains(where: { $0.id == template.id }) {
                 var screenWindowIDs = Set<CGWindowID>()
                 let slots = state.slots.sorted { $0.index < $1.index }.map { slot -> Workspace.Slot in
                     let liveWindows = slot.windows.filter {
-                        liveIDs.contains($0.windowID) && !isWindowFloating(windowID: $0.windowID)
+                        liveIDs.contains($0.windowID)
+                            && onScreenIDs.contains($0.windowID)
+                            && !isWindowFloating(windowID: $0.windowID)
                     }
                     screenWindowIDs.formUnion(liveWindows.map(\.windowID))
                     return Workspace.Slot(
@@ -1784,9 +1803,6 @@ extension AppState {
                 continue
             }
 
-            let onScreen = excludingFloatingWindows(windows).filter {
-                screenManager.identifier(for: screenManager.screen(for: $0)) == screenID
-            }
             guard !onScreen.isEmpty else { continue }
             capturedWindowIDs.formUnion(onScreen.map(\.windowID))
             let slots = onScreen.map { Workspace.Slot(frame: relative($0.frame, in: visible), apps: [workspaceApp($0)]) }

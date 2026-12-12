@@ -31,12 +31,18 @@ extension AppState {
     /// Add an app to the ignore list and immediately release any slots its windows occupy
     func addIgnoredApp(_ bundleIdentifier: String) {
         guard ignoredApps.insert(bundleIdentifier).inserted else { return }
+        guard !isPaused else { return }
         evictIgnoredAppFromLayouts(bundleIdentifier)
     }
 
     /// Remove an app from the ignore list and retile Auto-tiling screens immediately
     func removeIgnoredApp(_ bundleIdentifier: String) {
         guard ignoredApps.remove(bundleIdentifier) != nil else { return }
+        deferredIgnoredBundleIDsForSavedDesktops.remove(bundleIdentifier)
+        for key in Array(handledDeferredIgnoredByDesktop.keys) {
+            handledDeferredIgnoredByDesktop[key]?.remove(bundleIdentifier)
+        }
+        guard !isPaused else { return }
         redistributeAutoTilingScreens()
         windowHighlightService?.refresh()
     }
@@ -44,6 +50,11 @@ extension AppState {
     func resetIgnoredAppsToDefaults() {
         let previous = ignoredApps
         ignoredApps = AppState.defaultIgnoredApps
+        deferredIgnoredBundleIDsForSavedDesktops.formIntersection(ignoredApps)
+        for key in Array(handledDeferredIgnoredByDesktop.keys) {
+            handledDeferredIgnoredByDesktop[key]?.formIntersection(ignoredApps)
+        }
+        guard !isPaused else { return }
         for added in ignoredApps.subtracting(previous) {
             evictIgnoredAppFromLayouts(added)
         }
@@ -55,14 +66,27 @@ extension AppState {
 
     /// Removes windows belonging to `bundleIdentifier` from Manual slots (promoting grouped windows
     /// into freed slots when available) and triggers Auto-tiling redistribution.
-    private func evictIgnoredAppFromLayouts(_ bundleIdentifier: String) {
+    func evictIgnoredAppFromLayouts(
+        _ bundleIdentifier: String,
+        screenIDs targetScreenIDs: Set<String>? = nil,
+        redistributeAutoTiling: Bool = true,
+        enumerateWindowsProvider: (() -> [WindowInfo])? = nil,
+        positionWindow: ((WindowInfo, Int, String) -> Void)? = nil
+    ) {
         let runningPIDs = Set(
             NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).map(\.processIdentifier)
         )
-        let currentVisibleIDs = Set(windowManager.enumerateWindows().map(\.windowID))
+        let currentVisibleIDs = Set((enumerateWindowsProvider?() ?? windowManager.enumerateWindows()).map(\.windowID))
         var removedAnyManualWindow = false
 
-        for screenID in Array(layoutManager.screenStates.keys) where !isAutoTilingScreen(screenID) {
+        let candidateScreens = Array(layoutManager.screenStates.keys).filter { screenID in
+            if let targetScreenIDs, !targetScreenIDs.contains(screenID) {
+                return false
+            }
+            return !isAutoTilingScreen(screenID)
+        }
+
+        for screenID in candidateScreens {
             let screenState = layoutManager.state(forScreenID: screenID)
             let matchingWindowIDs = screenState.slots.flatMap(\.windows).compactMap { window -> CGWindowID? in
                 if window.bundleIdentifier == bundleIdentifier || runningPIDs.contains(window.ownerPID) {
@@ -81,7 +105,11 @@ extension AppState {
             removedAnyManualWindow = true
 
             if isGroupingEnabled {
-                promoteGroupedWindowsIntoEmptySlots(on: screenID, visibleWindowIDs: currentVisibleIDs)
+                promoteGroupedWindowsIntoEmptySlots(
+                    on: screenID,
+                    visibleWindowIDs: currentVisibleIDs,
+                    positionWindow: positionWindow
+                )
             }
 
             if let screen = screenManager.screen(for: screenID) {
@@ -94,11 +122,17 @@ extension AppState {
             groupIndicatorManager?.updateIndicators()
         }
 
-        redistributeAutoTilingScreens()
+        if redistributeAutoTiling {
+            redistributeAutoTilingScreens()
+        }
         windowHighlightService?.refresh()
     }
 
-    private func promoteGroupedWindowsIntoEmptySlots(on screenID: String, visibleWindowIDs: Set<CGWindowID>) {
+    func promoteGroupedWindowsIntoEmptySlots(
+        on screenID: String,
+        visibleWindowIDs: Set<CGWindowID>,
+        positionWindow: ((WindowInfo, Int, String) -> Void)? = nil
+    ) {
         var screenState = layoutManager.state(forScreenID: screenID)
         guard screenState.isActive else { return }
 
@@ -112,13 +146,18 @@ extension AppState {
             }
             layoutManager.removeWindow(windowToPromote.windowID, forScreenID: screenID)
             layoutManager.assignWindow(windowToPromote, to: slotIndex, forScreenID: screenID)
-            positionWindowInZone(windowToPromote, zoneIndex: slotIndex, forScreenID: screenID)
+            if let positionWindow {
+                positionWindow(windowToPromote, slotIndex, screenID)
+            } else {
+                positionWindowInZone(windowToPromote, zoneIndex: slotIndex, forScreenID: screenID)
+            }
             debugLog("AppState", " Promoted '\(windowToPromote.title)' from slot \(groupSlotIndex) into freed slot \(slotIndex) on screen \(screenID)")
             screenState = layoutManager.state(forScreenID: screenID)
         }
     }
 
     private func redistributeAutoTilingScreens() {
+        guard !isPaused else { return }
         for screen in screenManager.allScreens() where mode(for: screen) == .autoTiling {
             autoTilingService?.redistributeNow(forScreenID: screenManager.identifier(for: screen))
         }

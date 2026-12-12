@@ -35,6 +35,12 @@ class SnapBackService: ObservableObject {
 
     /// The focused window is held in place by focus mode, not snapped into its slot
     weak var focusModeService: FocusModeService?
+
+    /// Optional test/dependency seams (default to live system services when nil).
+    var enumerateWindowsProvider: (() -> [WindowInfo])?
+    var setFrameHandler: ((WindowInfo, CGRect) -> Bool)?
+    private let observeMouseEvents: Bool
+    private var lifecycleGeneration: UInt64 = 0
     
     // MARK: - Event Monitoring
     
@@ -53,11 +59,18 @@ class SnapBackService: ObservableObject {
     
     // MARK: - Initialization
     
-    init(accessibilityService: AccessibilityService, screenManager: ScreenManager, windowManager: WindowManager, layoutManager: WindowLayoutManager? = nil) {
+    init(
+        accessibilityService: AccessibilityService,
+        screenManager: ScreenManager,
+        windowManager: WindowManager,
+        layoutManager: WindowLayoutManager? = nil,
+        observeMouseEvents: Bool = true
+    ) {
         self.accessibilityService = accessibilityService
         self.screenManager = screenManager
         self.windowManager = windowManager
         self.layoutManager = layoutManager
+        self.observeMouseEvents = observeMouseEvents
     }
     
     func setLayoutManager(_ manager: WindowLayoutManager) {
@@ -80,7 +93,9 @@ class SnapBackService: ObservableObject {
         activeScreens.insert(screenID)
         
         if !isActive {
-            setupMouseMonitor()
+            if observeMouseEvents {
+                setupMouseMonitor()
+            }
             isActive = true
         }
     }
@@ -89,6 +104,7 @@ class SnapBackService: ObservableObject {
         guard isActive else { return }
         
         logger.info("Stopping SnapBackService for all screens")
+        lifecycleGeneration &+= 1
         removeMouseMonitor()
         activeScreens.removeAll()
         isActive = false
@@ -139,7 +155,7 @@ class SnapBackService: ObservableObject {
         
         layoutManager.recalculateFrames(forScreenIDs: activeScreenIDs)
 
-        let currentWindows = windowManager.enumerateWindows()
+        let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
 
         for screenID in activeScreenIDs {
             let state = layoutManager.state(forScreenID: screenID)
@@ -148,13 +164,24 @@ class SnapBackService: ObservableObject {
                 let slotFrame = slot.frame
                 
                 for slotWindow in slot.windows {
+                    if floatingWindowService?.isFloating(windowID: slotWindow.windowID) == true {
+                        continue
+                    }
+                    focusModeService?.updateSlotFrame(slotFrame, for: slotWindow.windowID)
+                    if focusModeService?.isFocusedWindow(slotWindow.windowID) == true {
+                        continue
+                    }
                     guard let window = currentWindows.first(where: { $0.windowID == slotWindow.windowID }) else {
                         continue
                     }
                     
                     logger.debug("Repositioning '\(window.title)' to slot \(slot.index + 1) on screen \(screenID)")
                     // Use atomic method to avoid race condition
-                    _ = accessibilityService.setWindowPositionAndSize(window, position: slotFrame.origin, size: slotFrame.size)
+                    if let setFrameHandler {
+                        _ = setFrameHandler(window, slotFrame)
+                    } else {
+                        _ = accessibilityService.setWindowPositionAndSize(window, position: slotFrame.origin, size: slotFrame.size)
+                    }
                 }
             }
         }
@@ -163,20 +190,31 @@ class SnapBackService: ObservableObject {
     /// Puts the windows of a screen's layout into their slot frames as they are now
     func moveWindowsToSlots(forScreenID screenID: String) {
         guard let layoutManager = layoutManager else { return }
-        let currentWindows = windowManager.enumerateWindows()
+        let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
         let refreshedState = layoutManager.state(forScreenID: screenID)
         
         for slot in refreshedState.slots {
             let slotFrame = slot.frame
             
             for slotWindow in slot.windows {
+                if floatingWindowService?.isFloating(windowID: slotWindow.windowID) == true {
+                    continue
+                }
+                focusModeService?.updateSlotFrame(slotFrame, for: slotWindow.windowID)
+                if focusModeService?.isFocusedWindow(slotWindow.windowID) == true {
+                    continue
+                }
                 guard let window = currentWindows.first(where: { $0.windowID == slotWindow.windowID }) else {
                     continue
                 }
                 
                 logger.debug("Repositioning '\(window.title)' to slot \(slot.index + 1)")
                 // Use atomic method to avoid race condition
-                _ = accessibilityService.setWindowPositionAndSize(window, position: slotFrame.origin, size: slotFrame.size)
+                if let setFrameHandler {
+                    _ = setFrameHandler(window, slotFrame)
+                } else {
+                    _ = accessibilityService.setWindowPositionAndSize(window, position: slotFrame.origin, size: slotFrame.size)
+                }
             }
         }
     }
@@ -194,10 +232,12 @@ class SnapBackService: ObservableObject {
         mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
             let releasedAt = Date()
             Task { @MainActor in
-                guard !SpaceBarController.isDrivingMouse else { return }
+                guard let self, !SpaceBarController.isDrivingMouse else { return }
+                let capturedGen = self.lifecycleGeneration
                 // Minimal delay - resize service runs on same mouse up event
                 try? await Task.sleep(nanoseconds: 50_000_000) // 50ms
-                self?.snapBackWindows(releasedAt: releasedAt)
+                guard self.isActive, self.lifecycleGeneration == capturedGen else { return }
+                self.snapBackWindows(releasedAt: releasedAt)
             }
         }
         logger.debug("Mouse monitors set up for snap-back")

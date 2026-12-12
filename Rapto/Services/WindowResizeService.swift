@@ -143,7 +143,7 @@ class WindowResizeService: ObservableObject {
         
         logger.info("Stopping WindowResizeService")
         removeEventMonitors()
-        resetResizeState()
+        resetResizeState(cancelQueuedMoves: true)
         isActive = false
     }
     
@@ -795,7 +795,42 @@ class WindowResizeService: ObservableObject {
 
     // MARK: - State Reset
     
-    private func resetResizeState() {
+    /// Desktops (`"\(spaceID)|\(screenID)"`) where an active live resize was aborted by `stop()`,
+    /// so returning to that specific desktop realigns any half-resized neighbors or shrunk hidden group windows.
+    private(set) var desktopsNeedingRealignAfterAbort: Set<String> = []
+
+    /// Screen ID whose active live resize was just aborted by `stop()` (consumed during Pause layout
+    /// snapshotting so inconsistent half-written neighbor frames are never saved over clean slot frames).
+    private(set) var lastAbortedResizeScreenID: String?
+
+    func consumeLastAbortedResizeScreenID() -> String? {
+        defer { lastAbortedResizeScreenID = nil }
+        return lastAbortedResizeScreenID
+    }
+
+    static func desktopRealignKey(screenID: String, spaceID: String) -> String {
+        "\(spaceID)|\(screenID)"
+    }
+
+    func markDesktopNeedsRealignAfterAbort(screenID: String, spaceID: String) {
+        desktopsNeedingRealignAfterAbort.insert(Self.desktopRealignKey(screenID: screenID, spaceID: spaceID))
+    }
+
+    func needsRealignAfterAbort(forScreenID screenID: String, spaceID: String) -> Bool {
+        desktopsNeedingRealignAfterAbort.contains(Self.desktopRealignKey(screenID: screenID, spaceID: spaceID))
+    }
+
+    func consumeNeedsRealignAfterAbort(forScreenID screenID: String, spaceID: String) -> Bool {
+        desktopsNeedingRealignAfterAbort.remove(Self.desktopRealignKey(screenID: screenID, spaceID: spaceID)) != nil
+    }
+
+    private func resetResizeState(cancelQueuedMoves: Bool = false) {
+        if cancelQueuedMoves, resizeInProgress, let screenID = resizingScreenID {
+            lastAbortedResizeScreenID = screenID
+            if let spaceID = layoutManager?.state(forScreenID: screenID).spaceID, !spaceID.isEmpty {
+                markDesktopNeedsRealignAfterAbort(screenID: screenID, spaceID: spaceID)
+            }
+        }
         mouseDownLocation = nil
         slotFramesOnMouseDown.removeAll()
         windowFrameOnMouseDown = nil
@@ -812,7 +847,11 @@ class WindowResizeService: ObservableObject {
         axElements.removeAll()
         liveFrames.removeAll()
         hiddenFrames.removeAll()
-        mover.finish()
+        if cancelQueuedMoves {
+            mover.cancel()
+        } else {
+            mover.finish()
+        }
         ResizeEchoGate.shared.isClosed = false
     }
 }
@@ -823,7 +862,7 @@ class WindowResizeService: ObservableObject {
 /// all apps have answered. Left to themselves a quick app takes sixty steps a second and a slow one
 /// ten, and two slots on the same border visibly resize at different speeds; in rounds they take the
 /// same steps. An app that doesn't answer in time is left out until it does.
-private final class WindowMover: @unchecked Sendable {
+nonisolated final class WindowMover: @unchecked Sendable {
     private struct Job {
         let element: AXUIElement
         let windowID: CGWindowID
@@ -833,6 +872,17 @@ private final class WindowMover: @unchecked Sendable {
         let from: CGRect?
         let first: Bool
     }
+
+    /// Test seam overriding AX writes in `apply(_:appliedGeneration:cancelGeneration:)` as a single step when set.
+    var applyHandler: ((CGWindowID, CGRect) -> Void)?
+    /// Optional test seams overriding individual AX position/size writes in `apply(...)` when set.
+    var setPositionHandler: ((CGWindowID, CGPoint) -> Void)?
+    var setSizeHandler: ((CGWindowID, CGSize) -> Void)?
+    /// Test seam overriding AXEnhancedUserInterface disable in `turnOffEnhancedUserInterface(of:cancelGeneration:)` when set.
+    /// Return `true` to record that AXEnhancedUserInterface was disabled for `pid`.
+    var disableEnhancedHandler: ((pid_t) -> Bool)?
+    /// Test seam overriding AXEnhancedUserInterface restore in `finish()` / `cancel()` when set.
+    var restoreEnhancedHandler: ((pid_t) -> Void)?
 
     /// Guards everything below; signalled when an app is done with its windows
     private let state = NSCondition()
@@ -847,9 +897,11 @@ private final class WindowMover: @unchecked Sendable {
     private var round = 0
     /// Frames the windows were last given, to tell what the next frame changes
     private var applied: [CGWindowID: CGRect] = [:]
-    /// Goes up with every `finish`, so a move still queued from the drag before doesn't leave its frame in `applied`
-    private var generation = 0
-    /// Apps asked about AXEnhancedUserInterface since the last `finish`
+    /// Goes up with every `finish` or `cancel`, so a move still queued from the drag before doesn't leave its frame in `applied`
+    private var appliedGeneration = 0
+    /// Goes up only on `cancel()`, aborting queued or in-flight AX writes immediately without disrupting normal `finish()`
+    private var cancelGeneration = 0
+    /// Apps asked about AXEnhancedUserInterface since the last `finish` or `cancel`
     private var preparedApps: Set<pid_t> = []
     /// Apps it was turned off for
     private var enhancedApps: Set<pid_t> = []
@@ -886,7 +938,8 @@ private final class WindowMover: @unchecked Sendable {
         roundRunning = true
         round += 1
         let round = round
-        let generation = generation
+        let appliedGen = appliedGeneration
+        let cancelGen = cancelGeneration
         let byApp = Dictionary(grouping: jobs, by: \.app)
         roundApps = Set(byApp.keys)
         busyApps.formUnion(byApp.keys)
@@ -896,11 +949,11 @@ private final class WindowMover: @unchecked Sendable {
             queues[pid] = queue
             let prepare = preparedApps.insert(pid).inserted
             queue.async { [self] in
-                if prepare {
-                    turnOffEnhancedUserInterface(of: pid)
+                if prepare, isCancelGenerationCurrent(cancelGen) {
+                    turnOffEnhancedUserInterface(of: pid, cancelGeneration: cancelGen)
                 }
                 for job in appJobs.sorted(by: { $0.first && !$1.first }) {
-                    apply(job, generation: generation)
+                    apply(job, appliedGeneration: appliedGen, cancelGeneration: cancelGen)
                 }
                 state.lock()
                 busyApps.remove(pid)
@@ -923,56 +976,90 @@ private final class WindowMover: @unchecked Sendable {
         }
     }
 
+    private func isCancelGenerationCurrent(_ target: Int) -> Bool {
+        state.lock()
+        let matches = (self.cancelGeneration == target)
+        state.unlock()
+        return matches
+    }
+
     /// While it is on (turned on by assistive apps), the app animates every frame change and its
     /// windows trail behind the drag
-    private func turnOffEnhancedUserInterface(of pid: pid_t) {
+    private func turnOffEnhancedUserInterface(of pid: pid_t, cancelGeneration: Int) {
+        guard isCancelGenerationCurrent(cancelGeneration) else { return }
+        if let disableEnhancedHandler {
+            if disableEnhancedHandler(pid) {
+                state.lock()
+                enhancedApps.insert(pid)
+                state.unlock()
+            }
+            return
+        }
         guard AppResponsiveness.isResponding(pid) else { return }
         let app = AXUIElementCreateApplication(pid)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, Self.enhancedAttribute, &value) == .success,
               (value as? Bool) == true else { return }
+        // Re-check immediately before mutating AX state in case `cancel()` arrived while reading the attribute.
+        guard isCancelGenerationCurrent(cancelGeneration) else { return }
         AXUIElementSetAttributeValue(app, Self.enhancedAttribute, kCFBooleanFalse)
         state.lock()
         enhancedApps.insert(pid)
         state.unlock()
     }
 
-    private func apply(_ job: Job, generation: Int) {
+    private func apply(_ job: Job, appliedGeneration: Int, cancelGeneration: Int) {
         state.lock()
+        guard cancelGeneration == self.cancelGeneration else {
+            state.unlock()
+            return
+        }
         let known = job.from == nil ? nil : (applied[job.windowID] ?? job.from)
         state.unlock()
 
-        var origin = job.frame.origin
-        var size = job.frame.size
-        func setPosition() {
-            guard known?.origin != origin, let value = AXValueCreate(.cgPoint, &origin) else { return }
-            AXUIElementSetAttributeValue(job.element, kAXPositionAttribute as CFString, value)
-        }
-        func setSize() {
-            guard known?.size != size, let value = AXValueCreate(.cgSize, &size) else { return }
-            AXUIElementSetAttributeValue(job.element, kAXSizeAttribute as CFString, value)
-        }
-        // The step in between is on screen for a moment. A window that gets smaller shrinks first, so
-        // it never reaches over the border; one that grows moves first and never leaves its slot.
-        if let known, size.width < known.width || size.height < known.height {
-            setSize()
-            setPosition()
+        if let applyHandler {
+            applyHandler(job.windowID, job.frame)
         } else {
-            setPosition()
-            setSize()
+            var origin = job.frame.origin
+            var size = job.frame.size
+            func setPosition() {
+                guard isCancelGenerationCurrent(cancelGeneration), known?.origin != origin else { return }
+                if let setPositionHandler {
+                    setPositionHandler(job.windowID, origin)
+                } else if let value = AXValueCreate(.cgPoint, &origin) {
+                    AXUIElementSetAttributeValue(job.element, kAXPositionAttribute as CFString, value)
+                }
+            }
+            func setSize() {
+                guard isCancelGenerationCurrent(cancelGeneration), known?.size != size else { return }
+                if let setSizeHandler {
+                    setSizeHandler(job.windowID, size)
+                } else if let value = AXValueCreate(.cgSize, &size) {
+                    AXUIElementSetAttributeValue(job.element, kAXSizeAttribute as CFString, value)
+                }
+            }
+            // The step in between is on screen for a moment. A window that gets smaller shrinks first, so
+            // it never reaches over the border; one that grows moves first and never leaves its slot.
+            if let known, size.width < known.width || size.height < known.height {
+                setSize()
+                setPosition()
+            } else {
+                setPosition()
+                setSize()
+            }
         }
 
         state.lock()
-        if generation == self.generation {
+        if appliedGeneration == self.appliedGeneration && cancelGeneration == self.cancelGeneration {
             applied[job.windowID] = job.frame
         }
         state.unlock()
     }
 
-    /// Ends a drag: turns AXEnhancedUserInterface back on once the moves still asked for are done
+    /// Ends a normal drag: turns AXEnhancedUserInterface back on once the final moves asked for are done
     func finish() {
         state.lock()
-        generation += 1
+        appliedGeneration += 1
         applied.removeAll()
         let apps = preparedApps
         preparedApps.removeAll()
@@ -985,7 +1072,42 @@ private final class WindowMover: @unchecked Sendable {
             let enhanced = enhancedApps.intersection(apps)
             enhancedApps.subtract(apps)
             state.unlock()
-            for pid in enhanced {
+            restoreEnhancedUserInterface(for: enhanced)
+        }
+    }
+
+    /// Immediately aborts all queued neighbor moves (e.g. when Rapto pauses mid-resize) without
+    /// starting further rounds, while still restoring AXEnhancedUserInterface once in-flight work finishes.
+    func cancel() {
+        state.lock()
+        appliedGeneration += 1
+        cancelGeneration += 1
+        waiting.removeAll()
+        applied.removeAll()
+        roundRunning = false
+        roundApps.removeAll()
+        round += 1
+        let apps = preparedApps
+        preparedApps.removeAll()
+        state.broadcast()
+        state.unlock()
+        guard !apps.isEmpty else { return }
+
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            waitUntilBusyAppsIdle()
+            state.lock()
+            let enhanced = enhancedApps.intersection(apps)
+            enhancedApps.subtract(apps)
+            state.unlock()
+            restoreEnhancedUserInterface(for: enhanced)
+        }
+    }
+
+    private func restoreEnhancedUserInterface(for pids: Set<pid_t>) {
+        for pid in pids {
+            if let restoreEnhancedHandler {
+                restoreEnhancedHandler(pid)
+            } else {
                 AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), Self.enhancedAttribute, kCFBooleanTrue)
             }
         }
@@ -997,6 +1119,16 @@ private final class WindowMover: @unchecked Sendable {
         state.lock()
         startRound()
         while !(waiting.isEmpty && busyApps.isEmpty) {
+            if !state.wait(until: deadline) { break }
+        }
+        state.unlock()
+    }
+
+    /// Waits for already-running per-app work to drain without starting any new rounds.
+    private func waitUntilBusyAppsIdle() {
+        let deadline = Date().addingTimeInterval(2)
+        state.lock()
+        while !busyApps.isEmpty {
             if !state.wait(until: deadline) { break }
         }
         state.unlock()
