@@ -1000,13 +1000,58 @@ final class SpaceBarController: ObservableObject {
 
     // MARK: - Moving windows
 
+    /// Picks the window to move when dragging an app's icon in the Desktops Bar.
+    /// Prefers the app's currently focused window on that space (when on the current desktop),
+    /// else its live frontmost window in CG z-order, falling back to the cached glyph window.
+    nonisolated static func preferredGlyphDragWindow(
+        liveWindowsOnSpace: [SpaceBarWindowRef],
+        focusedWindowID: CGWindowID?,
+        fallback: SpaceBarWindowRef?
+    ) -> SpaceBarWindowRef? {
+        if let focusedWindowID,
+           let focused = liveWindowsOnSpace.first(where: { $0.windowID == focusedWindowID }) {
+            return focused
+        }
+        return liveWindowsOnSpace.first ?? fallback
+    }
+
+    private func resolveFrontmostGlyphWindow(
+        for glyph: SpaceBarGlyph,
+        on sourceID: UInt64,
+        displayID: String,
+        snapshot: [SpaceBarDisplay]
+    ) -> SpaceBarWindowRef? {
+        let space = snapshot.first { $0.id == displayID }?.spaces.first { $0.id == sourceID }
+        let liveWindows = space?.glyphs.first { $0.pid == glyph.pid }?.windows ?? []
+        let focusedID = (space?.isCurrent == true) ? focusedWindowID(pid: glyph.pid) : nil
+        let preferred = Self.preferredGlyphDragWindow(
+            liveWindowsOnSpace: liveWindows,
+            focusedWindowID: focusedID,
+            fallback: glyph.windows.first
+        )
+        return resolveLiveWindow(preferred, pid: glyph.pid, on: sourceID, displayID: displayID)
+    }
+
     /// Move the app's front window on one desktop to another desktop. With `follow`,
     /// the user ends up on the target desktop. Otherwise they stay where they were.
     func move(_ glyph: SpaceBarGlyph, from sourceID: UInt64, to targetID: UInt64, displayID: String, follow: Bool) {
         guard !isPaused, sourceID != targetID else { return }
         onUserUsedDesktopsBar?()
-        let spaces = displays.first { $0.id == displayID }?.spaces ?? []
-        _ = move(glyph, from: sourceID, to: targetID, displayID: displayID, follow: follow, spaces: spaces)
+        let snapshot = readSnapshot(rememberOrder: false)
+        let spaces = snapshot.first { $0.id == displayID }?.spaces
+            ?? displays.first { $0.id == displayID }?.spaces
+            ?? []
+        guard let window = resolveFrontmostGlyphWindow(for: glyph, on: sourceID, displayID: displayID, snapshot: snapshot) else {
+            return
+        }
+        let freshGlyph = SpaceBarGlyph(
+            pid: glyph.pid,
+            bundleIdentifier: glyph.bundleIdentifier,
+            appName: glyph.appName,
+            icon: glyph.icon,
+            windows: [window]
+        )
+        _ = move(freshGlyph, from: sourceID, to: targetID, displayID: displayID, follow: follow, spaces: spaces)
     }
 
     /// Move the front window to another desktop of its display, the way a drag on the pill does.
@@ -1508,11 +1553,23 @@ final class SpaceBarController: ObservableObject {
     }
 
     func moveToNewDesktop(_ glyph: SpaceBarGlyph, from sourceID: UInt64, displayID: String, follow: Bool) {
-        guard !isPaused, !isMovingWindow,
-              let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID),
+        guard !isPaused, !isMovingWindow else { return }
+        let snapshot = readSnapshot(rememberOrder: false)
+        guard let window = resolveFrontmostGlyphWindow(for: glyph, on: sourceID, displayID: displayID, snapshot: snapshot),
               !refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) else { return }
+        let pinnedGlyph = SpaceBarGlyph(
+            pid: glyph.pid,
+            bundleIdentifier: glyph.bundleIdentifier,
+            appName: glyph.appName,
+            icon: glyph.icon,
+            windows: [window]
+        )
         addDesktop(displayID: displayID) { [weak self] newID in
-            self?.move(glyph, from: sourceID, to: newID, displayID: displayID, follow: follow)
+            guard let self else { return }
+            let latestSpaces = self.readSnapshot(rememberOrder: false).first { $0.id == displayID }?.spaces
+                ?? self.displays.first { $0.id == displayID }?.spaces
+                ?? []
+            _ = self.move(pinnedGlyph, from: sourceID, to: newID, displayID: displayID, follow: follow, spaces: latestSpaces)
         }
     }
 

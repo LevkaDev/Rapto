@@ -47,7 +47,7 @@ enum SnapEdge: Equatable {
     case none
 }
 
-struct SnapZone {
+struct SnapZone: Equatable {
     let edge: SnapEdge
     
     /// The resulting frame as relative coordinates (0.0-1.0)
@@ -95,7 +95,7 @@ class DragSnapService: ObservableObject {
     
     @Published private(set) var currentSnapZone: SnapZone?
     
-    private var currentDragScreenID: String?
+    private(set) var currentDragScreenID: String?
     
     @Published private(set) var isDragging: Bool = false
     
@@ -148,6 +148,31 @@ class DragSnapService: ObservableObject {
         let sizeBefore: CGSize
         let relativeFrame: CGRect?
         let visibleFrame: CGRect
+        /// Set to `true` when the display resolution changed while this window sat on an inactive desktop
+        /// so a restart before returning to that desktop still applies the deferred move.
+        let pendingRescale: Bool?
+
+        init(
+            windowID: CGWindowID,
+            pid: pid_t,
+            screenID: String,
+            zoneFrame: CGRect,
+            snappedFrame: CGRect,
+            sizeBefore: CGSize,
+            relativeFrame: CGRect?,
+            visibleFrame: CGRect,
+            pendingRescale: Bool? = nil
+        ) {
+            self.windowID = windowID
+            self.pid = pid
+            self.screenID = screenID
+            self.zoneFrame = zoneFrame
+            self.snappedFrame = snappedFrame
+            self.sizeBefore = sizeBefore
+            self.relativeFrame = relativeFrame
+            self.visibleFrame = visibleFrame
+            self.pendingRescale = pendingRescale
+        }
     }
 
     private static let persistedSnappedKey = "dragSnapSnappedWindows_v1"
@@ -430,13 +455,8 @@ class DragSnapService: ObservableObject {
         return screenManager.rescale(snapped.zoneFrame, from: old, to: new)
     }
 
-    private func persistSnappedWindows() {
-        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
-        let visibleByScreen: [String: CGRect] = Dictionary(
-            screenManager.allScreens().map { (screenManager.identifier(for: $0), screenManager.visibleCGFrame(for: $0)) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let records: [SavedSnappedWindow] = snappedWindows.compactMap { windowID, snapped in
+    func serializedSnappedWindows(visibleByScreen: [String: CGRect]) -> [SavedSnappedWindow] {
+        snappedWindows.compactMap { windowID, snapped in
             guard let visible = visibleByScreen[snapped.screenID] else { return nil }
             return SavedSnappedWindow(
                 windowID: windowID,
@@ -446,9 +466,54 @@ class DragSnapService: ObservableObject {
                 snappedFrame: snapped.snappedFrame,
                 sizeBefore: snapped.sizeBefore,
                 relativeFrame: snapped.relativeFrame,
-                visibleFrame: visible
+                visibleFrame: visible,
+                pendingRescale: pendingRescaleWindowIDs.contains(windowID) ? true : nil
             )
         }
+    }
+
+    @discardableResult
+    func restorePersistedSnappedWindows(
+        _ saved: [SavedSnappedWindow],
+        liveWindowPIDs: [CGWindowID: pid_t],
+        visibleByScreen: [String: CGRect]
+    ) -> Bool {
+        let alive = Self.livePersistedSnappedWindows(saved, liveWindowPIDs: liveWindowPIDs)
+        var needsResave = alive.count != saved.count
+        for item in alive {
+            var snapped = SnappedWindow(
+                snappedFrame: item.snappedFrame,
+                sizeBefore: item.sizeBefore,
+                axWindow: nil,
+                pid: item.pid,
+                zoneFrame: item.zoneFrame,
+                relativeFrame: item.relativeFrame,
+                screenID: item.screenID
+            )
+            if let currentVisible = visibleByScreen[item.screenID], currentVisible != item.visibleFrame {
+                snapped.zoneFrame = recomputedZoneFrame(
+                    for: snapped,
+                    onScreenID: item.screenID,
+                    from: item.visibleFrame,
+                    to: currentVisible
+                )
+                pendingRescaleWindowIDs.insert(item.windowID)
+                needsResave = true
+            } else if item.pendingRescale == true {
+                pendingRescaleWindowIDs.insert(item.windowID)
+            }
+            snappedWindows[item.windowID] = snapped
+        }
+        return needsResave
+    }
+
+    private func persistSnappedWindows() {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        let visibleByScreen: [String: CGRect] = Dictionary(
+            screenManager.allScreens().map { (screenManager.identifier(for: $0), screenManager.visibleCGFrame(for: $0)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let records = serializedSnappedWindows(visibleByScreen: visibleByScreen)
         if records.isEmpty {
             UserDefaults.standard.removeObject(forKey: Self.persistedSnappedKey)
             return
@@ -471,36 +536,19 @@ class DragSnapService: ObservableObject {
                 livePIDs[num] = pid
             }
         }
-        let alive = Self.livePersistedSnappedWindows(saved, liveWindowPIDs: livePIDs)
         let visibleByScreen: [String: CGRect] = Dictionary(
             screenManager.allScreens().map { (screenManager.identifier(for: $0), screenManager.visibleCGFrame(for: $0)) },
             uniquingKeysWith: { first, _ in first }
         )
-        for item in alive {
-            var snapped = SnappedWindow(
-                snappedFrame: item.snappedFrame,
-                sizeBefore: item.sizeBefore,
-                axWindow: nil,
-                pid: item.pid,
-                zoneFrame: item.zoneFrame,
-                relativeFrame: item.relativeFrame,
-                screenID: item.screenID
-            )
-            if let currentVisible = visibleByScreen[item.screenID], currentVisible != item.visibleFrame {
-                snapped.zoneFrame = recomputedZoneFrame(
-                    for: snapped,
-                    onScreenID: item.screenID,
-                    from: item.visibleFrame,
-                    to: currentVisible
-                )
-                pendingRescaleWindowIDs.insert(item.windowID)
-            }
-            snappedWindows[item.windowID] = snapped
-        }
-        if alive.count != saved.count {
+        let needsResave = restorePersistedSnappedWindows(
+            saved,
+            liveWindowPIDs: livePIDs,
+            visibleByScreen: visibleByScreen
+        )
+        if needsResave {
             persistSnappedWindows()
         }
-        debugLog("DragSnapService", "Restored \(alive.count) persisted snapped window(s) (\(pendingRescaleWindowIDs.count) pending rescale)")
+        debugLog("DragSnapService", "Restored \(snappedWindows.count) persisted snapped window(s) (\(pendingRescaleWindowIDs.count) pending rescale)")
     }
 
     /// Partitions snapped windows on a screen into currently visible windows (move immediately
@@ -525,7 +573,7 @@ class DragSnapService: ObservableObject {
     func rescaleSnappedWindows(forScreenID screenID: String, from old: CGRect, to new: CGRect) {
         let onScreen = snappedWindows.filter { $0.value.screenID == screenID }
         guard !onScreen.isEmpty else { return }
-        let liveWindows = windowManager.enumerateWindows()
+        let liveWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
         let liveByID = Dictionary(liveWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
         let split = Self.partitionRescaleTargets(
             snappedWindowIDs: Set(onScreen.keys),
@@ -952,10 +1000,49 @@ class DragSnapService: ObservableObject {
     
     // MARK: - Snap Zone Detection
     
+    /// Returns true whenever the active snap target changed in screen, edge, or relative coordinates,
+    /// so crossing directly from Zone 1 on Display 1 into a differently sized Zone 1 on Display 2
+    /// always updates `currentSnapZone` before mouse-up.
+    nonisolated static func shouldUpdateCurrentSnapZone(
+        previousZone: SnapZone?,
+        previousScreenID: String?,
+        newZone: SnapZone,
+        newScreenID: String
+    ) -> Bool {
+        previousScreenID != newScreenID || previousZone != newZone
+    }
+
+    func applyDetectedSnapZone(_ newZone: SnapZone?, onScreenID screenID: String, previewScreen: NSScreen? = nil) {
+        let previousScreenID = currentDragScreenID
+        currentDragScreenID = screenID
+
+        if let zone = newZone {
+            if Self.shouldUpdateCurrentSnapZone(
+                previousZone: currentSnapZone,
+                previousScreenID: previousScreenID,
+                newZone: zone,
+                newScreenID: screenID
+            ) {
+                logger.debug("Snap zone detected on screen \(screenID): \(zone.displayName)")
+                currentSnapZone = zone
+            }
+            if let previewScreen {
+                showPreview(for: zone, on: previewScreen)
+            }
+        } else {
+            if currentSnapZone != nil {
+                logger.debug("Left snap zone on screen \(screenID)")
+                hidePreview()
+            }
+            currentSnapZone = nil
+        }
+    }
+
     private func updateSnapZone(for mousePosition: CGPoint) {
         // NSEvent.mouseLocation returns AppKit coordinates (bottom-left origin)
         guard let screen = screenManager.screenAppKit(at: mousePosition) else {
             currentSnapZone = nil
+            currentDragScreenID = nil
             hidePreview()
             layoutPicker.hide()
             return
@@ -970,8 +1057,6 @@ class DragSnapService: ObservableObject {
             layoutPicker.hide()
             return
         }
-        
-        currentDragScreenID = screenID
         
         // ⌥ moves the window freely. With a layout chosen, the zone under the cursor takes the window, as in Manual.
         let newZone: SnapZone?
@@ -999,19 +1084,7 @@ class DragSnapService: ObservableObject {
             }
         }
         
-        if let zone = newZone {
-            if zone.edge != currentSnapZone?.edge {
-                logger.debug("Snap zone detected on screen \(screenID): \(zone.displayName)")
-                currentSnapZone = zone
-            }
-            showPreview(for: zone, on: screen)
-        } else {
-            if currentSnapZone != nil {
-                logger.debug("Left snap zone on screen \(screenID)")
-                hidePreview()
-            }
-            currentSnapZone = nil
-        }
+        applyDetectedSnapZone(newZone, onScreenID: screenID, previewScreen: screen)
     }
     
     /// The layout zone under the cursor, or the nearest one when the cursor is in a gap.
