@@ -103,6 +103,7 @@ struct OverlayView: View {
                 windows: appState.windows,
                 otherDisplayWindows: appState.windowsOnOtherDisplays,
                 assignedWindows: appState.assignedWindows,
+                zoneWindows: appState.overlaySelection.zoneWindows,
                 onWindowSelect: { window in
                     appState.assignWindow(window)
                 }

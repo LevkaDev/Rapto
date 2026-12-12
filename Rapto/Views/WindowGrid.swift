@@ -15,6 +15,9 @@ struct WindowGrid: View {
     var otherDisplayWindows: [WindowInfo] = []
     
     let assignedWindows: [WindowInfo]
+
+    /// Full per-zone window lists (primary + grouped siblings) so grouped windows show their zone badge.
+    var zoneWindows: [[WindowInfo]]? = nil
     
     let onWindowSelect: (WindowInfo) -> Void
     
@@ -68,7 +71,12 @@ struct WindowGrid: View {
     }
     
     private func assignmentIndex(for window: WindowInfo) -> Int? {
-        assignedWindows.firstIndex(of: window)
+        if let zoneWindows {
+            return zoneWindows.firstIndex { group in
+                group.contains { $0.windowID == window.windowID }
+            }
+        }
+        return assignedWindows.firstIndex(of: window)
     }
     
     // MARK: - Empty State

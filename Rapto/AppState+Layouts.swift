@@ -48,6 +48,138 @@ nonisolated enum CustomLayoutSaveRequirement: Equatable, Sendable {
     }
 }
 
+/// Pure per-zone window selection model for the Manual Layout Overlay.
+/// Each zone holds its primary window first followed by any auto-grouped windows of the same app.
+nonisolated struct OverlayZoneSelection: Equatable, Sendable {
+    private(set) var zoneWindows: [[WindowInfo]] = []
+
+    var primaryWindows: [WindowInfo] {
+        zoneWindows.compactMap(\.first)
+    }
+
+    var allWindows: [WindowInfo] {
+        zoneWindows.flatMap { $0 }
+    }
+
+    var allWindowIDs: Set<CGWindowID> {
+        Set(allWindows.map(\.windowID))
+    }
+
+    var filledZoneCount: Int {
+        zoneWindows.count
+    }
+
+    func zoneIndex(for windowID: CGWindowID) -> Int? {
+        zoneWindows.firstIndex { group in
+            group.contains { $0.windowID == windowID }
+        }
+    }
+
+    func pendingGroupsByZoneID(for template: GridTemplate) -> [UUID: [WindowInfo]] {
+        let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
+        var groups: [UUID: [WindowInfo]] = [:]
+        for (index, windows) in zoneWindows.enumerated() where index < sortedZones.count && windows.count > 1 {
+            groups[sortedZones[index].id] = windows
+        }
+        return groups
+    }
+
+    nonisolated struct ResolvedSlot: Equatable, Sendable {
+        let zoneIndex: Int
+        let zone: Zone
+        let windows: [WindowInfo]
+    }
+
+    func resolvedSlots(for template: GridTemplate) -> [ResolvedSlot] {
+        let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
+        return zip(sortedZones.indices, zip(sortedZones, zoneWindows)).map { index, pair in
+            ResolvedSlot(zoneIndex: index, zone: pair.0, windows: pair.1)
+        }
+    }
+
+    nonisolated enum ToggleResult: Equatable, Sendable {
+        case unselected(zoneIndex: Int)
+        case grouped(zoneIndex: Int, groupSize: Int)
+        case assigned(zoneIndex: Int, filledZoneCount: Int, isComplete: Bool)
+        case ignored
+    }
+
+    mutating func reset() {
+        zoneWindows = []
+    }
+
+    @discardableResult
+    mutating func toggle(
+        _ window: WindowInfo,
+        zoneCount: Int,
+        autoGroupSameApp: Bool
+    ) -> ToggleResult {
+        guard zoneCount > 0 else { return .ignored }
+
+        if let zoneIndex = zoneIndex(for: window.windowID) {
+            zoneWindows[zoneIndex].removeAll { $0.windowID == window.windowID }
+            if zoneWindows[zoneIndex].isEmpty {
+                zoneWindows.remove(at: zoneIndex)
+            }
+            return .unselected(zoneIndex: zoneIndex)
+        }
+
+        if autoGroupSameApp,
+           let groupZoneIndex = zoneWindows.firstIndex(where: { group in
+               group.contains { $0.ownerPID == window.ownerPID }
+           }) {
+            zoneWindows[groupZoneIndex].append(window)
+            return .grouped(zoneIndex: groupZoneIndex, groupSize: zoneWindows[groupZoneIndex].count)
+        }
+
+        guard zoneWindows.count < zoneCount else { return .ignored }
+        let assignedIndex = zoneWindows.count
+        zoneWindows.append([window])
+        return .assigned(
+            zoneIndex: assignedIndex,
+            filledZoneCount: zoneWindows.count,
+            isComplete: zoneWindows.count == zoneCount
+        )
+    }
+
+    func windowsToMinimize(among screenWindows: [WindowInfo]) -> [WindowInfo] {
+        let selectedIDs = allWindowIDs
+        return screenWindows.filter { !selectedIDs.contains($0.windowID) }
+    }
+}
+
+/// Complete, unified plan built before applying a Manual overlay selection so every primary
+/// and grouped window is positioned, protected from minimization, raised, and committed together.
+nonisolated struct OverlayApplyPlan: Equatable, Sendable {
+    let slots: [OverlayZoneSelection.ResolvedSlot]
+    let primaryWindows: [WindowInfo]
+    let allWindows: [WindowInfo]
+    let allWindowIDs: Set<CGWindowID>
+    let windowsToMinimize: [WindowInfo]
+
+    static func build(
+        selection: OverlayZoneSelection,
+        template: GridTemplate,
+        screenWindows: [WindowInfo],
+        minimizeOthers: Bool
+    ) -> OverlayApplyPlan {
+        let slots = selection.resolvedSlots(for: template)
+        let primaryWindows = slots.compactMap { $0.windows.first }
+        let allWindows = slots.flatMap(\.windows)
+        let allWindowIDs = Set(allWindows.map(\.windowID))
+        let windowsToMinimize = minimizeOthers
+            ? screenWindows.filter { !allWindowIDs.contains($0.windowID) }
+            : []
+        return OverlayApplyPlan(
+            slots: slots,
+            primaryWindows: primaryWindows,
+            allWindows: allWindows,
+            allWindowIDs: allWindowIDs,
+            windowsToMinimize: windowsToMinimize
+        )
+    }
+}
+
 extension AppState {
     // MARK: - Restore Layout
     
@@ -321,6 +453,12 @@ extension AppState {
         }
     }
     
+    private func syncOverlaySelectionState(for template: GridTemplate?) {
+        assignedWindows = overlaySelection.primaryWindows
+        currentZoneIndex = overlaySelection.filledZoneCount
+        pendingGroups = template.map { overlaySelection.pendingGroupsByZoneID(for: $0) } ?? [:]
+    }
+
     /// Select a grid template and enter zone assignment mode
     func selectTemplate(_ template: GridTemplate) {
         guard template.hasValidZones else {
@@ -328,13 +466,12 @@ extension AppState {
             return
         }
         selectedTemplate = template
-        assignedWindows = []
-        currentZoneIndex = 0
+        overlaySelection.reset()
+        syncOverlaySelectionState(for: template)
     }
     
-    /// Assign a window to the next available zone, or unassign if already assigned
-    /// During overlay assignment, grouping is tracked in pendingGroups dictionary
-    /// Groups are committed to layoutManager.slots when applyLayout() is called
+    /// Assign a window to the next available zone, group it with its app's zone, or unassign if already selected.
+    /// Every selected window (primary or grouped) lives in the unified `overlaySelection` model.
     func assignWindow(_ window: WindowInfo) {
         debugLog("AppState"," ========== assignWindow CALLED ==========")
         debugLog("AppState"," Window: \(window.title), Owner: \(window.ownerName), PID: \(window.ownerPID)")
@@ -343,82 +480,36 @@ extension AppState {
             logger.warning("assignWindow called but no template selected")
             return
         }
-        
-        if let existingIndex = assignedWindows.firstIndex(where: { $0.windowID == window.windowID }) {
-            debugLog("AppState"," Window already assigned at index \(existingIndex), removing")
-            assignedWindows.remove(at: existingIndex)
-            currentZoneIndex = assignedWindows.count
-            
-            for (zoneID, var groupWindows) in pendingGroups {
-                if let groupIndex = groupWindows.firstIndex(where: { $0.windowID == window.windowID }) {
-                    groupWindows.remove(at: groupIndex)
-                    if groupWindows.count <= 1 {
-                        pendingGroups.removeValue(forKey: zoneID)
-                    } else {
-                        pendingGroups[zoneID] = groupWindows
-                    }
-                    debugLog("AppState"," Removed from pending group")
-                    break
-                }
-            }
-            
+
+        let result = overlaySelection.toggle(
+            window,
+            zoneCount: template.zones.count,
+            autoGroupSameApp: isGroupingEnabled && autoGroupSameApp
+        )
+        syncOverlaySelectionState(for: template)
+
+        switch result {
+        case .unselected(let zoneIndex):
+            debugLog("AppState", " Unassigned '\(window.title)' from zone \(zoneIndex + 1)")
             logger.info("Unassigned window '\(window.title, privacy: .public)'")
-            return
-        }
-        
-        debugLog("AppState"," assignWindow: '\(window.title)' grouping=\(self.isGroupingEnabled), autoGroup=\(self.autoGroupSameApp), PID=\(window.ownerPID)")
-        logger.debug("assignWindow: grouping=\(self.isGroupingEnabled), autoGroup=\(self.autoGroupSameApp), bundleID=\(window.bundleIdentifier ?? "nil")")
-        
-        if isGroupingEnabled && autoGroupSameApp {
-            debugLog("AppState"," Grouping enabled - checking \(self.assignedWindows.count) assigned windows")
-            debugLog("AppState"," Assigned window PIDs: \(self.assignedWindows.map { "\($0.ownerName):\($0.ownerPID)" })")
-            debugLog("AppState"," New window PID: \(window.ownerName):\(window.ownerPID)")
-            logger.debug("Checking for groupable windows among \(self.assignedWindows.count) assigned windows")
-            
-            if let existingWindow = assignedWindows.first(where: { 
-                let samePID = $0.ownerPID == window.ownerPID
-                debugLog("AppState"," Comparing with '\($0.title)' PID \($0.ownerPID) vs \(window.ownerPID): samePID=\(samePID)")
-                return samePID
-            }) {
-                if let existingIndex = assignedWindows.firstIndex(where: { $0.windowID == existingWindow.windowID }) {
-                    let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
-                    guard existingIndex < sortedZones.count else { return }
-                    
-                    let zoneID = sortedZones[existingIndex].id
-                    
-                    if pendingGroups[zoneID] == nil {
-                        pendingGroups[zoneID] = [existingWindow]
-                    }
-                    pendingGroups[zoneID]?.append(window)
-                    
-                    let groupSize = pendingGroups[zoneID]?.count ?? 0
-                    debugLog("AppState"," ✅ Added '\(window.title)' to pending group (now \(groupSize) windows)")
-                    logger.info("Added window '\(window.title, privacy: .public)' to pending group in zone")
-                    return
-                }
+        case .grouped(let zoneIndex, let groupSize):
+            debugLog("AppState"," ✅ Added '\(window.title)' to pending group in zone \(zoneIndex + 1) (now \(groupSize) windows)")
+            logger.info("Added window '\(window.title, privacy: .public)' to pending group in zone \(zoneIndex + 1)")
+        case .assigned(let zoneIndex, let filledZoneCount, let isComplete):
+            logger.info("Assigned window '\(window.title, privacy: .public)' (PID: \(window.ownerPID)) to zone \(zoneIndex + 1) (\(filledZoneCount) of \(template.zones.count))")
+            if isComplete {
+                logger.info("All zones filled, applying layout...")
+                applyLayout()
             }
-        }
-        
-        let zoneNum = currentZoneIndex + 1
-        logger.info("Assigning window '\(window.title, privacy: .public)' (PID: \(window.ownerPID)) to zone \(zoneNum)")
-        
-        assignedWindows.append(window)
-        currentZoneIndex += 1
-        
-        let assignedCount = assignedWindows.count
-        let totalZones = template.zones.count
-        logger.info("Assigned \(assignedCount) of \(totalZones) zones")
-        
-        if assignedWindows.count == template.zones.count {
-            logger.info("All zones filled, applying layout...")
-            applyLayout()
+        case .ignored:
+            break
         }
     }
 
     func applyLayout() {
         debugLog("AppState"," ===== APPLYLAYOUT v3 (slot-based) =====")
-        let windowCount = assignedWindows.count
-        debugLog("AppState"," applyLayout: \(windowCount) windows, groupingEnabled=\(isGroupingEnabled)")
+        let windowCount = overlaySelection.allWindows.count
+        debugLog("AppState"," applyLayout: \(windowCount) windows across \(overlaySelection.filledZoneCount) zones, groupingEnabled=\(isGroupingEnabled)")
         logger.info("applyLayout called with \(windowCount) windows")
         
         guard let template = selectedTemplate, template.hasValidZones else {
@@ -435,55 +526,59 @@ extension AppState {
             reset()
             return
         }
+
+        let plan = OverlayApplyPlan.build(
+            selection: overlaySelection,
+            template: template,
+            screenWindows: windows,
+            minimizeOthers: minimizeOthersOnApply
+        )
         
         // One screen for placing the windows and for the layout that records them
         let activeScreen = screenManager.activeScreen()
         let activeScreenID = screenManager.identifier(for: activeScreen)
         
         // Frames are from when the overlay opened, so this is where each window came from
-        let takenFromOtherDisplays = (assignedWindows + pendingGroups.values.flatMap { $0 }).filter { window in
+        let takenFromOtherDisplays = plan.allWindows.filter { window in
             screenManager.identifier(for: screenManager.screen(for: window)) != activeScreenID
         }
         
         let screenFrame = screenManager.visibleFrame(for: activeScreen)
         logger.info("Screen frame: origin=(\(screenFrame.origin.x), \(screenFrame.origin.y)), size=(\(screenFrame.width) x \(screenFrame.height))")
         
-        // Sort zones by fill order to ensure correct pairing with assigned windows
-        let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
-        
-        for (index, window) in assignedWindows.enumerated() {
-            guard index < sortedZones.count else { break }
-            
-            let zone = sortedZones[index]
-            
+        for slot in plan.slots {
             // Calculate absolute frame from relative zone frame (in AppKit coordinates)
-            debugLog("AppState"," Calculating frame for window \(index + 1): \(window.title)")
             let absoluteFrame = screenManager.calculateAbsoluteFrame(
-                relativeFrame: zone.relativeFrame,
+                relativeFrame: slot.zone.relativeFrame,
                 in: screenFrame
             )
-            debugLog("AppState"," Absolute frame: \(absoluteFrame)")
-            
             let cgFrame = screenManager.convertToCGCoordinates(frame: absoluteFrame, for: activeScreen)
             
-            // setWindowFrame looks up the AX window once, which matters for apps such as Xcode
-            // that expose several AX windows
-            let success = accessibilityService.setWindowFrame(window, frame: cgFrame)
-            
-            if !success {
-                logger.error("Failed to set frame for window '\(window.title, privacy: .public)' (owner: \(window.ownerName, privacy: .public), windowID: \(window.windowID))")
-            } else {
-                logger.debug("Successfully positioned window '\(window.title, privacy: .public)' to zone \(index + 1)")
+            // Position EVERY window in the zone (both primary and grouped siblings) into its slot frame
+            for window in slot.windows {
+                debugLog("AppState"," Positioning window for zone \(slot.zoneIndex + 1): \(window.title)")
+                let success = accessibilityService.setWindowFrame(window, frame: cgFrame)
+                if !success {
+                    logger.error("Failed to set frame for window '\(window.title, privacy: .public)' (owner: \(window.ownerName, privacy: .public), windowID: \(window.windowID))")
+                } else {
+                    logger.debug("Successfully positioned window '\(window.title, privacy: .public)' to zone \(slot.zoneIndex + 1)")
+                }
             }
         }
         
-        // Raise all windows to front (in reverse order so first window ends up on top)
-        for window in assignedWindows.reversed() {
+        // Raise secondary grouped windows first, then primary windows in reverse order so each slot's
+        // primary window ends up on top of its group and zone 1 stays in front.
+        for slot in plan.slots.reversed() {
+            for window in slot.windows.dropFirst().reversed() {
+                accessibilityService.raiseWindow(window)
+            }
+        }
+        for window in plan.primaryWindows.reversed() {
             accessibilityService.raiseWindow(window)
         }
         
         if minimizeOthersOnApply {
-            minimizeNonAssignedWindows()
+            minimizeNonAssignedWindows(plan.windowsToMinimize)
         }
         
         var sourceScreens: [String: NSScreen] = [:]
@@ -498,25 +593,18 @@ extension AppState {
         }
         
         let currentSpaceID = spaceID(for: activeScreen)
-        layoutManager.setLayout(template: template, windows: assignedWindows, forScreenID: activeScreenID, spaceID: currentSpaceID)
-        
-        if isGroupingEnabled && !pendingGroups.isEmpty {
-            for (zoneID, groupWindows) in pendingGroups {
-                if let slotIndex = layoutManager.state(forScreenID: activeScreenID).slotIndex(byID: zoneID), groupWindows.count > 1 {
-                    for window in groupWindows.dropFirst() {
-                        layoutManager.addWindowToSlot(window, slotIndex: slotIndex, forScreenID: activeScreenID)
-                        debugLog("AppState"," Committed grouped window '\(window.title)' to slot \(slotIndex)")
-                    }
-                    
-                    if let primaryWindow = layoutManager.state(forScreenID: activeScreenID).slots[slotIndex].primaryWindow {
-                        raiseWindowViaAccessibility(primaryWindow)
-                    }
-                } else {
-                    debugLog("AppState"," Warning: Could not find slot for zoneID \(zoneID), skipping group")
+        layoutManager.setLayout(template: template, windows: plan.primaryWindows, forScreenID: activeScreenID, spaceID: currentSpaceID)
+
+        if isGroupingEnabled {
+            for slot in plan.slots where slot.windows.count > 1 {
+                for window in slot.windows.dropFirst() {
+                    layoutManager.addWindowToSlot(window, slotIndex: slot.zoneIndex, forScreenID: activeScreenID)
+                    debugLog("AppState"," Committed grouped window '\(window.title)' to slot \(slot.zoneIndex)")
+                }
+                if let primaryWindow = layoutManager.state(forScreenID: activeScreenID).slots[slot.zoneIndex].primaryWindow {
+                    raiseWindowViaAccessibility(primaryWindow)
                 }
             }
-            pendingGroups.removeAll()
-            debugLog("AppState"," Cleared pendingGroups after commit")
         }
         
         enterManualKeepingLayout(on: activeScreen)
@@ -527,11 +615,13 @@ extension AppState {
         var config = spaceConfigurations[currentSpaceID] ?? .default
         config.templateID = template.id
         spaceConfigurations[currentSpaceID] = config
-        SpaceConfigurationStorage.save(spaceConfigurations)
+        if startsServices {
+            SpaceConfigurationStorage.save(spaceConfigurations)
+        }
         debugLog("AppState"," Updated space config with templateID=\(template.id)")
         
-        // Capture window IDs before reset clears assignedWindows
-        let assignedWindowIDs = Set(assignedWindows.map { $0.windowID })
+        // Capture ALL selected window IDs (primaries + grouped) before reset clears overlaySelection
+        let assignedWindowIDs = plan.allWindowIDs
         
         // Save ALL visible window IDs at layout apply time
         // Windows that existed but weren't assigned should NOT be auto-grouped later
@@ -565,17 +655,13 @@ extension AppState {
         }
     }
     
-    private func minimizeNonAssignedWindows() {
-        let assignedWindowIDs = Set(assignedWindows.map { $0.windowID })
-        
-        for window in windows {
-            if !assignedWindowIDs.contains(window.windowID) {
-                let success = accessibilityService.minimizeWindow(window)
-                if success {
-                    logger.debug("Minimized window '\(window.title, privacy: .public)'")
-                } else {
-                    logger.warning("Failed to minimize window '\(window.title, privacy: .public)'")
-                }
+    private func minimizeNonAssignedWindows(_ targets: [WindowInfo]) {
+        for window in targets {
+            let success = accessibilityService.minimizeWindow(window)
+            if success {
+                logger.debug("Minimized window '\(window.title, privacy: .public)'")
+            } else {
+                logger.warning("Failed to minimize window '\(window.title, privacy: .public)'")
             }
         }
     }
@@ -593,9 +679,8 @@ extension AppState {
     
     func reset() {
         selectedTemplate = nil
-        assignedWindows = []
-        currentZoneIndex = 0
-        pendingGroups = [:]
+        overlaySelection.reset()
+        syncOverlaySelectionState(for: nil)
     }
 
     // MARK: - Gap Settings Methods
