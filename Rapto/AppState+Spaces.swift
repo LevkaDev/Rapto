@@ -183,8 +183,12 @@ extension AppState {
         let isNewDisplay = oldSpaceID.isEmpty
         let modeChanged = !isNewDisplay && screenConfig.mode != oldScreenConfig.mode
         
-        if modeChanged {
-            debugLog("AppState", " Display \(displayID): Mode changed from \(oldScreenConfig.mode.displayName) to \(screenConfig.mode.displayName)")
+        // An imported desktop may have no matching history. Take the startup path
+        // so it can also restore a kept Manual layout or apply the imported choice.
+        let needsImportedLayout = screenConfig.mode == .manualAssignment
+            && layoutManager.importedManualTemplateID(forSpaceID: newSpaceID, screenID: screenID) != nil
+        if modeChanged || needsImportedLayout {
+            debugLog("AppState", " Display \(displayID): Applying \(screenConfig.mode.displayName) on desktop \(newSpaceID)")
             handleModeChange(to: screenConfig.mode, for: screen, inheritAutoTilingLayout: false)
         } else if isNewDisplay {
             debugLog("AppState", " Display \(displayID): New display detected, mode=\(screenConfig.mode.displayName) - starting services without clearing layout")

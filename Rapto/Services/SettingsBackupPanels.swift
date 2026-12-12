@@ -138,6 +138,7 @@ enum SettingsBackupPanels {
             source,
             "Your settings, shortcuts, layouts and workspaces will be replaced with the ones in this file. "
                 + "Rapto keeps a copy of the current ones and restarts.",
+            "Window positions stay on this Mac. Rapto reuses them when the saved and imported Manual layouts match.",
             "If this file comes from another Mac, choose a layout for each desktop after the restart."
         ].filter { !$0.isEmpty }.joined(separator: "\n\n")
         alert.addButton(withTitle: "Import and Restart")

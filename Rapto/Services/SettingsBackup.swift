@@ -228,6 +228,20 @@ enum SettingsBackup {
                 defaults.removeObject(forKey: key)
             }
         }
+        // Resolve desktop keys only after the restart has migrated old display IDs.
+        // The outgoing process can still save a layout while the CLI sends its reply.
+        defaults.set([String: String](), forKey: pendingManualLayoutsKey)
+    }
+
+    /// Local restore state, never part of a backup. An empty map means a fresh import.
+    static let pendingManualLayoutsKey = "pendingManualLayoutImports_v1"
+
+    static func storePendingManualLayouts(_ pending: [String: String], in defaults: UserDefaults) {
+        if pending.isEmpty {
+            defaults.removeObject(forKey: pendingManualLayoutsKey)
+        } else {
+            defaults.set(pending, forKey: pendingManualLayoutsKey)
+        }
     }
 
     // MARK: - Validation

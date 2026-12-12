@@ -102,23 +102,35 @@ enum ScreenIDMigration {
         return ids
     }
 
-    private static func migrateConfigurations(_ mapping: [String: String], rank: (String) -> Int) -> Int {
-        let configurations = ScreenConfigurationStorage.load()
+    static func migrateConfigurations(
+        _ mapping: [String: String], rank: (String) -> Int, defaults: UserDefaults = .standard
+    ) -> Int {
+        let configurations = ScreenConfigurationStorage.load(from: defaults)
+        let pending = defaults.dictionary(forKey: SettingsBackup.pendingManualLayoutsKey) as? [String: String]
+        var migratedImports: [String: String] = [:]
         var result: [String: ScreenConfiguration] = [:]
         var moved = 0
         let ordered = configurations.sorted {
             rank(ConfigurationKey.parse($0.key)?.screenID ?? "") > rank(ConfigurationKey.parse($1.key)?.screenID ?? "")
         }
         for (key, configuration) in ordered {
-            guard let parts = ConfigurationKey.parse(key), let stable = mapping[parts.screenID] else {
-                result[key] = result[key] ?? configuration
-                continue
+            var newKey = key
+            if let parts = ConfigurationKey.parse(key), let stable = mapping[parts.screenID] {
+                newKey = ConfigurationKey.make(spaceID: parts.spaceID, screenID: stable)
+                moved += 1
             }
-            let newKey = ConfigurationKey.make(spaceID: parts.spaceID, screenID: stable)
-            if result[newKey] == nil { result[newKey] = configuration }
-            moved += 1
+            if result[newKey] == nil {
+                result[newKey] = configuration
+                // A disconnected display can get its stable ID several launches after import.
+                migratedImports[newKey] = pending?[key]
+            }
         }
-        if moved > 0 { ScreenConfigurationStorage.save(result) }
+        if moved > 0 {
+            ScreenConfigurationStorage.save(result, to: defaults)
+            if pending?.isEmpty == false {
+                SettingsBackup.storePendingManualLayouts(migratedImports, in: defaults)
+            }
+        }
         return moved
     }
 
