@@ -56,6 +56,11 @@ class ScreenManager {
     
     // MARK: - Gap Settings
     
+    nonisolated struct GapSettings: Equatable, Sendable {
+        let windowGap: CGFloat
+        let screenEdgeGap: CGFloat
+    }
+
     /// Gap between windows (in pixels)
     var windowGap: CGFloat = 0 {
         didSet {
@@ -68,6 +73,10 @@ class ScreenManager {
         didSet {
             logger.info("screenEdgeGap updated to \(self.screenEdgeGap)px")
         }
+    }
+
+    var currentGaps: GapSettings {
+        GapSettings(windowGap: windowGap, screenEdgeGap: screenEdgeGap)
     }
     
     // MARK: - Screen Access Methods
@@ -412,26 +421,38 @@ class ScreenManager {
         convertToCGCoordinates(frame: visibleFrame(for: screen), for: screen)
     }
 
-    /// Where a slot or window frame belongs after the screen's visible area changed from `old` to `new`
-    /// (all in CG coordinates). The frame keeps its share of the screen; gaps keep their size in points.
-    func rescale(_ frame: CGRect, from old: CGRect, to new: CGRect) -> CGRect {
-        guard old != new, old.width > 0, old.height > 0 else { return frame }
-        let halfGap = windowGap / 2
+    /// Where a slot or window frame belongs after the screen's visible area or gap settings changed
+    /// (all in CG coordinates). The frame keeps its share of the screen; border edges use the screen edge gap
+    /// and interior edges use half the window gap.
+    func rescale(
+        _ frame: CGRect,
+        from old: CGRect,
+        to new: CGRect,
+        fromGaps: GapSettings? = nil,
+        toGaps: GapSettings? = nil
+    ) -> CGRect {
+        let oldGaps = fromGaps ?? currentGaps
+        let newGaps = toGaps ?? currentGaps
+        guard (old != new || oldGaps != newGaps), old.width > 0, old.height > 0 else { return frame }
+        let oldHalfGap = oldGaps.windowGap / 2
+        let newHalfGap = newGaps.windowGap / 2
 
         // An edge at the screen border is inset by the screen edge gap, any other by half the window gap.
         // "At the border" is told the way `applyGaps` tells it, so the answer is the same at every resolution.
         func moved(_ value: CGFloat, isMin: Bool, low: CGFloat, length: CGFloat, newLow: CGFloat, newLength: CGFloat) -> CGFloat {
             let sign: CGFloat = isMin ? 1 : -1
-            let share = (value - sign * screenEdgeGap - low) / length
-            let inset = sign * ((isMin ? share < 0.01 : share > 0.99) ? screenEdgeGap : halfGap)
-            return newLow + (value - inset - low) / length * newLength + inset
+            let share = (value - sign * oldGaps.screenEdgeGap - low) / length
+            let isBorder = isMin ? share < 0.01 : share > 0.99
+            let oldInset = sign * (isBorder ? oldGaps.screenEdgeGap : oldHalfGap)
+            let newInset = sign * (isBorder ? newGaps.screenEdgeGap : newHalfGap)
+            return newLow + (value - oldInset - low) / length * newLength + newInset
         }
 
         let minX = moved(frame.minX, isMin: true, low: old.minX, length: old.width, newLow: new.minX, newLength: new.width)
         let maxX = moved(frame.maxX, isMin: false, low: old.minX, length: old.width, newLow: new.minX, newLength: new.width)
         let minY = moved(frame.minY, isMin: true, low: old.minY, length: old.height, newLow: new.minY, newLength: new.height)
         let maxY = moved(frame.maxY, isMin: false, low: old.minY, length: old.height, newLow: new.minY, newLength: new.height)
-        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
     }
 
     /// Converts a frame from Core Graphics/Accessibility coordinates (origin at top-left) to

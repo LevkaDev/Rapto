@@ -74,7 +74,15 @@ nonisolated struct AutoTilingPreferences: Codable, Equatable, Sendable {
     }
     
     // MARK: - Template Selection
-    
+
+    /// Clamps a window count to the active `maxWindows` limit (global or per-screen override).
+    func effectiveWindowCount(for windowCount: Int, maxWindows overrideMaxWindows: Int? = nil) -> Int {
+        guard windowCount > 0 else { return 0 }
+        let rawLimit = overrideMaxWindows ?? maxWindows
+        let limit = min(max(rawLimit, Self.maxWindowsRange.lowerBound), Self.maxWindowsRange.upperBound)
+        return min(windowCount, limit)
+    }
+
     func templateID(for windowCount: Int) -> UUID? {
         switch windowCount {
         case 0:
@@ -99,6 +107,41 @@ nonisolated struct AutoTilingPreferences: Codable, Equatable, Sendable {
             // 9+ windows use the 8-window template
             return templateFor8Windows
         }
+    }
+
+    /// Returns a copy where any window-count entry referencing `deletedID` is reset to the
+    /// built-in default layout for that exact window count.
+    func replacingDeletedTemplate(_ deletedID: UUID, fallback: AutoTilingPreferences = .default) -> AutoTilingPreferences {
+        var updated = self
+        for count in 1...Self.maxWindowsRange.upperBound {
+            if let currentID = updated.templateID(for: count),
+               PredefinedTemplates.canonicalID(for: currentID) == deletedID {
+                updated.setTemplateID(fallback.templateID(for: count), for: count)
+            }
+        }
+        return updated
+    }
+
+    /// Returns a copy where any missing or deleted template reference is replaced with the
+    /// built-in default layout for that exact window count.
+    func replacingMissingTemplates(
+        validTemplateIDs: Set<UUID>,
+        fallback: AutoTilingPreferences = .default
+    ) -> AutoTilingPreferences {
+        var updated = self
+        for count in 1...Self.maxWindowsRange.upperBound {
+            if let currentID = updated.templateID(for: count) {
+                let canonical = PredefinedTemplates.canonicalID(for: currentID)
+                if !validTemplateIDs.contains(canonical) {
+                    updated.setTemplateID(fallback.templateID(for: count), for: count)
+                } else if canonical != currentID {
+                    updated.setTemplateID(canonical, for: count)
+                }
+            } else {
+                updated.setTemplateID(fallback.templateID(for: count), for: count)
+            }
+        }
+        return updated
     }
     
     mutating func setTemplateID(_ templateID: UUID?, for windowCount: Int) {

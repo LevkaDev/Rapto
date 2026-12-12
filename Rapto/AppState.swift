@@ -279,9 +279,11 @@ class AppState: ObservableObject {
     
     @Published var autoTilingPreferences: AutoTilingPreferences = .default {
         didSet {
-            AutoTilingPreferencesStorage.save(autoTilingPreferences)
+            if startsServices {
+                AutoTilingPreferencesStorage.save(autoTilingPreferences)
+            }
             autoTilingService?.preferences = autoTilingPreferences
-            if currentMode == .autoTiling {
+            if currentMode == .autoTiling || autoTilingService?.isActive == true {
                 autoTilingService?.redistributeNow()
             }
         }
@@ -508,6 +510,7 @@ class AppState: ObservableObject {
     /// Default template ID for new Spaces in Manual mode
     @Published var defaultTemplateForNewSpaces: UUID? = nil {
         didSet {
+            guard startsServices else { return }
             if let uuid = defaultTemplateForNewSpaces {
                 UserDefaults.standard.set(uuid.uuidString, forKey: "defaultTemplateForNewSpaces")
             } else {
@@ -1516,9 +1519,11 @@ class AppState: ObservableObject {
         loadFocusModeDoubleTapModifier()
         loadFloatingDoubleTapSettings()
         
+        let validTemplateIDs = Set(allTemplates.map(\.id))
         let dominantProfile = DisplayProfile.dominant(for: screenManager.allScreens())
         AutoTilingPreferencesStorage.settleUnsaved(in: defaults, for: dominantProfile)
         autoTilingPreferences = AutoTilingPreferencesStorage.load(from: defaults)
+            .replacingMissingTemplates(validTemplateIDs: validTemplateIDs)
         autoTilingService?.preferences = autoTilingPreferences
         autoTilingService?.allTemplates = allTemplates
         logger.info("Loaded auto-tiling preferences: maxWindows=\(self.autoTilingPreferences.maxWindows)")
@@ -1530,7 +1535,8 @@ class AppState: ObservableObject {
         
         if let savedTemplateString = defaults.string(forKey: "defaultTemplateForNewSpaces"),
            let savedTemplateID = UUID(uuidString: savedTemplateString) {
-            defaultTemplateForNewSpaces = PredefinedTemplates.canonicalID(for: savedTemplateID)
+            let canonical = PredefinedTemplates.canonicalID(for: savedTemplateID)
+            defaultTemplateForNewSpaces = validTemplateIDs.contains(canonical) ? canonical : nil
         }
         
         if defaults.object(forKey: "enableFileLogging") != nil {
