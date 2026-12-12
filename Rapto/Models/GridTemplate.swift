@@ -19,4 +19,8 @@ nonisolated struct GridTemplate: Identifiable, Codable, Equatable {
         self.icon = icon
         self.zones = zones
     }
+
+    nonisolated var hasValidZones: Bool {
+        !zones.isEmpty && zones.allSatisfy(\.hasValidRelativeFrame)
+    }
 }
