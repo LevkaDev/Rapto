@@ -131,4 +131,83 @@ struct WindowUsageTrackerTests {
         // Display 2 window still keeps its score
         #expect(ranker.score(for: display2A, at: 25) > 0.9)
     }
+
+    @Test("Clearing isSuppressed re-attaches focused-window AX observer to the active app switched during Window Flow")
+    @MainActor
+    func unsuppressingRestoresFocusedWindowObserverToActiveApp() {
+        let spaceBar = SpaceBarController()
+        let tracker = WindowUsageTracker(spaceBar: spaceBar)
+        var currentPID: pid_t = 4001
+        var attachedPIDs: [pid_t] = []
+
+        tracker.frontmostAppPIDProvider = { currentPID }
+        tracker.attachAXObserverHandler = { pid in
+            attachedPIDs.append(pid)
+            return true
+        }
+
+        tracker.start()
+        defer { tracker.stop() }
+        #expect(tracker.axObservedPID == 4001)
+        #expect(attachedPIDs == [4001])
+
+        // Window Flow opens -> suppresses tracking; user selects App B (4002) while suppressed
+        tracker.isSuppressed = true
+        currentPID = 4002
+        tracker.simulateApplicationActivatedForTesting(pid: 4002)
+        #expect(tracker.axObservedPID == 4001)
+
+        // Window Flow closes -> unsuppresses tracking; observer must immediately move to App B (4002)
+        tracker.isSuppressed = false
+        #expect(tracker.axObservedPID == 4002)
+        #expect(attachedPIDs == [4001, 4002])
+
+        // Switching documents inside App B after unsuppressing is observed and recorded in history
+        var focusedWindowID: CGWindowID = 7001
+        spaceBar.frontmostPIDProvider = { currentPID }
+        spaceBar.focusedWindowIDProvider = { _ in focusedWindowID }
+        tracker.recordExplicitSelection(7001)
+        focusedWindowID = 7002
+        tracker.simulateFocusedWindowNotificationForTesting()
+
+        let doc1 = WindowSwitcherEntry(
+            window: SpaceBarWindowRef(windowID: 7001, pid: 4002, title: "Doc 1", ownerName: "Pages"),
+            appName: "Pages",
+            spaceID: 1,
+            displayID: "display-1",
+            desktopNumber: 1,
+            isFullScreen: false,
+            isOnCurrentDesktop: true,
+            displayName: nil,
+            resolvedTitle: nil
+        )
+        let doc2 = WindowSwitcherEntry(
+            window: SpaceBarWindowRef(windowID: 7002, pid: 4002, title: "Doc 2", ownerName: "Pages"),
+            appName: "Pages",
+            spaceID: 1,
+            displayID: "display-1",
+            desktopNumber: 1,
+            isFullScreen: false,
+            isOnCurrentDesktop: true,
+            displayName: nil,
+            resolvedTitle: nil
+        )
+        let ordered = tracker.order([doc1, doc2], allOpenWindowIDs: [7001, 7002], currentWindowID: 7002)
+        #expect(ordered.map(\.id) == [7002, 7001])
+
+        // If Rapto itself is momentarily frontmost at unsuppress, detach instead of observing self
+        tracker.isSuppressed = true
+        currentPID = ProcessInfo.processInfo.processIdentifier
+        tracker.isSuppressed = false
+        #expect(tracker.axObservedPID == 0)
+
+        // When tracker is not started, toggling isSuppressed never attaches an observer
+        tracker.stop()
+        attachedPIDs.removeAll()
+        currentPID = 4003
+        tracker.isSuppressed = true
+        tracker.isSuppressed = false
+        #expect(tracker.axObservedPID == 0)
+        #expect(attachedPIDs.isEmpty)
+    }
 }

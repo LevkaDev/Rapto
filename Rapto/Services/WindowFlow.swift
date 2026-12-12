@@ -227,6 +227,34 @@ nonisolated enum WindowFlowNameFormat {
     }
 }
 
+/// Resolves initial and refreshed Window Flow titles so tab/document changes
+/// never stay stuck on stale cached titles.
+nonisolated enum WindowFlowTitleResolution {
+    static func initialTitle(
+        lacksListedTitle: Bool,
+        appName: String,
+        scWindowTitle: String?,
+        cachedTitle: String?
+    ) -> (title: String?, fromFreshSCWindow: Bool) {
+        guard lacksListedTitle else { return (nil, false) }
+        if let scTitle = scWindowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !scTitle.isEmpty,
+           scTitle != appName {
+            return (scTitle, true)
+        }
+        if let cached = cachedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cached.isEmpty {
+            return (cached, false)
+        }
+        return (nil, false)
+    }
+
+    @MainActor
+    static func entriesNeedingAccessibilityRefresh(from entries: [WindowSwitcherEntry]) -> [WindowSwitcherEntry] {
+        entries.filter(\.lacksListedTitle)
+    }
+}
+
 // MARK: - Item
 
 private struct WindowFlowItem {
@@ -623,15 +651,20 @@ final class WindowFlowController {
 
         let iconPixels: CGFloat = hasLivePreviews ? 128 : 512
         var icons: [pid_t: CGImage] = [:]
+        var freshSCTitles: [CGWindowID: String] = [:]
         let items: [WindowFlowItem] = ordered.map { rawEntry in
             var entry = rawEntry
-            // Prefer cached Accessibility title or ScreenCaptureKit's own window title when CGWindowList lacked one
-            if entry.lacksListedTitle {
-                if let cachedTitle = titleCache[entry.id], !cachedTitle.isEmpty {
-                    entry.resolvedTitle = cachedTitle
-                } else if let scTitle = shareable[entry.id]?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !scTitle.isEmpty, scTitle != entry.appName {
-                    entry.resolvedTitle = scTitle
+            // Prefer fresh ScreenCaptureKit title over cached title when CGWindowList lacked one
+            let initialTitle = WindowFlowTitleResolution.initialTitle(
+                lacksListedTitle: entry.lacksListedTitle,
+                appName: entry.appName,
+                scWindowTitle: shareable[entry.id]?.title,
+                cachedTitle: titleCache[entry.id]
+            )
+            if let title = initialTitle.title {
+                entry.resolvedTitle = title
+                if initialTitle.fromFreshSCWindow {
+                    freshSCTitles[entry.id] = title
                 }
             }
             let cgFrame = bounds[entry.id]
@@ -658,7 +691,9 @@ final class WindowFlowController {
         let openIDs = Set(items.map(\.id))
         thumbnails = thumbnails.filter { openIDs.contains($0.key) }
         thumbnailAccessedAt = thumbnailAccessedAt.filter { openIDs.contains($0.key) }
-        titleCache = titleCache.filter { openIDs.contains($0.key) }
+        titleCache = titleCache
+            .filter { openIDs.contains($0.key) }
+            .merging(freshSCTitles) { _, new in new }
 
         var heroImage: CGImage?
         var screenShot: CGImage?
@@ -861,8 +896,9 @@ final class WindowFlowController {
         }
         debugLog("WindowFlow", "Opened \(hasLivePreviews ? "live" : "icon overlay") with \(items.count) windows in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
 
-        // Resolve any missing window titles through Accessibility in parallel
-        let untitled = items.map(\.entry).filter { $0.lacksListedTitle && $0.resolvedTitle == nil }
+        // Refresh all windows that lack a CGWindowList title through Accessibility in parallel
+        // (matching WindowSwitcher) so tab/document changes update cached titles on every open.
+        let untitled = WindowFlowTitleResolution.entriesNeedingAccessibilityRefresh(from: items.map(\.entry))
         if !untitled.isEmpty {
             let windowsByPID = Dictionary(grouping: untitled, by: \.window.pid).mapValues { Set($0.map(\.id)) }
             Task { [weak self, weak view] in
@@ -871,6 +907,7 @@ final class WindowFlowController {
                 }.value
                 guard !resolved.isEmpty, let self else { return }
                 self.titleCache.merge(resolved) { _, new in new }
+                guard self.openGeneration == generation, self.stripView === view else { return }
                 view?.applyResolvedTitles(resolved)
             }
         }
@@ -1929,7 +1966,9 @@ final class WindowFlowView: NSView {
     func applyResolvedTitles(_ resolved: [CGWindowID: String]) {
         var activeChanged = false
         for (index, card) in cards.enumerated() {
-            guard let title = resolved[card.item.id], !title.isEmpty else { continue }
+            guard let title = resolved[card.item.id],
+                  !title.isEmpty,
+                  title != card.item.entry.resolvedTitle else { continue }
             card.item.entry.resolvedTitle = title
             card.updateCardLabel()
             if index == shownTitleIndex { activeChanged = true }
