@@ -30,13 +30,13 @@ class WindowResizeService: ObservableObject {
     
     private var slotFramesOnMouseDown: [Int: CGRect] = [:]
     
-    /// Snapshot of window frame at mouse down (to detect actual resize)
-    private var windowFrameOnMouseDown: CGRect?
+    /// Each possible target keeps its own mouse-down frame. Group members can differ by a few points.
+    private var resizeTarget: WindowInfo?
+    private var alternateTargets: [WindowInfo] = []
+    private var resizeContext: (spaceID: String?, templateID: UUID?, slotID: UUID)?
     
     private var resizingSlotIndex: Int?
     
-    private var resizingWindowID: CGWindowID?
-
     /// That window's AX element, found by its exact frame on mouse down. A later lookup can land on
     /// another window of the app once this one is closed (Finder matches its desktop by empty title).
     private var resizingAXWindow: AXUIElement?
@@ -53,10 +53,8 @@ class WindowResizeService: ObservableObject {
     
     /// Pointer location at mouse down; nil once the drag is known not to be a resize
     private var mouseDownLocation: CGPoint?
+    private var groupSizeRetryDeadline: CFTimeInterval?
     
-    /// Window in front in each slot at mouse down
-    private var frontWindows: [Int: WindowInfo] = [:]
-
     /// Windows of each slot at mouse down, front window first
     private var slotWindows: [Int: [WindowInfo]] = [:]
 
@@ -88,6 +86,9 @@ class WindowResizeService: ObservableObject {
     
     /// Minimum size change to trigger adjacent resize (pixels)
     private let minimumSizeChange: CGFloat = 8
+
+    /// macOS also accepts a press just outside a window's edge.
+    private let resizeHandleWidth: CGFloat = 6
 
     /// How often the dragged window's frame is checked while neighbours follow it (seconds)
     private let liveFollowInterval: TimeInterval = 1.0 / 120
@@ -159,17 +160,19 @@ class WindowResizeService: ObservableObject {
     /// The two mouse-up observers can run in either order. If a drop acts first, its own
     /// resize must not change the source slot or push that slot's neighbours.
     func ignoreDropResize(of windowID: CGWindowID) {
-        guard resizingWindowID == windowID, !resizeInProgress else { return }
+        guard !resizeInProgress,
+              resizeTarget?.windowID == windowID || alternateTargets.contains(where: { $0.windowID == windowID }) else { return }
         resetResizeState()
     }
     
     // MARK: - Event Monitoring
     
     private func setupEventMonitors() {
-        mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+        mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+            let pointer = event.cgEvent?.location
             Task { @MainActor in
-                guard !SpaceBarController.isDrivingMouse else { return }
-                self?.captureStateOnMouseDown()
+                guard let self, self.isActive, !SpaceBarController.isDrivingMouse else { return }
+                self.captureStateOnMouseDown(eventLocation: pointer)
             }
         }
         
@@ -207,42 +210,37 @@ class WindowResizeService: ObservableObject {
     
     // MARK: - Resize Detection
     
-    private func captureStateOnMouseDown() {
+    private func captureStateOnMouseDown(eventLocation: CGPoint?) {
+        guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.bundleIdentifier != Bundle.main.bundleIdentifier || TourSandboxWindows.hasActiveWindows,
+              let screenManager else {
+            resetResizeState()
+            return
+        }
+        let pointer = eventLocation ?? screenManager.convertToCGCoordinates(frame: CGRect(origin: NSEvent.mouseLocation, size: .zero)).origin
+        captureStateOnMouseDown(at: pointer, frontPID: frontApp.processIdentifier)
+    }
+
+    func captureStateOnMouseDown(at pointer: CGPoint, frontPID: pid_t) {
         resetResizeState()
-        
-        guard let layoutManager = layoutManager,
-              let screenManager = screenManager else {
-            debugLog("WindowResizeService"," Mouse down - no layout manager")
-            return
-        }
-        
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            return
-        }
-        
-        if frontApp.bundleIdentifier == Bundle.main.bundleIdentifier && !TourSandboxWindows.hasActiveWindows { return }
-        
+        guard let layoutManager, let screenManager else { return }
         let windows = windowManager.enumerateWindows()
-        let frontWindows = windows.filter { $0.ownerPID == frontApp.processIdentifier }
 
         // Right after a desktop switch the app of the previous desktop is still frontmost, while the
         // pointer is on a window of this one. The edge a resize starts from is just outside the window.
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let mouse = NSEvent.mouseLocation
-        let pointer = CGPoint(x: mouse.x, y: primaryHeight - mouse.y)
         let underPointer = windows.first { $0.frame.contains(pointer) }
-            ?? windows.first { $0.frame.insetBy(dx: -6, dy: -6).contains(pointer) }
+            ?? windows.first { $0.frame.insetBy(dx: -resizeHandleWidth, dy: -resizeHandleWidth).contains(pointer) }
 
-        guard let frontWindow = underPointer ?? frontWindows.first else {
+        guard let hit = underPointer ?? windows.first(where: { $0.ownerPID == frontPID }) else {
             debugLog("WindowResizeService"," Mouse down - no front window")
             return
         }
-        if isWindowLocked?(frontWindow.windowID) == true {
-            debugLog("WindowResizeService"," Mouse down - '\(frontWindow.title)' is locked")
+        if isWindowLocked?(hit.windowID) == true {
+            debugLog("WindowResizeService"," Mouse down - window \(hit.windowID) is locked")
             return
         }
         
-        let windowScreen = screenManager.screen(for: frontWindow)
+        let windowScreen = screenManager.screen(for: hit)
         let screenID = screenManager.identifier(for: windowScreen)
         
         let screenState = layoutManager.state(forScreenID: screenID)
@@ -251,57 +249,91 @@ class WindowResizeService: ObservableObject {
             return
         }
         
-        guard let slotIndex = screenState.slotIndex(for: frontWindow.windowID) else {
+        guard let slotIndex = screenState.slotIndex(for: hit.windowID) else {
             debugLog("WindowResizeService"," Mouse down - not on managed window")
             return
         }
         
-        resizingScreenID = screenID
-        
         for (index, slot) in screenState.slots.enumerated() {
             slotFramesOnMouseDown[index] = slot.frame
             let slotIDs = Set(slot.windows.map(\.windowID))
-            let inFrontOrder = windows.filter { slotIDs.contains($0.windowID) }
-            self.frontWindows[index] = inFrontOrder.first
-            slotWindows[index] = inFrontOrder
+            slotWindows[index] = windows.filter { slotIDs.contains($0.windowID) }
         }
-        
-        windowFrameOnMouseDown = frontWindow.frame
-        
+
+        // An exact hit identifies the slot, not necessarily the window. A background window can
+        // extend under the front window's resize handle. Only consider edges in this same group.
+        var target = hit
+        if let group = slotWindows[slotIndex], group.count > 1 {
+            let nearby = group.filter { $0.frame.insetBy(dx: -resizeHandleWidth, dy: -resizeHandleWidth).contains(pointer) }
+            func onEdge(_ window: WindowInfo) -> Bool {
+                !window.frame.insetBy(dx: resizeHandleWidth, dy: resizeHandleWidth).contains(pointer)
+            }
+            if let first = nearby.first, onEdge(first) {
+                guard isWindowLocked?(first.windowID) != true else { return }
+                target = first
+                alternateTargets = nearby.dropFirst().filter { onEdge($0) }
+            }
+        }
+        resizingScreenID = screenID
+        resizeContext = (screenState.spaceID, screenState.template?.id, screenState.slots[slotIndex].id)
         resizingSlotIndex = slotIndex
-        resizingWindowID = frontWindow.windowID
-        resizingAXWindow = accessibilityService.getAXWindow(for: frontWindow, overrideFrame: frontWindow.frame)
-        resizeInProgress = false
-        mouseDownLocation = NSEvent.mouseLocation
-        
-        debugLog("WindowResizeService"," Captured slot \(slotIndex) '\(frontWindow.title)' frame=\(Int(frontWindow.frame.width))x\(Int(frontWindow.frame.height))")
+        track(target, currentFrame: target.frame, slotIndex: slotIndex)
+        mouseDownLocation = screenManager.convertFromCGCoordinates(frame: CGRect(origin: pointer, size: .zero)).origin
+        debugLog("WindowResizeService"," Captured slot \(slotIndex) window=\(target.windowID) hit=\(hit.windowID) alternatives=\(alternateTargets.count)")
         onManagedWindowMouseDown?()
     }
-    
-    private func checkForResizeDuringDrag() {
-        guard let windowID = resizingWindowID,
-              let originalWindowFrame = windowFrameOnMouseDown else {
-            return
+
+    private func track(_ window: WindowInfo, currentFrame: CGRect, slotIndex: Int) {
+        resizeTarget = window
+        resizingAXWindow = accessibilityService.getAXWindow(for: window, overrideFrame: currentFrame)
+        // Only change the live drag order. The layout's group order belongs to window cycling.
+        if var members = slotWindows[slotIndex],
+           let index = members.firstIndex(where: { $0.windowID == window.windowID }), index != 0 {
+            members.remove(at: index)
+            members.insert(window, at: 0)
+            slotWindows[slotIndex] = members
         }
+    }
+
+    private func sizeChanged(from original: CGRect, to current: CGRect) -> Bool {
+        abs(current.width - original.width) > minimumSizeChange || abs(current.height - original.height) > minimumSizeChange
+    }
+
+    /// Until the first resize, let the actual size change settle an ambiguous hit. Once following
+    /// starts, Rapto itself resizes hidden members and they must never take over the drag.
+    private func resolveTarget(frameOf: (WindowInfo) -> CGRect?) -> (WindowInfo, CGRect)? {
+        guard let target = resizeTarget, let screenID = resizingScreenID, let index = resizingSlotIndex,
+              let context = resizeContext, let state = layoutManager?.state(forScreenID: screenID),
+              state.spaceID == context.spaceID, state.template?.id == context.templateID,
+              let slot = state.slot(at: index), slot.id == context.slotID,
+              slot.contains(windowID: target.windowID), isWindowLocked?(target.windowID) != true,
+              let frame = frameOf(target) else { return nil }
+        if !resizeInProgress && !sizeChanged(from: target.frame, to: frame) {
+            for other in alternateTargets {
+                guard slot.contains(windowID: other.windowID), isWindowLocked?(other.windowID) != true,
+                      let current = frameOf(other), sizeChanged(from: other.frame, to: current) else { continue }
+                debugLog("WindowResizeService", " Resize on slot \(index) changed target \(target.windowID) -> \(other.windowID)")
+                track(other, currentFrame: current, slotIndex: index)
+                return (other, current)
+            }
+        }
+        return (target, frame)
+    }
+
+    func checkForResizeDuringDrag(
+        pastGiveUpDistance: @MainActor (CGPoint) -> Bool = WindowManager.pointerMovedPastGiveUpDistance(from:)
+    ) {
         // Once a resize is known, the timer follows it
-        if resizeInProgress { return }
-        guard let mouseDown = mouseDownLocation, resizingSlotIndex != nil else { return }
-        
-        // Runs on every drag event, so read only this window
-        guard let currentFrame = windowManager.frame(of: windowID) else { return }
-        
-        // Compare current window frame with WINDOW frame on mouse down
-        // This correctly detects resize even after previous resize operations
-        func sizeChanged(_ frame: CGRect) -> Bool {
-            abs(frame.width - originalWindowFrame.width) > minimumSizeChange
-                || abs(frame.height - originalWindowFrame.height) > minimumSizeChange
-        }
-        var resized = sizeChanged(currentFrame)
-        let givingUp = !resized && WindowManager.pointerMovedPastGiveUpDistance(from: mouseDown)
+        guard !resizeInProgress, let mouseDown = mouseDownLocation,
+              let (target, currentFrame) = resolveTarget(frameOf: { windowManager.frame(of: $0.windowID) }) else { return }
+        let originalWindowFrame = target.frame
+        var resized = sizeChanged(from: originalWindowFrame, to: currentFrame)
+        let givingUp = !resized && pastGiveUpDistance(mouseDown)
         // On a quick drag the window list still has the old size when the pointer is past the give-up
         // distance; the app already knows the new one
-        if givingUp, let element = resizingAXWindow, let axFrame = accessibilityService.getWindowFrame(axWindow: element) {
-            resized = sizeChanged(axFrame)
+        if givingUp, groupSizeRetryDeadline == nil, let element = resizingAXWindow,
+           let axFrame = accessibilityService.getWindowFrame(axWindow: element) {
+            resized = sizeChanged(from: originalWindowFrame, to: axFrame)
         }
 
         if resized {
@@ -309,9 +341,17 @@ class WindowResizeService: ObservableObject {
             ResizeEchoGate.shared.isClosed = true
             debugLog("WindowResizeService"," Resize detected: \(Int(originalWindowFrame.width))x\(Int(originalWindowFrame.height)) -> \(Int(currentFrame.width))x\(Int(currentFrame.height))")
             onResizeStarted?()
-            followResizeLive(windowID: windowID)
+            followResizeLive(windowID: target.windowID)
             startLiveFollowTimer()
         } else if givingUp {
+            // AX only describes the first candidate. Give the other members a few frames to
+            // report a fast resize through CG without making AX calls for the whole group.
+            if !alternateTargets.isEmpty {
+                let now = CACurrentMediaTime()
+                let deadline = groupSizeRetryDeadline ?? (now + 0.050)
+                groupSizeRetryDeadline = deadline
+                if now < deadline { return }
+            }
             // Not a resize (moving the window or selecting text); mouse up still checks
             mouseDownLocation = nil
         }
@@ -324,7 +364,7 @@ class WindowResizeService: ObservableObject {
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 // After the button is released the mouse-up handler places everything
-                guard let self, self.resizeInProgress, let windowID = self.resizingWindowID,
+                guard let self, self.resizeInProgress, let windowID = self.resizeTarget?.windowID,
                       NSEvent.pressedMouseButtons & 1 == 1 else { return }
                 self.followResizeLive(windowID: windowID)
             }
@@ -333,27 +373,30 @@ class WindowResizeService: ObservableObject {
         liveFollowTimer = timer
     }
 
-    private func checkForResizeAndAdjust() {
+    func checkForResizeAndAdjust() {
         // The final frames are placed below; a tick in between would race with them
         liveFollowTimer?.cancel()
         liveFollowTimer = nil
 
         guard let slotIndex = resizingSlotIndex,
-              let originalSlotFrame = slotFramesOnMouseDown[slotIndex],
-              let originalWindowFrame = windowFrameOnMouseDown,
-              let windowID = resizingWindowID else {
+              let originalSlotFrame = slotFramesOnMouseDown[slotIndex] else {
             debugLog("WindowResizeService"," Mouse up - no tracked resize (slot=\(resizingSlotIndex as Any), frames=\(slotFramesOnMouseDown.count))")
             resetResizeState()
             return
         }
         
         let windows = windowManager.enumerateWindows()
-        guard let currentWindow = windows.first(where: { $0.windowID == windowID }) else {
+        guard let (target, currentFrame) = resolveTarget(frameOf: { candidate in
+            windows.first { $0.windowID == candidate.windowID && $0.ownerPID == candidate.ownerPID }?.frame
+        }) else {
             debugLog("WindowResizeService"," Mouse up - window not found")
             resetResizeState()
             return
         }
         
+        let windowID = target.windowID
+        let originalWindowFrame = target.frame
+        let currentWindow = target.with(frame: currentFrame)
         let newSlotFrame: CGRect
         if let element = resizingAXWindow {
             // The element stops answering once the window is closed, e.g. by its close button
@@ -394,7 +437,7 @@ class WindowResizeService: ObservableObject {
         let positionChange = hypot(newSlotFrame.origin.x - originalWindowFrame.origin.x,
                                    newSlotFrame.origin.y - originalWindowFrame.origin.y)
         
-        let isResize = (widthChange > minimumSizeChange || heightChange > minimumSizeChange)
+        let isResize = sizeChanged(from: originalWindowFrame, to: newSlotFrame)
         let isPureMove = widthChange < minimumSizeChange && heightChange < minimumSizeChange && positionChange > 20
         
         debugLog("WindowResizeService"," Mouse up - slot \(slotIndex): resize=\(isResize), move=\(isPureMove), dW=\(Int(widthChange)), dH=\(Int(heightChange))")
@@ -839,17 +882,18 @@ class WindowResizeService: ObservableObject {
             }
         }
         mouseDownLocation = nil
+        groupSizeRetryDeadline = nil
         slotFramesOnMouseDown.removeAll()
-        windowFrameOnMouseDown = nil
+        resizeTarget = nil
+        alternateTargets.removeAll()
+        resizeContext = nil
         resizingSlotIndex = nil
-        resizingWindowID = nil
         resizingAXWindow = nil
         resizingScreenID = nil
         resizeInProgress = false
         liveFollowTimer?.cancel()
         liveFollowTimer = nil
         lastFollowedFrame = nil
-        frontWindows.removeAll()
         slotWindows.removeAll()
         axElements.removeAll()
         liveFrames.removeAll()

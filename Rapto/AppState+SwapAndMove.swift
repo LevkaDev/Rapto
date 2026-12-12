@@ -275,6 +275,8 @@ extension AppState {
         
         windowResizeService?.isWindowLocked = { [weak self] windowID in
             self?.focusModeService?.isFocusedWindow(windowID) == true
+                || self?.focusModeService?.hasPendingReturn(windowID: windowID) == true
+                || self?.isWindowFloatingOrPendingReturn(windowID: windowID) == true
         }
 
         windowResizeService?.onResizeStarted = { [weak self] in

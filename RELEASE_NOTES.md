@@ -17,6 +17,7 @@
 - Closing a Workspace no longer offers to close unrelated windows of the same app when its original windows were minimized or already closed, shows window names before closing, and lets you pick which windows to close for workspaces saved before a restart.
 - The `rapto` command no longer sends a slow or interrupted command to another running copy of Rapto, and malformed `rapto://` links are rejected instead of acting on the active window.
 - Changing window or screen edge gaps now updates Auto Tiling windows right away while keeping manually resized proportions intact.
+- Dragging the edge of a grouped window now resizes the neighboring slots even if a window behind it sticks out slightly.
 - Auto Tiling now keeps respecting your maximum window limit after closing a window, and deleting a custom layout automatically falls back to a built-in layout instead of leaving broken selections behind.
 - Opening a Workspace now stops cleanly if you switch to another desktop, pause Rapto, change that desktop's mode, or open a different Workspace, so windows on another desktop are never rearranged.
 - Switching desktops while opening a Workspace or reordering desktops no longer misses the transition or delays restoring the new desktop's layout.
