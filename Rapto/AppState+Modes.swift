@@ -1131,6 +1131,19 @@ extension AppState {
         return true
     }
 
+    /// Settings backups carry the desktop's choice, not its local window positions.
+    func recordLayoutChoice(_ template: GridTemplate, spaceID: String, screenID: String, enterManual: Bool = false) {
+        var config = configuration(forSpaceID: spaceID, screenID: screenID)
+        if enterManual { config.mode = .manualAssignment }
+        config.templateID = template.id
+        let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
+        guard screenConfigurations[key] != config else { return }
+        screenConfigurations[key] = config
+        if startsServices || layoutManager.storageDefaults !== UserDefaults.standard {
+            ScreenConfigurationStorage.save(screenConfigurations, to: layoutManager.storageDefaults)
+        }
+    }
+
     func handleModeChange(to mode: TilingMode, for screen: NSScreen, inheritAutoTilingLayout: Bool = true) {
         guard !isPaused else {
             debugLog("AppState", " Skipping handleModeChange while paused")
@@ -1200,6 +1213,7 @@ extension AppState {
                 debugLog("AppState", " Inheriting Auto-tiling layout: \(template.name) with \(autoState.slots.count) slots")
                 layoutManager.removeManualLayout(forSpaceID: currentSpaceID, screenID: screenID)
                 layoutManager.setLayoutWithSlots(template: template, slots: autoState.slots, forScreenID: screenID, spaceID: currentSpaceID)
+                recordLayoutChoice(template, spaceID: currentSpaceID, screenID: screenID, enterManual: true)
                 layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
                 
                 let managedWindows = layoutManager.state(forScreenID: screenID).allWindows

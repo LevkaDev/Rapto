@@ -196,12 +196,12 @@ class AppState: ObservableObject {
         guard !isPaused else { return }
         let screenID = screenManager.identifier(for: screen)
         let screenSpaceID = spaceID(for: screen)
-        var config = ScreenConfigurationStorage.configuration(forSpaceID: screenSpaceID, screenID: screenID, in: screenConfigurations)
-        guard config.mode != .manualAssignment else { return }
-        let previous = config.mode
+        let previous = mode(for: screen)
+        let layout = layoutManager.state(forScreenID: screenID)
+        guard layout.belongsTo(spaceID: screenSpaceID), let template = layout.template else { return }
+        recordLayoutChoice(template, spaceID: screenSpaceID, screenID: screenID, enterManual: true)
+        guard previous != .manualAssignment else { return }
         dragSnapService?.stop(forScreenID: screenID)
-        config.mode = .manualAssignment
-        ScreenConfigurationStorage.setConfiguration(config, forSpaceID: screenSpaceID, screenID: screenID, in: &screenConfigurations)
         if !(windowSwapService?.isActive ?? false) {
             windowSwapService?.start()
         }
@@ -1749,7 +1749,7 @@ class AppState: ObservableObject {
         spaceConfigurations = SpaceConfigurationStorage.load()
         logger.info("Loaded \(self.spaceConfigurations.count) legacy space configurations")
         
-        screenConfigurations = ScreenConfigurationStorage.load()
+        loadScreenConfigurations()
         logger.info("Loaded \(self.screenConfigurations.count) screen configurations")
         
         migrateSpaceToScreenConfigurations()

@@ -14,6 +14,11 @@ import UserNotifications
 private let logger = Logger(subsystem: "app.rapto.mac", category: "AppState")
 extension AppState {
     // MARK: - Multi-Monitor Migration
+
+    func loadScreenConfigurations() {
+        screenConfigurations = ScreenConfigurationStorage.load(from: layoutManager.storageDefaults)
+        layoutManager.prepareImportedManualLayouts(configurations: screenConfigurations, templates: allTemplates)
+    }
     
     func migrateSpaceToScreenConfigurations() {
         guard !spaceConfigurations.isEmpty else { return }

@@ -166,10 +166,10 @@ struct ScreenConfigurationStorage {
         }
     }
     
-    static func save(_ configurations: [String: ScreenConfiguration]) {
+    static func save(_ configurations: [String: ScreenConfiguration], to store: UserDefaults = .standard) {
         do {
             let data = try JSONEncoder().encode(configurations)
-            UserDefaults.standard.set(data, forKey: key)
+            store.set(data, forKey: key)
         } catch {
             debugLog("ScreenConfigurationStorage", "Failed to encode configurations: \(error)")
         }

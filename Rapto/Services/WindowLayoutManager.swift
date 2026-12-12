@@ -1377,6 +1377,39 @@ class WindowLayoutManager: ObservableObject {
     /// Backing defaults store for persisted layout snapshots (injectable in tests to stay isolated).
     var storageDefaults: UserDefaults = .standard
 
+    /// Only an import overrides local history. A desktop that is hidden or empty
+    /// can go through several launches before it saves its next arrangement.
+    func prepareImportedManualLayouts(configurations: [String: ScreenConfiguration], templates: [GridTemplate]) {
+        let key = SettingsBackup.pendingManualLayoutsKey
+        guard let previous = storageDefaults.dictionary(forKey: key) as? [String: String] else { return }
+        let available = Set(templates.map(\.id))
+        var pending: [String: String] = [:]
+        for (desktop, config) in configurations {
+            guard config.mode == .manualAssignment, let id = config.templateID, available.contains(id),
+                  previous.isEmpty || previous[desktop] == id.uuidString else { continue }
+            pending[desktop] = id.uuidString
+        }
+        SettingsBackup.storePendingManualLayouts(pending, in: storageDefaults)
+    }
+
+    func importedManualTemplateID(forSpaceID spaceID: String, screenID: String) -> UUID? {
+        let desktop = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
+        let pending = storageDefaults.dictionary(forKey: SettingsBackup.pendingManualLayoutsKey)
+        return (pending?[desktop] as? String).flatMap(UUID.init(uuidString:))
+    }
+
+    private func finishImportedLayout(forSpaceID spaceID: String, screenID: String, keepingManualReturn: Bool) {
+        let desktop = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
+        guard var pending = storageDefaults.dictionary(forKey: SettingsBackup.pendingManualLayoutsKey) as? [String: String],
+              pending.removeValue(forKey: desktop) != nil else { return }
+        // A new active layout supersedes the old one-shot return. A fresh return
+        // recorded on leaving Manual must survive the next Auto Tiling save.
+        if !keepingManualReturn {
+            removeManualLayout(forSpaceID: spaceID, screenID: screenID)
+        }
+        SettingsBackup.storePendingManualLayouts(pending, in: storageDefaults)
+    }
+
     static func storageKey(forSpaceID spaceID: String, screenID: String) -> String {
         return "\(savedLayoutKeyPrefix)\(spaceID)_\(screenID)"
     }
@@ -1427,6 +1460,7 @@ class WindowLayoutManager: ObservableObject {
         do {
             let data = try JSONEncoder().encode(savedInfo)
             storageDefaults.set(data, forKey: key)
+            finishImportedLayout(forSpaceID: spaceID, screenID: screenID, keepingManualReturn: false)
             logger.info("Saved layout for space \(spaceID), screen \(screenID): template=\(template.name), slots=\(savedSlots.count)")
             debugLog("WindowLayoutManager"," Saved layout for space '\(spaceID)', screen '\(screenID)': \(template.name)")
         } catch {
@@ -1566,6 +1600,9 @@ class WindowLayoutManager: ObservableObject {
     private func storeManualLayout(_ snapshot: ManualLayoutSnapshot, forSpaceID spaceID: String, screenID: String, templateID: UUID? = nil) {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         storageDefaults.set(data, forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID, templateID: templateID))
+        if templateID == nil {
+            finishImportedLayout(forSpaceID: spaceID, screenID: screenID, keepingManualReturn: true)
+        }
         let windowCount = snapshot.slots.reduce(0) { $0 + max($1.windowIDs.count, $1.bundleIDs.count) }
         let kind = templateID == nil ? "Manual layout" : "arrangement of template \(snapshot.templateID)"
         debugLog("WindowLayoutManager", "Kept the \(kind) of desktop '\(spaceID)', screen '\(screenID)': \(snapshot.slots.count) slots, \(windowCount) windows")
@@ -1575,6 +1612,8 @@ class WindowLayoutManager: ObservableObject {
         guard let data = storageDefaults.data(forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID)),
               var snapshot = try? JSONDecoder().decode(ManualLayoutSnapshot.self, from: data) else { return nil }
         snapshot.templateID = PredefinedTemplates.canonicalID(for: snapshot.templateID)
+        if let imported = importedManualTemplateID(forSpaceID: spaceID, screenID: screenID),
+           imported != snapshot.templateID { return nil }
         return fitted(snapshot, toScreenID: screenID)
     }
 
@@ -1658,11 +1697,13 @@ class WindowLayoutManager: ObservableObject {
     ) -> LoadedSavedLayout? {
         let key = Self.storageKey(forSpaceID: spaceID, screenID: screenID)
         let currentVisible = visibleFrame(forScreenID: screenID)
+        let imported = importedManualTemplateID(forSpaceID: spaceID, screenID: screenID)
 
         if let data = storageDefaults.data(forKey: key) {
             do {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
+                if let imported, imported != savedInfo.templateID { return nil }
                 let visibleChanged = savedInfo.visibleFrame != nil && currentVisible != nil && savedInfo.visibleFrame != currentVisible
                 let gapsChanged = fromGaps != nil && fromGaps != screenManager.currentGaps
                 let wasRescaled = visibleChanged || gapsChanged
@@ -1681,6 +1722,7 @@ class WindowLayoutManager: ObservableObject {
             do {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
+                if let imported, imported != savedInfo.templateID { return nil }
                 logger.info("Loaded legacy v3 layout for space \(spaceID)")
                 return LoadedSavedLayout(info: savedInfo, wasRescaled: false)
             } catch {

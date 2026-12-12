@@ -907,7 +907,7 @@ extension AppState {
         
         debugLog("AppState", " applyTemplateToScreen: template='\(template.name)' to screen '\(screenID)'")
         
-        let allWindows = excludingFloatingWindows(windowManager.enumerateWindows())
+        let allWindows = excludingFloatingWindows(activeWindowsProvider?() ?? windowManager.enumerateWindows())
         let windowsOnScreen = allWindows.filter { window in
             let windowScreen = screenManager.screen(for: window)
             return screenManager.identifier(for: windowScreen) == screenID
@@ -915,10 +915,9 @@ extension AppState {
         
         guard !windowsOnScreen.isEmpty else {
             logger.info("No windows on screen \(screenID) to tile - initializing empty layout")
-            saveTemplateConfig(template: template, forScreen: screen)
-            // Also initialize layoutManager with empty slots for the new template
-            // This ensures the new template is active when windows appear
+            // Persist the new empty grid so an older layout cannot return on restart.
             layoutManager.setLayout(template: template, windows: [], forScreenID: screenID, spaceID: spaceID(for: screen))
+            saveTemplateConfig(template: template, forScreen: screen)
             return
         }
         
@@ -1078,19 +1077,7 @@ extension AppState {
     private func saveTemplateConfig(template: GridTemplate, forScreen screen: NSScreen) {
         let screenID = screenManager.identifier(for: screen)
         let screenSpaceID = spaceID(for: screen)
-        
-        var screenConfig = ScreenConfigurationStorage.configuration(
-            forSpaceID: screenSpaceID,
-            screenID: screenID,
-            in: screenConfigurations
-        )
-        screenConfig.templateID = template.id
-        ScreenConfigurationStorage.setConfiguration(
-            screenConfig,
-            forSpaceID: screenSpaceID,
-            screenID: screenID,
-            in: &screenConfigurations
-        )
+        recordLayoutChoice(template, spaceID: screenSpaceID, screenID: screenID)
         
         debugLog("AppState", " saveTemplateConfig: screen=\(screenID), spaceID=\(screenSpaceID), templateID=\(template.id)")
         
