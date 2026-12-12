@@ -54,9 +54,11 @@ xcodebuild test -project Rapto.xcodeproj -scheme Rapto -destination 'platform=ma
 # one suite or one test:
 xcodebuild test -project Rapto.xcodeproj -scheme Rapto -destination 'platform=macOS' \
   -only-testing:RaptoTests/IntegrationTests/overlayToggleChangesVisibility
+# Check release versions and notes without building or publishing
+scripts/test-release-notes.sh
 ```
 
-The tests start a second copy of the app, so Rapto Debug has to be closed while they run.
+The Xcode tests start a second copy of the app, so Rapto Debug has to be closed while they run.
 It is the maintainer's working copy: ask before quitting it (see Ask the maintainer first).
 
 A change is done when the project builds without new warnings, every test passes and
@@ -199,7 +201,8 @@ Releases are made from `main` on the maintainer's Mac and only when the maintain
 2. The release is built from committed code only, so that the published app matches the
    source on GitHub. `./build.sh` refuses to start when tracked files other than
    `RELEASE_NOTES.md` and `CHANGELOG.md` have uncommitted changes; commit or set them aside,
-   never work around it. `./build.sh` builds, signs and notarizes; `./release.sh` publishes the DMG and
+   never work around it. `./build.sh` aligns the draft heading with the app version before
+   building, signing and notarizing. `./release.sh` publishes the DMG and
    `appcast.xml` to the releases repository and copies the notes to the website.
 3. Commit the release leftovers (version bump, the new empty release notes block, the
    `CHANGELOG.md` heading `## [Unreleased]` renamed to `## [X.Y] - YYYY-MM-DD` with a fresh

@@ -41,6 +41,8 @@ success() { echo "✅ $*"; }
 # === VERSIONING ===
 
 PBXPROJ_PATH="$PROJECT_DIR/Rapto.xcodeproj/project.pbxproj"
+RELEASE_NOTES_FILE="$PROJECT_DIR/RELEASE_NOTES.md"
+source "$PROJECT_DIR/scripts/release-notes.sh"
 
 bump_build_number() {
   local current_build
@@ -51,122 +53,13 @@ bump_build_number() {
   success "Build number: $current_build → $new_build"
 }
 
-bump_marketing_version() {
-  local bump_type="${1:-minor}"
-  local current_version
-  current_version="$(grep -E 'MARKETING_VERSION = [0-9]' "$PBXPROJ_PATH" | sed -E 's/.*= ([0-9.]+).*/\1/' | sort -V | tail -1)"
-  [ -z "$current_version" ] && current_version="1.0"
-  
-  local major minor patch
-  IFS='.' read -r major minor patch <<< "$current_version"
-  major=${major:-0}; minor=${minor:-0}; patch=${patch:-0}
-  
-  case "$bump_type" in
-    major) major=$((major + 1)); minor=0; patch=0 ;;
-    minor) minor=$((minor + 1)); patch=0 ;;
-    patch) patch=$((patch + 1)) ;;
-  esac
-  
-  local new_version
-  [ "$patch" -eq 0 ] && new_version="$major.$minor" || new_version="$major.$minor.$patch"
-  
-  sed -i '' -E "s/(MARKETING_VERSION = )[0-9.]+;/\1$new_version;/g" "$PBXPROJ_PATH"
-  success "Version: $current_version → $new_version"
-}
-
 get_project_version() {
-  grep -E 'MARKETING_VERSION = [0-9]' "$PBXPROJ_PATH" | sed -E 's/.*= ([0-9.]+).*/\1/' | sort -V | tail -1
+  # Pass the entire value to the planner. Conflicting target versions must fail validation.
+  sed -nE 's/^[[:space:]]*MARKETING_VERSION = ([^;]*);[[:space:]]*$/\1/p' "$PBXPROJ_PATH" | sort -u
 }
 
 get_project_build() {
   grep -E 'CURRENT_PROJECT_VERSION = [0-9]+' "$PBXPROJ_PATH" | sed -E 's/.*= ([0-9]+).*/\1/' | sort -rn | head -1
-}
-
-# Freeze current version and create new empty version block in RELEASE_NOTES.md
-# This ensures each version has ONLY its own changes
-update_release_notes_version() {
-  local new_version="$1"
-  local release_notes="$PROJECT_DIR/RELEASE_NOTES.md"
-  
-  if [ ! -f "$release_notes" ]; then
-    info "RELEASE_NOTES.md not found, creating a new one"
-    cat > "$release_notes" << EOF
-# Release Notes
-
-## Version $new_version
-
-### New
-- 
-
-### Improvements
-- 
-
-### Fixes
-- 
-
----
-EOF
-    success "RELEASE_NOTES.md created with version $new_version"
-    return 0
-  fi
-  
-  # Get current version from RELEASE_NOTES.md (first "## Version X.Y" line)
-  local current_rn_version
-  current_rn_version="$(grep -m1 -E '^## Version [0-9]' "$release_notes" | sed -E 's/## Version ([0-9.]+)/\1/')"
-  
-  if [ -z "$current_rn_version" ]; then
-    info "Version not found in RELEASE_NOTES.md, skipping"
-    return 0
-  fi
-  
-  if [ "$current_rn_version" = "$new_version" ]; then
-    info "RELEASE_NOTES.md already has version $new_version"
-    return 0
-  fi
-  
-  # Create new empty version block and insert at the top (after "# Release Notes" header)
-  # The old version block stays frozen below
-  local new_block="## Version $new_version
-
-### New
-- 
-
-### Improvements
-- 
-
-### Fixes
-- 
-
----
-
-"
-  
-  # Use Python for reliable multi-line insertion after "# Release Notes"
-  /usr/bin/python3 << EOF
-import sys
-
-with open("$release_notes", "r") as f:
-    content = f.read()
-
-# Find the first "## Version" line
-import re
-match = re.search(r'^## Version', content, re.MULTILINE)
-if match:
-    # Insert new block before the first version header
-    pos = match.start()
-    new_content = content[:pos] + """$new_block""" + content[pos:]
-    
-    with open("$release_notes", "w") as f:
-        f.write(new_content)
-    print("✅ RELEASE_NOTES.md: version $current_rn_version frozen, created block $new_version")
-else:
-    print("⚠️ Could not find the version in RELEASE_NOTES.md")
-EOF
-
-  echo ""
-  echo "📝 Add changes to RELEASE_NOTES.md in the block:"
-  echo "   ## Version $new_version"
-  echo ""
 }
 
 # === SOURCE STATE ===
@@ -436,8 +329,8 @@ show_release_notes_info() {
   echo "  ### Fixes"
   echo "  - What was fixed"
   echo ""
-  echo "⚠️  When build.sh runs with --bump-*, the current block is frozen"
-  echo "   and a new empty block is created for the next version."
+  echo "The build aligns the draft heading with the app version."
+  echo "Publishing creates the next draft after the upload succeeds."
   echo ""
 }
 
@@ -489,19 +382,17 @@ command -v codesign >/dev/null 2>&1 || die "codesign is required"
 ensure_clean_tree
 ensure_codesign_identity
 
-info "Current version: $(get_project_version) (build $(get_project_build))"
+CURRENT_VERSION="$(get_project_version)"
+info "Current version: $CURRENT_VERSION (build $(get_project_build))"
 
-# Version
-if [ "$BUMP_TYPE" != "none" ]; then
-  bump_marketing_version "$BUMP_TYPE"
+# Xcode bundles the notes. A patch or major bump must retitle the draft before archiving.
+NEW_VERSION="$(prepare_build_notes "$CURRENT_VERSION" "$BUMP_TYPE")"
+if [ "$NEW_VERSION" != "$CURRENT_VERSION" ]; then
+  sed -i '' -E "s/(MARKETING_VERSION = )[0-9.]+;/\1$NEW_VERSION;/g" "$PBXPROJ_PATH"
+  [ "$(get_project_version)" = "$NEW_VERSION" ] || die "Failed to update the project version"
 fi
 bump_build_number
-
-NEW_VERSION="$(get_project_version)"
 info "New version: $NEW_VERSION (build $(get_project_build))"
-
-# NOTE: RELEASE_NOTES.md version is synced in release.sh, not here
-# This allows adding changes to the current block before the release
 
 # Build
 build_app
