@@ -282,7 +282,7 @@ extension AppState {
 
     private func putWindowsBack(_ snapshot: ManualLayoutSnapshot, template: GridTemplate, screen: NSScreen, screenID: String, spaceID: String) -> Bool {
         let windowsOnScreen = filterWindowsOnScreen(windowManager.enumerateWindows(), screen: screen)
-        guard layoutManager.restoreManualLayout(snapshot, template: template, currentWindows: windowsOnScreen, forScreenID: screenID) else {
+        guard layoutManager.restoreManualLayout(snapshot, template: template, currentWindows: windowsOnScreen, forScreenID: screenID, spaceID: spaceID) else {
             return false
         }
 
@@ -411,7 +411,7 @@ extension AppState {
             if let autoState = previousAutoTilingState, autoState.isActive, let template = autoState.template {
                 debugLog("AppState", " Inheriting Auto-tiling layout: \(template.name) with \(autoState.slots.count) slots")
                 layoutManager.removeManualLayout(forSpaceID: currentSpaceID, screenID: screenID)
-                layoutManager.setLayoutWithSlots(template: template, slots: autoState.slots, forScreenID: screenID)
+                layoutManager.setLayoutWithSlots(template: template, slots: autoState.slots, forScreenID: screenID, spaceID: currentSpaceID)
                 layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
                 
                 let managedWindows = layoutManager.state(forScreenID: screenID).allWindows
@@ -459,6 +459,7 @@ extension AppState {
                     template: template,
                     currentWindows: windowsOnScreen,
                     forScreenID: screenID,
+                    spaceID: currentSpaceID,
                     allowIdentityFallbackWithoutOverlap: needsResync
                 ) {
                     debugLog("AppState", " ✅ Restored saved layout for space '\(currentSpaceID)' screen '\(screenID)' (resync=\(needsResync))")
@@ -757,7 +758,7 @@ extension AppState {
             windowHighlightService?.refresh()
         }
         
-        layoutManager.setLayoutWithSlots(template: template, slots: newSlots, forScreenID: screenID)
+        layoutManager.setLayoutWithSlots(template: template, slots: newSlots, forScreenID: screenID, spaceID: currentSpaceID)
         
         layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
         

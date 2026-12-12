@@ -58,6 +58,23 @@ class WindowManager {
         let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]]
         return info?.isEmpty == false
     }
+
+    /// Returns the window's latest CG bounds if it still exists (including when minimized or hidden),
+    /// or `nil` if the window has been closed.
+    func existingWindowBounds(_ windowID: CGWindowID) -> CGRect? {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
+              let first = info.first else {
+            return nil
+        }
+        guard let boundsDict = first[kCGWindowBounds as String] as? [String: CGFloat],
+              let x = boundsDict["X"],
+              let y = boundsDict["Y"],
+              let width = boundsDict["Width"],
+              let height = boundsDict["Height"] else {
+            return .zero
+        }
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
     
     /// Once the pointer is this far from where the button went down and the window
     /// still hasn't moved or resized, the drag isn't moving the window (e.g. text selection)

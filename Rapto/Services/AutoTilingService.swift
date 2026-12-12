@@ -1478,7 +1478,7 @@ class AutoTilingService: ObservableObject {
             newSlots.append(slot)
         }
 
-        layoutManager.setLayoutWithSlots(template: template, slots: newSlots, forScreenID: screenID)
+        layoutManager.setLayoutWithSlots(template: template, slots: newSlots, forScreenID: screenID, spaceID: savedSpaceID)
         slotsVisibleFrame[screenID] = screenManager.visibleCGFrame(for: screen)
         slotsGaps[screenID] = screenManager.currentGaps
         

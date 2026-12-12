@@ -672,7 +672,8 @@ extension AppState {
             accessibilityService.raiseWindow(window)
         }
         
-        layoutManager.setLayout(template: template, windows: primaryWindows, forScreenID: screenID)
+        let currentSpaceID = spaceID(for: activeScreen)
+        layoutManager.setLayout(template: template, windows: primaryWindows, forScreenID: screenID, spaceID: currentSpaceID)
         
         if isGroupingEnabled {
             let slotCount = layoutManager.state(forScreenID: screenID).slots.count
@@ -688,7 +689,6 @@ extension AppState {
         
         groupIndicatorManager?.updateIndicators()
         
-        let currentSpaceID = spaceID(for: activeScreen)
         layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
         
         var screenConfig = ScreenConfigurationStorage.configuration(
@@ -754,7 +754,7 @@ extension AppState {
             saveTemplateConfig(template: template, forScreen: screen)
             // Also initialize layoutManager with empty slots for the new template
             // This ensures the new template is active when windows appear
-            layoutManager.setLayout(template: template, windows: [], forScreenID: screenID)
+            layoutManager.setLayout(template: template, windows: [], forScreenID: screenID, spaceID: spaceID(for: screen))
             return
         }
         
@@ -832,7 +832,7 @@ extension AppState {
             accessibilityService.raiseWindow(window)
         }
         
-        layoutManager.setLayout(template: template, windows: primaryWindows, forScreenID: screenID)
+        layoutManager.setLayout(template: template, windows: primaryWindows, forScreenID: screenID, spaceID: spaceID(for: screen))
         
         if isGroupingEnabled {
             let screenState = layoutManager.state(forScreenID: screenID)
@@ -860,7 +860,7 @@ extension AppState {
         let screenFrame = screenManager.visibleFrame(for: screen)
         let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
         
-        layoutManager.setLayout(template: template, windows: [], forScreenID: screenID)
+        layoutManager.setLayout(template: template, windows: [], forScreenID: screenID, spaceID: spaceID(for: screen))
         
         var primaryWindows: [WindowInfo] = []
         for (slotIndex, zone) in sortedZones.enumerated() {

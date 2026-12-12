@@ -463,8 +463,13 @@ extension AppState {
             return
         }
         let currentWindows = windowManager.enumerateWindows()
+        let screensInFocusMode = screensShowingFocusMode(among: currentWindows)
         
         for screenID in layoutManager.screensWithActiveLayouts where !isAutoTilingScreen(screenID) {
+            guard !Self.shouldSkipForFocusMode(screenID: screenID, screensInFocusMode: screensInFocusMode) else {
+                debugLog("AppState", " Integration check skipped for screen '\(screenID)': Focus Mode active on this screen")
+                continue
+            }
             let layoutState = layoutManager.state(forScreenID: screenID)
             guard layoutState.isActive else { continue }
             
@@ -555,7 +560,7 @@ extension AppState {
             let manualScreenIDs = self.layoutManager.screenStates.keys.filter { !self.isAutoTilingScreen($0) }
             guard !manualScreenIDs.isEmpty else { return }
             for screenID in manualScreenIDs {
-                self.layoutManager.syncWithVisibleWindows(currentWindowIDs, forScreenID: screenID, skipRedistribution: true)
+                self.syncManualScreenSlots(forScreenID: screenID, visibleWindowIDs: currentWindowIDs)
             }
             
             self.fillEmptySlotsFromGroups()
@@ -564,6 +569,74 @@ extension AppState {
         }
     }
     
+    /// Whether integration checks on `screenID` should stand down because that screen is showing a focused window.
+    nonisolated static func shouldSkipForFocusMode(screenID: String, screensInFocusMode: Set<String>) -> Bool {
+        screensInFocusMode.contains(screenID)
+    }
+
+    /// Whether a newly detected window should be skipped because either the screen it appeared on
+    /// or its target Manual screen is currently showing a Focus Mode window.
+    nonisolated static func shouldSkipNewWindowForFocusMode(
+        windowScreenID: String,
+        targetScreenID: String,
+        screensInFocusMode: Set<String>
+    ) -> Bool {
+        screensInFocusMode.contains(windowScreenID) || screensInFocusMode.contains(targetScreenID)
+    }
+
+    private func screensShowingFocusMode(among visibleWindows: [WindowInfo]) -> Set<String> {
+        guard let focusModeService else { return [] }
+        var screens = focusModeService.screensShowingFocusedWindow()
+        for window in visibleWindows where focusModeService.isFocusedWindow(window.windowID) {
+            screens.insert(screenManager.identifier(for: screenManager.screen(for: window)))
+        }
+        return screens
+    }
+
+    /// Syncs a Manual screen's slots so closed, off-desktop, and other-screen non-visible windows
+    /// are removed while minimized and hidden-app windows belonging to this screen and desktop stay.
+    func syncManualScreenSlots(forScreenID screenID: String, visibleWindowIDs: Set<CGWindowID>) {
+        let trackedWindowIDs = layoutManager.state(forScreenID: screenID).managedWindowIDs
+        guard !trackedWindowIDs.isEmpty else { return }
+
+        let nonVisibleTracked = trackedWindowIDs.subtracting(visibleWindowIDs)
+        var existingBoundsByWindowID: [CGWindowID: CGRect] = [:]
+        var existingNonVisibleIDs = Set<CGWindowID>()
+        for windowID in nonVisibleTracked {
+            if let bounds = windowManager.existingWindowBounds(windowID) {
+                existingBoundsByWindowID[windowID] = bounds
+                existingNonVisibleIDs.insert(windowID)
+            }
+        }
+
+        let offDesktopWindowIDs: Set<CGWindowID>
+        if !existingNonVisibleIDs.isEmpty, let screen = screenManager.screen(for: screenID) {
+            let displayID = screenManager.displayIdentifier(for: screen)
+            offDesktopWindowIDs = spaceManager.windowsNotOnCurrentDesktop(
+                among: existingNonVisibleIDs,
+                displayID: displayID
+            )
+        } else {
+            offDesktopWindowIDs = []
+        }
+
+        let retainedIDs = WindowLayoutManager.retainedManualSlotWindowIDs(
+            trackedWindowIDs: trackedWindowIDs,
+            visibleWindowIDs: visibleWindowIDs,
+            existingBoundsByWindowID: existingBoundsByWindowID,
+            offDesktopWindowIDs: offDesktopWindowIDs,
+            screenIDForBounds: { [weak self] bounds in
+                guard let self,
+                      let screen = self.screenManager.screen(at: CGPoint(x: bounds.midX, y: bounds.midY)) else {
+                    return nil
+                }
+                return self.screenManager.identifier(for: screen)
+            },
+            targetScreenID: screenID
+        )
+        layoutManager.syncWithVisibleWindows(retainedIDs, forScreenID: screenID, skipRedistribution: true)
+    }
+
     /// The group window that moves into the slot `emptyIndex` whose windows are all minimized:
     /// a visible window behind the front one of another group
     nonisolated static func groupWindowToPromote(into emptyIndex: Int, slots: [Slot], visibleWindowIDs: Set<CGWindowID>) -> (slotIndex: Int, window: WindowInfo)? {
@@ -707,21 +780,14 @@ extension AppState {
         }
         let currentWindows = listedWindows.filter { !hiddenWindowIDs.contains($0.windowID) }
         let currentWindowIDs = Set(currentWindows.map { $0.windowID })
-        let isInFocusMode = currentWindowIDs.contains { focusModeService?.isFocusedWindow($0) == true }
-        debugLog("AppState"," Current windows: \(currentWindowIDs.count), Last known: \(lastKnownWindowIDs.count)")
+        let screensInFocusMode = screensShowingFocusMode(among: currentWindows)
+        debugLog("AppState"," Current windows: \(currentWindowIDs.count), Last known: \(lastKnownWindowIDs.count), focusedScreens: \(screensInFocusMode.count)")
 
         // Activating an app on another desktop shows that desktop before macOS reports the switch.
         // Its windows are not new: the desktop's own layout is restored once the switch is handled.
         if spaceManager.catchUpWithDesktopChange() || hasUnhandledDesktopChange() {
             debugLog("AppState"," Desktop changed under us - skipping new window detection")
             lastKnownWindowIDs = currentWindowIDs
-            return
-        }
-        
-        // When focus mode is active, don't track window changes to prevent layout instability
-        // Windows may appear/disappear temporarily due to focus expansion
-        if isInFocusMode {
-            debugLog("AppState"," Focus mode active - skipping new window detection")
             return
         }
         
@@ -750,20 +816,33 @@ extension AppState {
         deferredNewWindowRetries = deferredNewWindowRetries.filter { currentWindowIDs.contains($0.key) }
         pendingSlotPlacementWindowIDs = pendingSlotPlacementWindowIDs.filter { currentWindowIDs.contains($0) }
         var deferredWindowIDs = Set<CGWindowID>()
+        var focusSkippedWindowIDs = Set<CGWindowID>()
         var needsShortRetry = false
         if !trulyNewWindowIDs.isEmpty {
             logger.info("Detected \(trulyNewWindowIDs.count) new window(s)")
             
             for newWindowID in trulyNewWindowIDs {
                 if let newWindow = currentWindows.first(where: { $0.windowID == newWindowID }) {
+                    let windowScreenID = screenManager.identifier(for: screenManager.screen(for: newWindow))
+                    if Self.shouldSkipForFocusMode(screenID: windowScreenID, screensInFocusMode: screensInFocusMode) {
+                        debugLog("AppState", " Focus mode active on screen '\(windowScreenID)' - deferring new window '\(newWindow.ownerName)'")
+                        focusSkippedWindowIDs.insert(newWindowID)
+                        continue
+                    }
                     if deferredNewWindowRetries[newWindowID] != nil {
                         WindowClassifier.shared.invalidateAXUnavailable(for: newWindowID)
                     }
                     var deferred = false
-                    tryAutoGroupWindow(newWindow) {
-                        deferred = true
-                    }
-                    if deferred {
+                    var skippedForFocus = false
+                    tryAutoGroupWindow(
+                        newWindow,
+                        screensInFocusMode: screensInFocusMode,
+                        onSkippedForFocusMode: { skippedForFocus = true },
+                        onDefer: { deferred = true }
+                    )
+                    if skippedForFocus {
+                        focusSkippedWindowIDs.insert(newWindowID)
+                    } else if deferred {
                         deferredWindowIDs.insert(newWindowID)
                         if AppResponsiveness.isResponding(newWindow.ownerPID) {
                             deferredNewWindowRetries[newWindowID, default: 0] += 1
@@ -778,7 +857,7 @@ extension AppState {
         
         checkForClosedWindowsInGroups(currentWindowIDs: currentWindowIDs)
         
-        lastKnownWindowIDs = currentWindowIDs.subtracting(deferredWindowIDs)
+        lastKnownWindowIDs = currentWindowIDs.subtracting(deferredWindowIDs).subtracting(focusSkippedWindowIDs)
         if needsShortRetry {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 self?.scheduleNewWindowCheck()
@@ -987,13 +1066,19 @@ extension AppState {
     /// Try to auto-group a new window with an existing slot, or fill empty slot
     /// - Parameters:
     ///   - screenID: Optional screen ID to use. If nil, determines from window position.
-    func tryAutoGroupWindow(_ newWindow: WindowInfo, forScreenID screenID: String? = nil, onDefer: (() -> Void)? = nil) {
+    func tryAutoGroupWindow(
+        _ newWindow: WindowInfo,
+        forScreenID screenID: String? = nil,
+        screensInFocusMode providedFocusedScreens: Set<String>? = nil,
+        onSkippedForFocusMode: (() -> Void)? = nil,
+        onDefer: (() -> Void)? = nil
+    ) {
+        let windowScreenID = screenManager.identifier(for: screenManager.screen(for: newWindow))
         let targetScreenID: String
         if let explicitScreenID = screenID {
             targetScreenID = explicitScreenID
         } else {
-            let windowScreen = screenManager.screen(for: newWindow)
-            let positionBasedScreenID = screenManager.identifier(for: windowScreen)
+            let positionBasedScreenID = windowScreenID
             
             let positionScreenState = layoutManager.state(forScreenID: positionBasedScreenID)
             let appExistsOnPositionScreen = positionScreenState.slots.contains { slot in
@@ -1048,6 +1133,17 @@ extension AppState {
         debugLog("AppState"," ========== tryAutoGroupWindow ==========")
         debugLog("AppState"," New window: '\(newWindow.title)', Owner: \(newWindow.ownerName), PID: \(newWindow.ownerPID)")
         debugLog("AppState"," Target screen: \(targetScreenID)")
+
+        let focusedScreens = providedFocusedScreens ?? (focusModeService?.screensShowingFocusedWindow() ?? [])
+        if Self.shouldSkipNewWindowForFocusMode(
+            windowScreenID: windowScreenID,
+            targetScreenID: targetScreenID,
+            screensInFocusMode: focusedScreens
+        ) {
+            debugLog("AppState", " Focus mode active on screen '\(targetScreenID)' (window screen '\(windowScreenID)') - skipping auto-group")
+            onSkippedForFocusMode?()
+            return
+        }
         
         let retryCount = deferredNewWindowRetries[newWindow.windowID] ?? 0
         // Check operation mode - don't interfere during other operations
@@ -1123,7 +1219,8 @@ extension AppState {
                    from: savedInfo,
                    template: savedTemplate,
                    currentWindows: filterWindowsOnScreen(windowManager.enumerateWindows(), screen: targetScreen),
-                   forScreenID: targetScreenID
+                   forScreenID: targetScreenID,
+                   spaceID: targetSpaceID
                ) {
                 debugLog("AppState"," Restored saved layout '\(savedTemplate.name)' for screen \(targetScreenID) before placing '\(newWindow.ownerName)'")
                 layoutState = layoutManager.state(forScreenID: targetScreenID)
@@ -1148,7 +1245,7 @@ extension AppState {
                 
                 debugLog("AppState"," Found saved template '\(template.name)' for screen \(targetScreenID), initializing layout")
                 
-                layoutManager.setLayout(template: template, windows: [], forScreenID: targetScreenID)
+                layoutManager.setLayout(template: template, windows: [], forScreenID: targetScreenID, spaceID: targetSpaceID)
                 
                 layoutState = layoutManager.state(forScreenID: targetScreenID)
                 
@@ -1263,11 +1360,10 @@ extension AppState {
             return
         }
         
-        // Sync slots with actually visible windows before checking for empty slots.
-        // This removes stale window references (closed but not cleaned up) so that
-        // slot.isEmpty reflects physical reality instead of stale internal state.
+        // Sync slots so closed, off-desktop, and other-screen windows leave while minimized windows
+        // belonging to this screen and desktop keep their slot/group.
         let currentVisibleIDs = Set(windowManager.enumerateWindows().map { $0.windowID })
-        layoutManager.syncWithVisibleWindows(currentVisibleIDs, forScreenID: targetScreenID, skipRedistribution: true)
+        syncManualScreenSlots(forScreenID: targetScreenID, visibleWindowIDs: currentVisibleIDs)
         layoutState = layoutManager.state(forScreenID: targetScreenID)
         
         var slots = layoutState.slots

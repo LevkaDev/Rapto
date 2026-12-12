@@ -91,10 +91,20 @@ struct LayoutState {
     
     /// Array of slots in fill order (index matches fillOrder)
     var slots: [Slot] = []
+
+    /// The macOS desktop Space ID that this layout state belongs to, when known.
+    /// Prevents saving one desktop's state under another desktop after a failed restore.
+    var spaceID: String? = nil
     
     /// Flag indicating user has manually resized windows (prevents auto-redistribute on Space return)
     /// Reset when window count changes (window added/removed)
     var hasManualModifications: Bool = false
+
+    /// True when this layout state belongs to `targetSpaceID` (or has no recorded space ownership yet).
+    func belongsTo(spaceID targetSpaceID: String) -> Bool {
+        guard let spaceID, !spaceID.isEmpty else { return true }
+        return spaceID == targetSpaceID
+    }
     
     // MARK: - Computed Properties
     
@@ -336,7 +346,7 @@ class WindowLayoutManager: ObservableObject {
     
     /// - Parameters:
     ///   - windows: Windows to assign (in fill order)
-    func setLayout(template: GridTemplate, windows: [WindowInfo], forScreenID screenID: String) {
+    func setLayout(template: GridTemplate, windows: [WindowInfo], forScreenID screenID: String, spaceID: String? = nil) {
         setMode(.applyingLayout)
         
         let screen = screenManager.screen(for: screenID) ?? screenManager.activeScreen()
@@ -368,6 +378,7 @@ class WindowLayoutManager: ObservableObject {
         var newState = LayoutState()
         newState.template = template
         newState.slots = newSlots
+        newState.spaceID = spaceID
         
         screenStates[screenID] = newState
         
@@ -385,12 +396,13 @@ class WindowLayoutManager: ObservableObject {
         }
     }
     
-    func setLayoutWithSlots(template: GridTemplate, slots: [Slot], forScreenID screenID: String) {
+    func setLayoutWithSlots(template: GridTemplate, slots: [Slot], forScreenID screenID: String, spaceID: String? = nil) {
         setMode(.applyingLayout)
         
         var newState = LayoutState()
         newState.template = template
         newState.slots = slots
+        newState.spaceID = spaceID
         
         screenStates[screenID] = newState
         
@@ -1343,7 +1355,10 @@ class WindowLayoutManager: ObservableObject {
     private static let savedLayoutKeyPrefix = "savedLayoutInfo_v4_"  // Per-Space-Screen key prefix
     private static let legacyV3KeyPrefix = "savedLayoutInfo_v3_"     // Legacy per-Space key
     
-    private static func storageKey(forSpaceID spaceID: String, screenID: String) -> String {
+    /// Backing defaults store for persisted layout snapshots (injectable in tests to stay isolated).
+    var storageDefaults: UserDefaults = .standard
+
+    static func storageKey(forSpaceID spaceID: String, screenID: String) -> String {
         return "\(savedLayoutKeyPrefix)\(spaceID)_\(screenID)"
     }
     
@@ -1352,14 +1367,16 @@ class WindowLayoutManager: ObservableObject {
     }
     
     func saveLayoutInfo(forSpaceID spaceID: String, screenID: String) {
-        let key = Self.storageKey(forSpaceID: spaceID, screenID: screenID)
-        let layoutState = screenStates[screenID] ?? state
-        
-        guard let template = layoutState.template else {
-            UserDefaults.standard.removeObject(forKey: key)
-            logger.info("Cleared saved layout info for space \(spaceID), screen \(screenID)")
+        guard let layoutState = screenStates[screenID],
+              let template = layoutState.template else {
             return
         }
+        guard layoutState.belongsTo(spaceID: spaceID) else {
+            logger.warning("Skipping saveLayoutInfo for space \(spaceID), screen \(screenID): active state belongs to space \(layoutState.spaceID ?? "unknown")")
+            return
+        }
+
+        let key = Self.storageKey(forSpaceID: spaceID, screenID: screenID)
         
         let savedSlots = layoutState.slots.map { slot in
             let groupBundleIDs = slot.windows.compactMap { $0.bundleIdentifier }
@@ -1390,7 +1407,7 @@ class WindowLayoutManager: ObservableObject {
         
         do {
             let data = try JSONEncoder().encode(savedInfo)
-            UserDefaults.standard.set(data, forKey: key)
+            storageDefaults.set(data, forKey: key)
             logger.info("Saved layout for space \(spaceID), screen \(screenID): template=\(template.name), slots=\(savedSlots.count)")
             debugLog("WindowLayoutManager"," Saved layout for space '\(spaceID)', screen '\(screenID)': \(template.name)")
         } catch {
@@ -1428,7 +1445,7 @@ class WindowLayoutManager: ObservableObject {
 
     /// Layouts saved before the visible area was kept with them are taken to be for the current one.
     func stampSavedFramesWithVisibleArea() {
-        let defaults = UserDefaults.standard
+        let defaults = storageDefaults
         let keys = defaults.dictionaryRepresentation().keys.filter {
             $0.hasPrefix(Self.savedLayoutKeyPrefix) || $0.hasPrefix("manualLayout_v1_")
         }
@@ -1459,14 +1476,14 @@ class WindowLayoutManager: ObservableObject {
 
     /// Keeps the screen's current Manual layout for when the desktop comes back to Manual
     func saveManualLayout(forSpaceID spaceID: String, screenID: String) {
-        guard let snapshot = currentManualSnapshot(forScreenID: screenID) else { return }
+        guard let snapshot = currentManualSnapshot(forScreenID: screenID, spaceID: spaceID) else { return }
         storeManualLayout(snapshot, forSpaceID: spaceID, screenID: screenID)
         storeManualLayout(snapshot, forSpaceID: spaceID, screenID: screenID, templateID: snapshot.templateID)
     }
 
     /// Keeps how the screen's current template is arranged, for when the user picks this template again
     func saveTemplateArrangement(forSpaceID spaceID: String, screenID: String) {
-        guard let snapshot = currentManualSnapshot(forScreenID: screenID) else { return }
+        guard let snapshot = currentManualSnapshot(forScreenID: screenID, spaceID: spaceID) else { return }
         storeManualLayout(snapshot, forSpaceID: spaceID, screenID: screenID, templateID: snapshot.templateID)
     }
 
@@ -1476,16 +1493,18 @@ class WindowLayoutManager: ObservableObject {
         let fallbackKey = canonical == PredefinedTemplates.centerSplitSidebars.id
             ? Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID, templateID: PredefinedTemplates.retiredTwoOneTwoID)
             : nil
-        guard let data = UserDefaults.standard.data(forKey: primaryKey)
-            ?? fallbackKey.flatMap({ UserDefaults.standard.data(forKey: $0) }),
+        guard let data = storageDefaults.data(forKey: primaryKey)
+            ?? fallbackKey.flatMap({ storageDefaults.data(forKey: $0) }),
               var snapshot = try? JSONDecoder().decode(ManualLayoutSnapshot.self, from: data) else { return nil }
         snapshot.templateID = PredefinedTemplates.canonicalID(for: snapshot.templateID)
         return fitted(snapshot, toScreenID: screenID)
     }
 
-    private func currentManualSnapshot(forScreenID screenID: String) -> ManualLayoutSnapshot? {
-        let layoutState = screenStates[screenID] ?? state
-        guard let template = layoutState.template, layoutState.slots.contains(where: { !$0.isEmpty }) else { return nil }
+    private func currentManualSnapshot(forScreenID screenID: String, spaceID: String) -> ManualLayoutSnapshot? {
+        guard let layoutState = screenStates[screenID],
+              layoutState.belongsTo(spaceID: spaceID),
+              let template = layoutState.template,
+              layoutState.slots.contains(where: { !$0.isEmpty }) else { return nil }
         return ManualLayoutSnapshot(
             templateID: template.id,
             slots: layoutState.slots.map { slot in
@@ -1517,26 +1536,26 @@ class WindowLayoutManager: ObservableObject {
 
     private func storeManualLayout(_ snapshot: ManualLayoutSnapshot, forSpaceID spaceID: String, screenID: String, templateID: UUID? = nil) {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        UserDefaults.standard.set(data, forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID, templateID: templateID))
+        storageDefaults.set(data, forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID, templateID: templateID))
         let windowCount = snapshot.slots.reduce(0) { $0 + max($1.windowIDs.count, $1.bundleIDs.count) }
         let kind = templateID == nil ? "Manual layout" : "arrangement of template \(snapshot.templateID)"
         debugLog("WindowLayoutManager", "Kept the \(kind) of desktop '\(spaceID)', screen '\(screenID)': \(snapshot.slots.count) slots, \(windowCount) windows")
     }
 
     func loadManualLayout(forSpaceID spaceID: String, screenID: String) -> ManualLayoutSnapshot? {
-        guard let data = UserDefaults.standard.data(forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID)),
+        guard let data = storageDefaults.data(forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID)),
               var snapshot = try? JSONDecoder().decode(ManualLayoutSnapshot.self, from: data) else { return nil }
         snapshot.templateID = PredefinedTemplates.canonicalID(for: snapshot.templateID)
         return fitted(snapshot, toScreenID: screenID)
     }
 
     func removeManualLayout(forSpaceID spaceID: String, screenID: String) {
-        UserDefaults.standard.removeObject(forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID))
+        storageDefaults.removeObject(forKey: Self.manualLayoutKey(forSpaceID: spaceID, screenID: screenID))
     }
 
     /// Puts the kept windows back into their slots in the layout state (windows are not moved here).
     /// Windows are found by id, or else by app. Returns false when none of them is around any more.
-    func restoreManualLayout(_ snapshot: ManualLayoutSnapshot, template: GridTemplate, currentWindows: [WindowInfo], forScreenID screenID: String) -> Bool {
+    func restoreManualLayout(_ snapshot: ManualLayoutSnapshot, template: GridTemplate, currentWindows: [WindowInfo], forScreenID screenID: String, spaceID: String? = nil) -> Bool {
         let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
         let snapshotIDs = Set(snapshot.slots.flatMap(\.windowIDs))
         var claimed = Set<CGWindowID>()
@@ -1592,7 +1611,7 @@ class WindowLayoutManager: ObservableObject {
                 originalOwnerName: windows.first?.ownerName
             )
         }
-        setLayoutWithSlots(template: template, slots: slots, forScreenID: screenID)
+        setLayoutWithSlots(template: template, slots: slots, forScreenID: screenID, spaceID: spaceID)
         debugLog("WindowLayoutManager", "Brought back the Manual layout for screen '\(screenID)': \(claimed.count) windows in \(slots.filter { !$0.isEmpty }.count) slots")
         return true
     }
@@ -1607,7 +1626,7 @@ class WindowLayoutManager: ObservableObject {
         let key = Self.storageKey(forSpaceID: spaceID, screenID: screenID)
         let currentVisible = visibleFrame(forScreenID: screenID)
 
-        if let data = UserDefaults.standard.data(forKey: key) {
+        if let data = storageDefaults.data(forKey: key) {
             do {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
@@ -1620,7 +1639,7 @@ class WindowLayoutManager: ObservableObject {
         }
 
         let legacyKey = Self.legacyStorageKey(forSpaceID: spaceID)
-        if let data = UserDefaults.standard.data(forKey: legacyKey) {
+        if let data = storageDefaults.data(forKey: legacyKey) {
             do {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
@@ -1643,6 +1662,7 @@ class WindowLayoutManager: ObservableObject {
         template: GridTemplate,
         currentWindows: [WindowInfo],
         forScreenID screenID: String,
+        spaceID: String? = nil,
         allowIdentityFallbackWithoutOverlap: Bool = false
     ) -> Bool {
         let screen = screenManager.screen(for: screenID) ?? screenManager.activeScreen()
@@ -1887,6 +1907,7 @@ class WindowLayoutManager: ObservableObject {
         var newState = LayoutState()
         newState.template = template
         newState.slots = newSlots
+        newState.spaceID = spaceID
         
         screenStates[screenID] = newState
         
@@ -1931,6 +1952,39 @@ class WindowLayoutManager: ObservableObject {
     }
     
     // MARK: - Helper Methods
+
+    /// Determines which currently tracked Manual slot windows on `targetScreenID` should remain in their
+    /// slots: visible windows stay, closed windows leave, off-desktop or other-screen non-visible windows
+    /// leave, and minimized/hidden-app windows still belonging to `targetScreenID` on this desktop stay.
+    nonisolated static func retainedManualSlotWindowIDs(
+        trackedWindowIDs: Set<CGWindowID>,
+        visibleWindowIDs: Set<CGWindowID>,
+        existingBoundsByWindowID: [CGWindowID: CGRect],
+        offDesktopWindowIDs: Set<CGWindowID>,
+        screenIDForBounds: (CGRect) -> String?,
+        targetScreenID: String
+    ) -> Set<CGWindowID> {
+        var retained = Set<CGWindowID>()
+        for windowID in trackedWindowIDs {
+            if visibleWindowIDs.contains(windowID) {
+                retained.insert(windowID)
+                continue
+            }
+            guard let bounds = existingBoundsByWindowID[windowID] else {
+                continue
+            }
+            guard !offDesktopWindowIDs.contains(windowID) else {
+                continue
+            }
+            if bounds.width > 0 && bounds.height > 0,
+               let boundsScreenID = screenIDForBounds(bounds),
+               boundsScreenID != targetScreenID {
+                continue
+            }
+            retained.insert(windowID)
+        }
+        return retained
+    }
     
     /// Removes windows that are no longer visible and redistributes grouped windows to empty slots
     func syncWithVisibleWindows(_ visibleWindowIDs: Set<CGWindowID>, forScreenID screenID: String, skipRedistribution: Bool = false) {

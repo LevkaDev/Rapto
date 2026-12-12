@@ -1212,8 +1212,8 @@ class AppState: ObservableObject {
             setupWindowMonitoring()
         }
         
-        // Try to restore saved layout for grouping to work on restart
-        if isGroupingEnabled && currentMode == .manualAssignment {
+        // Try to restore saved layouts on any Manual screen that does not yet have an active layout
+        if !isPaused && isGroupingEnabled && NSScreen.screens.contains(where: { mode(for: $0) == .manualAssignment }) {
             restoreSavedLayout()
         }
 
@@ -1316,10 +1316,39 @@ class AppState: ObservableObject {
         accessibilityPollTask?.cancel()
     }
     
+    /// Selects only screens currently configured for Manual mode that do not already have an active layout.
+    /// Prevents startup restoration from pulling `.none`, `.dragSnap`, or `.autoTiling` screens into `layoutManager`.
+    nonisolated static func manualScreensEligibleForSavedRestore(
+        screenModes: [(screenID: String, mode: TilingMode)],
+        activeLayoutScreenIDs: Set<String>
+    ) -> [String] {
+        screenModes.compactMap { screenID, mode in
+            guard mode == .manualAssignment, !activeLayoutScreenIDs.contains(screenID) else {
+                return nil
+            }
+            return screenID
+        }
+    }
+
     /// Restore saved layout from previous session (for grouping)
-    /// Restores layouts for ALL screens, not just the active one
+    /// Restores layouts only for screens currently in Manual mode.
     private func restoreSavedLayout() {
-        debugLog("AppState"," Attempting to restore saved layout for all screens...")
+        guard !isPaused else { return }
+        debugLog("AppState"," Attempting to restore saved layout for Manual screens...")
+
+        let screenModes = NSScreen.screens.map { screen in
+            (screenID: screenManager.identifier(for: screen), mode: mode(for: screen))
+        }
+        let eligibleScreenIDs = Set(
+            Self.manualScreensEligibleForSavedRestore(
+                screenModes: screenModes,
+                activeLayoutScreenIDs: Set(layoutManager.screensWithActiveLayouts)
+            )
+        )
+        guard !eligibleScreenIDs.isEmpty else {
+            debugLog("AppState", " No inactive Manual screens eligible for saved layout restore")
+            return
+        }
         
         let currentWindows = windowManager.enumerateWindows()
         debugLog("AppState"," Found \(currentWindows.count) current windows")
@@ -1328,6 +1357,9 @@ class AppState: ObservableObject {
         
         for screen in NSScreen.screens {
             let screenID = screenManager.identifier(for: screen)
+            guard eligibleScreenIDs.contains(screenID), mode(for: screen) == .manualAssignment else {
+                continue
+            }
             // Use per-screen spaceID (each display can have independent Spaces)
             let screenSpaceID = spaceID(for: screen)
             
@@ -1350,6 +1382,7 @@ class AppState: ObservableObject {
             let windowsOnScreen = currentWindows.filter { window in
                 let windowScreen = screenManager.screen(for: window)
                 return screenManager.identifier(for: windowScreen) == screenID
+                    && !isWindowFloating(windowID: window.windowID)
             }
             
             if layoutManager.restoreLayout(
@@ -1357,6 +1390,7 @@ class AppState: ObservableObject {
                 template: template,
                 currentWindows: windowsOnScreen,
                 forScreenID: screenID,
+                spaceID: screenSpaceID,
                 allowIdentityFallbackWithoutOverlap: needsResync
             ) {
                 debugLog("AppState"," ✅ Layout restored for screen '\(screenID)' (resync=\(needsResync))")
