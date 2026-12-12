@@ -38,6 +38,7 @@ struct SettingsBackupTests {
             let blob = Data(#"{"zones":[0.04039062499999996,1]}"#.utf8)
             let color = Data([0x62, 0x70, 0x6C, 0x69, 0x73, 0x74, 0x00, 0xFF])
             source.set(true, forKey: "showsSpaceBar")
+            source.set(false, forKey: "snapBackEnabled")
             source.set(8.5, forKey: "windowGap")
             source.set("glass", forKey: "spaceBarStyle")
             source.set(["com.apple.Terminal", "com.apple.Safari"], forKey: "ignoredApps")
@@ -61,6 +62,7 @@ struct SettingsBackupTests {
             try withStore { target, targetTemplates in
                 try SettingsBackup.apply(archive, to: target, templatesFile: targetTemplates)
                 #expect(target.object(forKey: "showsSpaceBar") as? Bool == true)
+                #expect(target.object(forKey: "snapBackEnabled") as? Bool == false)
                 #expect(target.double(forKey: "windowGap") == 8.5)
                 #expect(target.string(forKey: "spaceBarStyle") == "glass")
                 #expect(target.stringArray(forKey: "ignoredApps") == ["com.apple.Terminal", "com.apple.Safari"])
@@ -146,9 +148,11 @@ struct SettingsBackupTests {
         #expect(archive.customTemplates == nil)
         try withStore { target, templates in
             target.set("glass", forKey: "spaceBarStyle")
+            target.set(false, forKey: "snapBackEnabled")
             try SettingsBackup.apply(archive, to: target, templatesFile: templates)
             #expect(target.double(forKey: "windowGap") == 4)
             #expect(target.object(forKey: "spaceBarStyle") == nil)
+            #expect(target.object(forKey: "snapBackEnabled") == nil)
             #expect(target.object(forKey: "settingFromTheFuture") == nil)
             // The file says nothing about custom layouts, so they are left as they were
             #expect(!FileManager.default.fileExists(atPath: templates.path))
@@ -196,6 +200,7 @@ struct SettingsBackupTests {
             ("windowGap", #"{"app":"Rapto","format":1,"settings":{"windowGap":true}}"#),
             ("showsSpaceBar", #"{"app":"Rapto","format":1,"settings":{"showsSpaceBar":"yes"}}"#),
             ("showsSpaceBar", #"{"app":"Rapto","format":1,"settings":{"showsSpaceBar":1}}"#),
+            ("snapBackEnabled", #"{"app":"Rapto","format":1,"settings":{"snapBackEnabled":"yes"}}"#),
             ("ignoredApps", #"{"app":"Rapto","format":1,"settings":{"ignoredApps":[123]}}"#),
             ("focusModeZone", #"{"app":"Rapto","format":1,"settings":{"focusModeZone":{"x":"bad"}}}"#),
             ("highlightColor", #"{"app":"Rapto","format":1,"settings":{"highlightColor":{"$data":"***"}}}"#),

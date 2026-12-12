@@ -299,31 +299,85 @@ class AppState: ObservableObject {
         }
     }
     
+    static let snapBackPreferenceKey = "snapBackEnabled"
+
+    /// The user's single-display Snap Back preference, stored separately from the multi-monitor lock.
+    var snapBackUserPreference: Bool = true
+    private var isApplyingMultiMonitorSnapBackSync: Bool = false
+
     /// Automatically enabled and locked in multi-monitor setups (required for cross-screen move detection)
     @Published var snapBackEnabled: Bool = true {
         didSet {
             if isMultiMonitor && !snapBackEnabled {
-                // Re-enable on the next run loop pass, outside this didSet
+                // Re-enable on the next run loop pass, outside this didSet,
+                // without overwriting the user's single-display choice.
                 DispatchQueue.main.async { [weak self] in
-                    self?.snapBackEnabled = true
+                    guard let self, self.isMultiMonitor else { return }
+                    self.syncSnapBackForMonitorCount()
                 }
                 return
             }
-            
-            if snapBackEnabled {
-                if !isPaused && currentMode == .manualAssignment {
-                    snapBackService?.start()
+
+            if !isApplyingMultiMonitorSnapBackSync && !isMultiMonitor {
+                snapBackUserPreference = snapBackEnabled
+                if let defaults = effectiveSnapBackDefaults {
+                    defaults.set(snapBackUserPreference, forKey: Self.snapBackPreferenceKey)
                 }
-            } else {
-                // Only stop the service, don't clear the layout
-                // Layout should persist for grouping and other features
-                snapBackService?.stop()
             }
+
+            guard isReadyForLivePreferenceSideEffects else { return }
+            syncSnapBackServiceState()
+        }
+    }
+
+    private var effectiveSnapBackDefaults: UserDefaults? {
+        snapBackPreferenceDefaults ?? (startsServices ? .standard : nil)
+    }
+
+    func loadSnapBackPreference(from defaults: UserDefaults = .standard) {
+        if let saved = defaults.object(forKey: Self.snapBackPreferenceKey) as? Bool {
+            snapBackUserPreference = saved
+        } else {
+            snapBackUserPreference = true
+        }
+        syncSnapBackForMonitorCount()
+    }
+
+    /// Enforces Snap Back on 2+ displays and restores the user's saved single-display choice on 1 display.
+    func syncSnapBackForMonitorCount() {
+        let effective = isMultiMonitor ? true : snapBackUserPreference
+        if snapBackEnabled != effective {
+            isApplyingMultiMonitorSnapBackSync = true
+            snapBackEnabled = effective
+            isApplyingMultiMonitorSnapBackSync = false
+            if isMultiMonitor {
+                logger.info("Multi-monitor detected: auto-enabled Snap Back for cross-screen move detection")
+            } else {
+                logger.info("Single monitor detected: restored saved Snap Back preference (\(effective))")
+            }
+        } else if isReadyForLivePreferenceSideEffects {
+            syncSnapBackServiceState()
+        }
+    }
+
+    func syncSnapBackServiceState() {
+        guard !isPaused else { return }
+        guard snapBackEnabled else {
+            // Only stop the service, don't clear the layout
+            // Layout should persist for grouping and other features
+            snapBackService?.stop()
+            return
+        }
+        for screen in screenManager.allScreens() {
+            let screenID = screenManager.identifier(for: screen)
+            guard !isScreenPendingResume(screenID),
+                  mode(for: screen) == .manualAssignment else { continue }
+            snapBackService?.start(forScreenID: screenID)
         }
     }
     
     var isMultiMonitor: Bool {
-        NSScreen.screens.count > 1
+        screenManager.isMultiMonitor
     }
     
     /// Whether window swap requires holding Control key (default: true)
@@ -465,14 +519,8 @@ class AppState: ObservableObject {
             if startsServices {
                 UserDefaults.standard.set(focusModeEnabled, forKey: "focusModeEnabled")
             }
-            guard !isPaused else { return }
-            if focusModeEnabled {
-                focusModeService?.start()
-                focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
-                // Hotkey is registered via hotkeyManager in applyHotkeyPreset()
-            } else {
-                focusModeService?.stop()
-            }
+            guard !isPaused, isReadyForLivePreferenceSideEffects else { return }
+            syncFocusModeServiceState()
         }
     }
     
@@ -607,6 +655,12 @@ class AppState: ObservableObject {
                 UserDefaults.standard.set(isGroupingEnabled, forKey: "isGroupingEnabled")
             }
             windowSwapService?.isGroupingEnabled = isGroupingEnabled
+            guard !isPaused, isReadyForLivePreferenceSideEffects else { return }
+            if shouldUpdateHotkeysOnPreferenceChange {
+                updateGroupCyclingHotkey()
+            }
+            syncGroupingObservers()
+            groupIndicatorManager?.updateIndicators()
             // Group membership itself lives in layoutManager.state.slots
         }
     }
@@ -635,6 +689,8 @@ class AppState: ObservableObject {
             if startsServices {
                 UserDefaults.standard.set(autoGroupSameApp, forKey: "autoGroupSameApp")
             }
+            guard !isPaused, isReadyForLivePreferenceSideEffects else { return }
+            syncGroupingObservers()
         }
     }
     
@@ -1154,6 +1210,29 @@ class AppState: ObservableObject {
 
     @Published var activeHotkeyPreset: HotkeyPresetType = .rapto
 
+    /// Optional test override for hotkey preset resolution using harmless unused keys.
+    var hotkeyPresetOverride: HotkeyPreset?
+
+    /// Optional isolated UserDefaults for Snap Back preference persistence in unit tests.
+    var snapBackPreferenceDefaults: UserDefaults?
+
+    /// Single Combine subscription for `focusModeService.$focusedWindows`, bound idempotently.
+    var focusModeCancellable: AnyCancellable?
+    var boundFocusModeServiceID: ObjectIdentifier?
+
+    /// Live hotkey operations run in production and in tests that supply a safe unused-key preset.
+    var shouldManageHotkeys: Bool {
+        startsServices || hotkeyPresetOverride != nil
+    }
+
+    var shouldUpdateHotkeysOnPreferenceChange: Bool {
+        (startsServices && hasFinishedLaunchSetup) || hotkeyPresetOverride != nil
+    }
+
+    var isReadyForLivePreferenceSideEffects: Bool {
+        !startsServices || hasFinishedLaunchSetup
+    }
+
     /// Unified per-zone window selection during Manual overlay assignment (primary + grouped windows).
     @Published var overlaySelection = OverlayZoneSelection()
 
@@ -1342,8 +1421,6 @@ class AppState: ObservableObject {
         
         setupWindowRepositioningSubscription()
         
-        setupFocusMode()
-        
         // Hide border and group indicators while Mission Control is open
         observeMissionControl()
         
@@ -1367,6 +1444,9 @@ class AppState: ObservableObject {
         
         // Load saved settings (this will trigger mode change handling)
         loadSavedSettings()
+
+        // Configure Focus Mode after loading saved preferences so a disabled cold start stays idle
+        setupFocusMode()
         
         // Give auto-tiling service access to all templates AFTER loading custom templates
         self.autoTilingService?.allTemplates = allTemplates
@@ -1406,9 +1486,7 @@ class AppState: ObservableObject {
         // on an empty screen also applies to windows opened there later
         applyInitialModesToAllScreens()
         
-        if isGroupingEnabled && autoGroupSameApp {
-            setupWindowMonitoring()
-        }
+        syncGroupingObservers()
         
         // Try to restore saved layouts on any Manual screen that does not yet have an active layout
         if !isPaused && isGroupingEnabled && NSScreen.screens.contains(where: { mode(for: $0) == .manualAssignment }) {
@@ -1768,6 +1846,7 @@ class AppState: ObservableObject {
         loadFocusModeZone()
         loadFocusModeDoubleTapModifier()
         loadFloatingDoubleTapSettings()
+        loadSnapBackPreference(from: defaults)
         
         let validTemplateIDs = Set(allTemplates.map(\.id))
         let dominantProfile = DisplayProfile.dominant(for: screenManager.allScreens())

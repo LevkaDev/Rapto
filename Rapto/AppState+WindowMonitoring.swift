@@ -14,7 +14,20 @@ import UserNotifications
 private let logger = Logger(subsystem: "app.rapto.mac", category: "AppState")
 extension AppState {
     // MARK: - Window Monitoring
-    
+
+    /// Starts or stops grouping observers to match the current `isGroupingEnabled` and `autoGroupSameApp` settings.
+    func syncGroupingObservers() {
+        guard !isPaused else { return }
+        if isGroupingEnabled && autoGroupSameApp {
+            setupManualModeGroupingObservers()
+            if !isManualGroupingObserversActive {
+                setupWindowMonitoring()
+            }
+        } else {
+            removeManualModeGroupingObservers()
+        }
+    }
+
     /// Setup lightweight window monitoring for grouping (event-based, no polling)
     func setupWindowMonitoring() {
         guard !isPaused, !isGlobalWindowMonitoringActive else { return }

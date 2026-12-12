@@ -21,29 +21,77 @@ extension AppState {
     
     func setupGroupCyclingHotkeys() {
         debugLog("AppState"," setupGroupCyclingHotkeys: isGroupingEnabled=\(isGroupingEnabled)")
-        guard isGroupingEnabled else {
-            debugLog("AppState"," Grouping disabled, not registering group cycling hotkey")
+        updateGroupCyclingHotkey()
+    }
+
+    func currentHotkeyPreset() -> HotkeyPreset {
+        if let override = hotkeyPresetOverride {
+            return override
+        }
+        let storage = HotkeyPresetStorage()
+        return activeHotkeyPreset == .custom
+            ? storage.loadCustomPreset()
+            : HotkeyPreset.preset(for: activeHotkeyPreset)
+    }
+
+    func updateFocusModeHotkey(using preset: HotkeyPreset? = nil) {
+        guard focusModeEnabled,
+              let fullscreen = (preset ?? currentHotkeyPreset()).bindings[.toggleFullscreen] else {
+            hotkeyManager.unregisterFullscreenHotkey()
             return
         }
-        
-        let tabKeyCode: UInt32 = 0x30
-        let modifiers = UInt32(controlKey)
-        
-        debugLog("AppState"," Registering group cycling: Control+Tab")
-        
-        hotkeyManager.registerGroupCyclingHotkey(
-            keyCode: tabKeyCode,
-            modifiers: modifiers
+        hotkeyManager.registerFullscreenHotkey(
+            keyCode: fullscreen.keyCode,
+            modifiers: fullscreen.modifiers
         ) { [weak self] in
             Task { @MainActor in
-                debugLog("AppState"," Control+Tab pressed - cycling windows")
+                self?.toggleFullscreen()
+            }
+        }
+    }
+
+    func updateGroupCyclingHotkey(using preset: HotkeyPreset? = nil) {
+        guard isGroupingEnabled,
+              let forward = (preset ?? currentHotkeyPreset()).bindings[.cycleGroupForward] else {
+            hotkeyManager.unregisterGroupCyclingHotkeys()
+            return
+        }
+        hotkeyManager.registerGroupCyclingHotkey(
+            keyCode: forward.keyCode,
+            modifiers: forward.modifiers
+        ) { [weak self] in
+            Task { @MainActor in
                 self?.cycleActiveWindowGroup(direction: .forward)
+            }
+        }
+    }
+
+    func updateMultiMonitorHotkeys(using preset: HotkeyPreset? = nil) {
+        guard screenManager.isMultiMonitor else {
+            hotkeyManager.unregisterWindowMoveHotkeys()
+            return
+        }
+        let resolvedPreset = preset ?? currentHotkeyPreset()
+        var moveToScreenBindings: [(keyCode: UInt32, modifiers: UInt32, direction: HotkeyManager.MoveToScreenDirection)] = []
+        if let moveLeft = resolvedPreset.bindings[.moveToScreenLeft] {
+            moveToScreenBindings.append((moveLeft.keyCode, moveLeft.modifiers, .left))
+        }
+        if let moveRight = resolvedPreset.bindings[.moveToScreenRight] {
+            moveToScreenBindings.append((moveRight.keyCode, moveRight.modifiers, .right))
+        }
+        if moveToScreenBindings.isEmpty {
+            hotkeyManager.unregisterWindowMoveHotkeys()
+        } else {
+            hotkeyManager.registerWindowMoveHotkeysWithBindings(moveToScreenBindings) { [weak self] direction in
+                Task { @MainActor in
+                    self?.moveWindowToScreen(direction: direction)
+                }
             }
         }
     }
     
     private func toggleGroupForFrontmostWindow() {
-        guard !isPaused else { return }
+        guard !isPaused, isGroupingEnabled else { return }
         guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
             logger.warning("toggleGroup: no focused app")
             return
@@ -131,6 +179,9 @@ extension AppState {
     func cycleActiveWindowGroup(direction: CycleDirection) -> RaptoActionResult {
         guard !isPaused else {
             return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        guard isGroupingEnabled else {
+            return .failed("Window grouping is turned off in Settings.")
         }
         let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
         guard let focusedWindow = resolveFocusedWindowForAction(in: windows) else {
@@ -1049,8 +1100,11 @@ extension AppState {
     // MARK: - Hotkey Preset Integration
 
     func applyHotkeyPreset(_ presetType: HotkeyPresetType) {
-        let storage = HotkeyPresetStorage()
-        let preset = presetType == .custom ? storage.loadCustomPreset() : HotkeyPreset.preset(for: presetType)
+        let preset = hotkeyPresetOverride ?? (
+            presetType == .custom
+                ? HotkeyPresetStorage().loadCustomPreset()
+                : HotkeyPreset.preset(for: presetType)
+        )
         
         activeHotkeyPreset = presetType
         
@@ -1153,16 +1207,7 @@ extension AppState {
             hotkeyManager.unregisterTemplateHotkey(templateID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         }
         
-        if let fullscreen = preset.bindings[.toggleFullscreen] {
-            hotkeyManager.registerFullscreenHotkey(
-                keyCode: fullscreen.keyCode,
-                modifiers: fullscreen.modifiers
-            ) { [weak self] in
-                Task { @MainActor in
-                    self?.toggleFullscreen()
-                }
-            }
-        }
+        updateFocusModeHotkey(using: preset)
         
         if let restoreLayout = preset.bindings[.restoreLayout] {
             hotkeyManager.registerRestoreLayoutHotkey(
@@ -1224,19 +1269,7 @@ extension AppState {
         registerSwapHotkeys(from: preset)
         registerMoveHotkeys(from: preset)
         
-        if let forward = preset.bindings[.cycleGroupForward] {
-            hotkeyManager.registerGroupCyclingHotkey(
-                keyCode: forward.keyCode,
-                modifiers: forward.modifiers
-            ) { [weak self] in
-                Task { @MainActor in
-                    self?.cycleActiveWindowGroup(direction: .forward)
-                }
-            }
-        } else {
-            // Also releases the default Control+Tab registered at launch
-            hotkeyManager.unregisterGroupCyclingHotkeys()
-        }
+        updateGroupCyclingHotkey(using: preset)
         
         if let toggleIndicators = preset.bindings[.toggleGroupIndicators] {
             hotkeyManager.registerAdditionalHotkeyWithID(
@@ -1273,24 +1306,7 @@ extension AppState {
             hotkeyManager.unregisterMainHotkey()
         }
         
-        var moveToScreenBindings: [(keyCode: UInt32, modifiers: UInt32, direction: HotkeyManager.MoveToScreenDirection)] = []
-        if screenManager.isMultiMonitor {
-            if let moveLeft = preset.bindings[.moveToScreenLeft] {
-                moveToScreenBindings.append((moveLeft.keyCode, moveLeft.modifiers, .left))
-            }
-            if let moveRight = preset.bindings[.moveToScreenRight] {
-                moveToScreenBindings.append((moveRight.keyCode, moveRight.modifiers, .right))
-            }
-        }
-        if moveToScreenBindings.isEmpty {
-            hotkeyManager.unregisterWindowMoveHotkeys()
-        } else {
-            hotkeyManager.registerWindowMoveHotkeysWithBindings(moveToScreenBindings) { [weak self] direction in
-                Task { @MainActor in
-                    self?.moveWindowToScreen(direction: direction)
-                }
-            }
-        }
+        updateMultiMonitorHotkeys(using: preset)
         
         let slotActions: [HotkeyAction] = [
             .focusSlot1, .focusSlot2, .focusSlot3, .focusSlot4, .focusSlot5,

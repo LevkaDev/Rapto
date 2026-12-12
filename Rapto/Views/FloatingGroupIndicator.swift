@@ -346,7 +346,7 @@ class FloatingGroupIndicatorManager {
             return
         }
 
-        if appState.groupIndicatorsHidden {
+        if !appState.isGroupingEnabled || appState.groupIndicatorsHidden {
             hideAll()
             return
         }

@@ -33,6 +33,10 @@
 - Drag to Snap windows on inactive desktops still adjust cleanly after a display resolution change even if Rapto restarts before you switch back to that desktop.
 - Window Flow now updates window titles when you switch tabs or documents in the same window, even without Screen Recording permission.
 - Window Flow keeps tracking recent window order accurately when you switch to another app through Window Flow and then switch between documents inside that app.
+- Turning Focus Mode off now releases its keyboard shortcut right away, and turning it back on—even after launching Rapto with Focus Mode disabled—immediately restores your shortcut, double-click key, and custom Focus Zone without restarting.
+- Multi-display shortcuts for moving windows between screens now update automatically when you connect or disconnect a display, without having to reapply your shortcut preset.
+- Turning Window Grouping or Auto-group Same App on or off in Settings now takes effect immediately on active Manual layouts without restarting or reapplying the layout.
+- Your single-display Snap Back preference is now saved across restarts, included in settings export and import, and automatically restored when you disconnect an external display.
 
 ---
 

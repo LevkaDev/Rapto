@@ -91,20 +91,26 @@ extension AppState {
     }
 
     // MARK: - Focus Mode Setup
-    
+
     func setupFocusMode() {
-        focusModeService?.onWindowExpanded = { [weak self] windowID, targetFrame, screen in
+        bindFocusModeServiceIfNeeded()
+        syncFocusModeServiceState()
+    }
+
+    /// Binds Focus Mode callbacks and `$focusedWindows` observation at most once per service instance.
+    func bindFocusModeServiceIfNeeded() {
+        guard let focusModeService else {
+            focusModeCancellable = nil
+            boundFocusModeServiceID = nil
+            return
+        }
+        focusModeService.onWindowExpanded = { [weak self] windowID, targetFrame, screen in
             self?.didExpandFocusModeWindow(windowID: windowID, targetFrame: targetFrame, on: screen)
         }
-        guard focusModeEnabled else { return }
-        
-        focusModeService?.start()
-        focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
-        focusModeService?.doubleTapModifier = focusModeDoubleTapModifier
-        focusModeService?.customZone = focusModeZone
-        // Hotkey is registered via hotkeyManager in applyHotkeyPreset()
-        
-        focusModeService?.$focusedWindows
+        let serviceID = ObjectIdentifier(focusModeService)
+        guard boundFocusModeServiceID != serviceID else { return }
+        boundFocusModeServiceID = serviceID
+        focusModeCancellable = focusModeService.$focusedWindows
             .map { Set($0.keys) }
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
@@ -114,7 +120,22 @@ extension AppState {
                 }
                 self?.groupIndicatorManager?.updateIndicators()
             }
-            .store(in: &cancellables)
+    }
+
+    func syncFocusModeServiceState() {
+        guard !isPaused else { return }
+        if focusModeEnabled {
+            bindFocusModeServiceIfNeeded()
+            focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
+            focusModeService?.doubleTapModifier = focusModeDoubleTapModifier
+            focusModeService?.customZone = focusModeZone
+            focusModeService?.start()
+        } else {
+            focusModeService?.stop()
+        }
+        if shouldUpdateHotkeysOnPreferenceChange {
+            updateFocusModeHotkey()
+        }
     }
 
     // MARK: - Floating Window Restore & Filtering Policies

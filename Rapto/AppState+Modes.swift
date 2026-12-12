@@ -197,12 +197,14 @@ extension AppState {
                 snapshotActiveLayoutsForPause(abortedResizeScreenID: abortedResizeScreenID)
             }
             autoTilingService?.stop()
+            snapBackService?.stop()
+            removeManualModeGroupingObservers()
             if startsServices {
                 dragSnapService?.stop()
-                snapBackService?.stop()
                 windowSwapService?.stop()
                 windowHighlightService?.stop()
-                removeManualModeGroupingObservers()
+            }
+            if shouldManageHotkeys {
                 checkPassthroughState()
             }
             logger.info("Rapto paused: window management and shortcuts suspended")
@@ -210,7 +212,14 @@ extension AppState {
             return
         }
         guard startsServices || pauseResumeActionsOverride != nil else {
+            syncSnapBackForMonitorCount()
             reconcileFocusModeStateOnResume()
+            if shouldManageHotkeys {
+                updateGroupCyclingHotkey()
+                updateMultiMonitorHotkeys()
+                checkPassthroughState()
+            }
+            syncGroupingObservers()
             applyDeferredGapChangesIfNeeded()
             if let beforePause = ignoredAppsBeforePause {
                 deferredIgnoredBundleIDsForSavedDesktops.formUnion(ignoredApps.subtracting(beforePause))
@@ -323,16 +332,18 @@ extension AppState {
             },
             setupGlobalServices: { [weak self] in
                 guard let self else { return }
-                if self.isMultiMonitor && !self.snapBackEnabled {
-                    self.snapBackEnabled = true
+                self.syncSnapBackForMonitorCount()
+                if self.shouldManageHotkeys {
+                    self.updateFocusModeHotkey()
+                    self.updateGroupCyclingHotkey()
+                    self.updateMultiMonitorHotkeys()
                 }
                 self.checkPassthroughState()
-                if self.isGroupingEnabled && self.autoGroupSameApp {
-                    self.setupWindowMonitoring()
-                }
+                self.syncGroupingObservers()
             },
             finalizeResume: { [weak self] in
                 guard let self else { return }
+                self.syncGroupingObservers()
                 self.setupSwapHotkeys()
                 self.updateHighlightForCurrentMode()
                 self.groupIndicatorManager?.updateIndicators()
@@ -345,12 +356,18 @@ extension AppState {
 
     func reconcileFocusModeStateOnResume() {
         if focusModeEnabled {
+            bindFocusModeServiceIfNeeded()
+            focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
+            focusModeService?.doubleTapModifier = focusModeDoubleTapModifier
+            focusModeService?.customZone = focusModeZone
             focusModeService?.setPaused(false)
             focusModeService?.start()
-            focusModeService?.doubleTapEnabled = focusModeDoubleTapEnabled
         } else {
             focusModeService?.stop()
             focusModeService?.setPaused(false)
+        }
+        if shouldManageHotkeys {
+            updateFocusModeHotkey()
         }
     }
 

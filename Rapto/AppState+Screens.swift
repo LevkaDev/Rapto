@@ -149,6 +149,13 @@ extension AppState {
         guard UserSession.isActive, !isPaused else { return }
         let screenCount = screenManager.screenCount
         logger.info("Screen configuration changed: \(screenCount) screen(s) connected")
+
+        // Reconcile display-count-dependent settings and hotkeys immediately so single/multi-monitor
+        // state is up to date even before reconnected layouts restore or a 3 s disconnect check finishes.
+        syncSnapBackForMonitorCount()
+        if shouldManageHotkeys {
+            updateMultiMonitorHotkeys()
+        }
         
         let connectedScreenIDs = Set(screenManager.allScreens().map { screenManager.identifier(for: $0) })
         
@@ -167,6 +174,7 @@ extension AppState {
                 guard let self, !Task.isCancelled, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
                 self.handleScreensChanged(confirmScreenLoss: true)
             }
+            objectWillChange.send()
             return
         }
         
@@ -266,13 +274,6 @@ extension AppState {
         cleanupWindowsOnWrongScreens()
         
         groupIndicatorManager?.updateIndicators()
-        
-        // Auto-enable Snap Back when second monitor is connected
-        // Required for cross-screen move detection in multi-monitor setup
-        if isMultiMonitor && !snapBackEnabled {
-            snapBackEnabled = true
-            logger.info("Multi-monitor detected: auto-enabled Snap Back for cross-screen move detection")
-        }
         
         objectWillChange.send()
     }

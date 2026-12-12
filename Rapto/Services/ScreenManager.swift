@@ -102,7 +102,13 @@ class ScreenManager {
         return NSScreen.screens.count
     }
     
+    /// Optional test override for multi-monitor detection so unit tests can exercise 1 -> 2 -> 1 transitions.
+    var isMultiMonitorOverride: Bool?
+
     var isMultiMonitor: Bool {
+        if let isMultiMonitorOverride {
+            return isMultiMonitorOverride
+        }
         return NSScreen.screens.count > 1
     }
     
