@@ -506,6 +506,7 @@ class HotkeyManager {
     
     /// Whether a press of the group cycling shortcut reaches its handler
     var hasGroupCyclingHotkey: Bool { !additionalHotkeys.isEmpty }
+    var hasStoredGroupCyclingHotkey: Bool { !storedAdditionalHotkeys.isEmpty }
     
     // MARK: - Additional Hotkeys (Generic)
     
@@ -606,6 +607,9 @@ class HotkeyManager {
     }
     
     private var windowMoveHotkeys: [HotkeyEntry] = []
+
+    var windowMoveHotkeyCount: Int { windowMoveHotkeys.count }
+    var storedWindowMoveHotkeyCount: Int { storedWindowMoveHotkeys.count }
     
     /// Internal: Register a single window move hotkey (used by resume)
     private func registerWindowMoveHotkeyInternal(keyCode: UInt32, modifiers: UInt32, direction: MoveToScreenDirection, handler: @escaping (MoveToScreenDirection) -> Void) {
@@ -1001,6 +1005,9 @@ class HotkeyManager {
     // MARK: - Fullscreen Toggle Hotkey
     
     private var fullscreenHotkey: HotkeyEntry?
+
+    var hasFullscreenHotkey: Bool { fullscreenHotkey != nil }
+    var hasStoredFullscreenHotkey: Bool { storedFullscreenHotkey != nil }
     
     func registerFullscreenHotkey(
         keyCode: UInt32,

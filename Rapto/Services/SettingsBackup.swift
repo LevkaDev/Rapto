@@ -44,7 +44,7 @@ enum SettingsBackup {
         "defaultModeForNewSpaces", "defaultTemplateForNewSpaces",
         "isGroupingEnabled", "enableScrollToSwitch", "autoGroupSameApp",
         "groupIndicatorSize", "groupIndicatorPosition", "groupIndicatorOrientation", "groupIndicatorsHidden",
-        "swapRequiresOption", "moveRequiresShift", "minimizeOthersOnApply",
+        "swapRequiresOption", "moveRequiresShift", "minimizeOthersOnApply", "snapBackEnabled",
         "autoTilingPreferences", "SUEnableAutomaticChecks",
         // Appearance
         "appTheme", "settingsTheme", "showsSpaceBar", "spaceBarPresentation", "spaceBarStyle", "spaceBarMoveFollowsWindow",
@@ -69,7 +69,7 @@ enum SettingsBackup {
              "redirectNewWindowsToAppMonitor",
              "isGroupingEnabled", "enableScrollToSwitch", "autoGroupSameApp",
              "groupIndicatorsHidden",
-             "swapRequiresOption", "moveRequiresShift", "minimizeOthersOnApply",
+             "swapRequiresOption", "moveRequiresShift", "minimizeOthersOnApply", "snapBackEnabled",
              "SUEnableAutomaticChecks",
              "showsSpaceBar", "spaceBarMoveFollowsWindow",
              "highlightActiveWindow", "disableHighlightInDragSnapMode",

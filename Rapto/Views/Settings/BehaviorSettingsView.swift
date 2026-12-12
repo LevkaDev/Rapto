@@ -256,14 +256,18 @@ struct BehaviorSettingsView: View {
                         .toggleStyle(.neu)
                 }
 
-                // Multi-monitor requires Snap Back for cross-screen move detection
-                if !appState.isMultiMonitor {
-                    Divider()
+                Divider()
 
-                    SettingsRow("Snap Back", subtitle: "Windows return to their assigned slot after dragging") {
-                        Toggle("", isOn: $appState.snapBackEnabled)
-                            .toggleStyle(.neu)
-                    }
+                // Multi-monitor requires Snap Back for cross-screen move detection
+                SettingsRow(
+                    "Snap Back",
+                    subtitle: appState.isMultiMonitor
+                        ? "Always on with multiple displays. Your single-display choice returns on one display"
+                        : "Windows return to their assigned slot after dragging"
+                ) {
+                    Toggle("", isOn: $appState.snapBackEnabled)
+                        .toggleStyle(.neu)
+                        .disabled(appState.isMultiMonitor)
                 }
             }
 
