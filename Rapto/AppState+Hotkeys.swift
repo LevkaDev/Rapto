@@ -542,31 +542,18 @@ extension AppState {
         let zoneCount = template.zones.count
         debugLog("AppState"," applyTemplateDirectly: template='\(template.name)' (\(zoneCount) zones) on screen '\(screenID)', groupingEnabled=\(isGroupingEnabled)")
         
-        var allWindows: [WindowInfo] = []
-        
         let screenState = layoutManager.state(forScreenID: screenID)
-        if screenState.isActive {
-            // Use windows from current layout (preserves order and grouping info)
-            allWindows = screenState.allWindows
-            debugLog("AppState"," Using \(allWindows.count) windows from current layout")
+        let prioritizedWindows = screenState.isActive ? screenState.allWindows : []
+        if !prioritizedWindows.isEmpty {
+            debugLog("AppState"," Prioritizing \(prioritizedWindows.count) windows from current layout")
         }
         
-        // Also get fresh windows to catch any new ones; other displays keep their windows
+        // Get fresh windows on this display, excluding floating windows; other displays keep their windows
         let allFreshWindows = windowManager.enumerateWindows()
-        let freshWindows = allFreshWindows.filter { window in
+        let freshOnScreen = allFreshWindows.filter { window in
             screenManager.identifier(for: screenManager.screen(for: window)) == screenID
         }
-        let existingIDs = Set(allWindows.map { $0.windowID })
-        for fresh in freshWindows {
-            if !existingIDs.contains(fresh.windowID) {
-                allWindows.append(fresh)
-            }
-        }
-        
-        // Update window info with fresh data (positions may have changed)
-        allWindows = allWindows.compactMap { window in
-            freshWindows.first(where: { $0.windowID == window.windowID })
-        }
+        let allWindows = excludingFloatingWindows(freshOnScreen, prioritizedWindows: prioritizedWindows)
         
         debugLog("AppState"," Total windows to distribute: \(allWindows.count)")
         
@@ -743,7 +730,7 @@ extension AppState {
         
         debugLog("AppState", " applyTemplateToScreen: template='\(template.name)' to screen '\(screenID)'")
         
-        let allWindows = windowManager.enumerateWindows()
+        let allWindows = excludingFloatingWindows(windowManager.enumerateWindows())
         let windowsOnScreen = allWindows.filter { window in
             let windowScreen = screenManager.screen(for: window)
             return screenManager.identifier(for: windowScreen) == screenID
@@ -871,7 +858,9 @@ extension AppState {
             let frame = slotFrames.indices.contains(slotIndex) ? (slotFrames[slotIndex] ?? zoneFrame) : zoneFrame
             layoutManager.updateSlotFrame(slotIndex, frame: frame, forScreenID: screenID)
             
-            let windows = slotAssignments.indices.contains(slotIndex) ? slotAssignments[slotIndex] : []
+            let windows = slotAssignments.indices.contains(slotIndex)
+                ? excludingFloatingWindows(slotAssignments[slotIndex])
+                : []
             for (windowIndex, window) in windows.enumerated() {
                 _ = accessibilityService.setWindowFrame(window, frame: frame)
                 if windowIndex == 0 {

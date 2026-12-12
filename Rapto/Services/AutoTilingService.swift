@@ -321,6 +321,41 @@ class AutoTilingService: ObservableObject {
         }
     }
 
+    /// Drops any remembered pre-float Auto Tiling snapshot for `windowID` (used when the window
+    /// is explicitly moved into another layout or unfloated on a different desktop).
+    func forgetFloatedLayout(for windowID: CGWindowID) {
+        floatedLayouts.removeValue(forKey: windowID)
+    }
+
+    /// Pure state transition updating per-screen known window sets after an explicit placement
+    /// such as `rapto move slot`: removes `windowID` from all other screens and inserts it on
+    /// `screenID` when `screenID` is active in Auto Tiling.
+    nonisolated static func syncKnownWindow(
+        _ knownByScreen: inout [String: Set<CGWindowID>],
+        windowID: CGWindowID,
+        onScreenID screenID: String,
+        activeScreens: Set<String>
+    ) {
+        for otherScreenID in knownByScreen.keys where otherScreenID != screenID {
+            knownByScreen[otherScreenID]?.remove(windowID)
+        }
+        if activeScreens.contains(screenID) {
+            knownByScreen[screenID, default: []].insert(windowID)
+        }
+    }
+
+    /// Marks `windowID` as already tracked on `screenID` (and drops it from other screens' known sets)
+    /// after an explicit placement such as `rapto move slot`, so periodic Auto Tiling checks do not
+    /// misclassify it as a newly opened window and redirect it to another display.
+    func markWindowKnown(_ windowID: CGWindowID, onScreenID screenID: String) {
+        Self.syncKnownWindow(
+            &knownWindowIDsPerScreen,
+            windowID: windowID,
+            onScreenID: screenID,
+            activeScreens: activeScreens
+        )
+    }
+
     /// Call before the window leaves its slot, so unfloating can bring this layout back
     func rememberLayout(beforeFloating windowID: CGWindowID, forScreenID screenID: String) {
         guard activeScreens.contains(screenID),
@@ -682,22 +717,27 @@ class AutoTilingService: ObservableObject {
                 
                 try? await Task.sleep(nanoseconds: UInt64(verifyDelay * 1_000_000_000))
                 
-                guard !self.spaceChangeInProgress, NSEvent.pressedMouseButtons & 1 == 0 else { return }
+                guard self.isActive, !self.spaceChangeInProgress, NSEvent.pressedMouseButtons & 1 == 0 else { return }
+                guard self.activeScreens.contains(screenID),
+                      let verifyScreen = self.screenManager.screen(for: screenID) else { continue }
                 
                 let verifyPreservedIDs = self.preservedWindowIDs(forScreenID: screenID)
                 let verifyWindows = self.windowManager.enumerateWindows()
                 let verifyFiltered = self.filterEligibleWindows(verifyWindows)
-                let verifyOnScreen = self.filterWindowsOnScreen(verifyFiltered, screen: screen)
+                let verifyOnScreen = self.filterWindowsOnScreen(verifyFiltered, screen: verifyScreen)
                 let verifyEligible = verifyOnScreen.filter {
                     self.isAccessibleOrPreserved($0, knownIDs: verifyPreservedIDs)
                 }
                 let verifyIDs = Set(verifyEligible.map { $0.windowID })
-                
-                if verifyIDs != knownIDs {
+                // Re-read known IDs after the verify sleep so explicit placements (e.g. `rapto move slot`)
+                // recorded during the delay are not misclassified as newly opened windows.
+                let latestKnownIDs = self.knownWindowIDsPerScreen[screenID] ?? []
+
+                if verifyIDs != latestKnownIDs {
                     self.knownWindowIDsPerScreen[screenID] = verifyIDs
-                    
-                    let addedWindows = verifyIDs.subtracting(knownIDs)
-                    let removedWindows = knownIDs.subtracting(verifyIDs)
+
+                    let addedWindows = verifyIDs.subtracting(latestKnownIDs)
+                    let removedWindows = latestKnownIDs.subtracting(verifyIDs)
                     debugLog("AutoTiling", " Windows changed on screen \(screenID): +\(addedWindows.count) -\(removedWindows.count) (\(verifyDelay < 0.1 ? "window notification" : "timer"))")
                     self.leaveFocusMode(onScreenID: screenID)
                     

@@ -50,7 +50,7 @@ nonisolated enum CustomLayoutSaveRequirement: Equatable, Sendable {
 
 /// Pure per-zone window selection model for the Manual Layout Overlay.
 /// Each zone holds its primary window first followed by any auto-grouped windows of the same app.
-nonisolated struct OverlayZoneSelection: Equatable, Sendable {
+struct OverlayZoneSelection: Equatable {
     private(set) var zoneWindows: [[WindowInfo]] = []
 
     var primaryWindows: [WindowInfo] {
@@ -84,7 +84,7 @@ nonisolated struct OverlayZoneSelection: Equatable, Sendable {
         return groups
     }
 
-    nonisolated struct ResolvedSlot: Equatable, Sendable {
+    struct ResolvedSlot: Equatable {
         let zoneIndex: Int
         let zone: Zone
         let windows: [WindowInfo]
@@ -150,31 +150,79 @@ nonisolated struct OverlayZoneSelection: Equatable, Sendable {
 
 /// Complete, unified plan built before applying a Manual overlay selection so every primary
 /// and grouped window is positioned, protected from minimization, raised, and committed together.
-nonisolated struct OverlayApplyPlan: Equatable, Sendable {
+/// Any floating window explicitly chosen by the user is marked in `windowsToUnfloat`, while
+/// unselected floating windows stay floating and are never minimized by "Minimize Others".
+struct OverlayApplyPlan: Equatable {
     let slots: [OverlayZoneSelection.ResolvedSlot]
     let primaryWindows: [WindowInfo]
     let allWindows: [WindowInfo]
     let allWindowIDs: Set<CGWindowID>
+    let windowsToUnfloat: [WindowInfo]
     let windowsToMinimize: [WindowInfo]
 
     static func build(
         selection: OverlayZoneSelection,
         template: GridTemplate,
         screenWindows: [WindowInfo],
-        minimizeOthers: Bool
+        minimizeOthers: Bool,
+        floatingWindowIDs: Set<CGWindowID> = []
     ) -> OverlayApplyPlan {
         let slots = selection.resolvedSlots(for: template)
         let primaryWindows = slots.compactMap { $0.windows.first }
         let allWindows = slots.flatMap(\.windows)
         let allWindowIDs = Set(allWindows.map(\.windowID))
+        let windowsToUnfloat = floatingWindowIDs.isEmpty
+            ? []
+            : allWindows.filter { floatingWindowIDs.contains($0.windowID) }
         let windowsToMinimize = minimizeOthers
-            ? screenWindows.filter { !allWindowIDs.contains($0.windowID) }
+            ? screenWindows.filter { !allWindowIDs.contains($0.windowID) && !floatingWindowIDs.contains($0.windowID) }
             : []
         return OverlayApplyPlan(
             slots: slots,
             primaryWindows: primaryWindows,
             allWindows: allWindows,
             allWindowIDs: allWindowIDs,
+            windowsToUnfloat: windowsToUnfloat,
+            windowsToMinimize: windowsToMinimize
+        )
+    }
+
+    /// Filters out any floating or pending-return window whose AX repositioning failed so failed moves
+    /// preserve floating / pending-return state and never enter `layoutManager` half-tracked.
+    /// If NO selected window could be positioned at all, returns an empty plan so the existing layout
+    /// is never wiped out and Minimize Others is skipped. Every surviving window keeps its exact `zoneIndex`.
+    func committing(
+        positionedWindowIDs: Set<CGWindowID>,
+        protectedFloatingIDs: Set<CGWindowID>
+    ) -> OverlayApplyPlan {
+        if !allWindows.isEmpty && positionedWindowIDs.isEmpty {
+            return OverlayApplyPlan(
+                slots: [],
+                primaryWindows: [],
+                allWindows: [],
+                allWindowIDs: [],
+                windowsToUnfloat: [],
+                windowsToMinimize: []
+            )
+        }
+        guard !protectedFloatingIDs.isEmpty else { return self }
+        let committedSlots: [OverlayZoneSelection.ResolvedSlot] = slots.compactMap { slot in
+            let kept = slot.windows.filter { window in
+                !protectedFloatingIDs.contains(window.windowID) || positionedWindowIDs.contains(window.windowID)
+            }
+            guard !kept.isEmpty else { return nil }
+            return OverlayZoneSelection.ResolvedSlot(zoneIndex: slot.zoneIndex, zone: slot.zone, windows: kept)
+        }
+        let committedPrimaries = committedSlots.compactMap { $0.windows.first }
+        let committedAll = committedSlots.flatMap(\.windows)
+        let committedIDs = Set(committedAll.map(\.windowID))
+        let committedUnfloat = windowsToUnfloat.filter { committedIDs.contains($0.windowID) }
+        return OverlayApplyPlan(
+            slots: committedSlots,
+            primaryWindows: committedPrimaries,
+            allWindows: committedAll,
+            allWindowIDs: committedIDs,
+            windowsToUnfloat: committedUnfloat,
             windowsToMinimize: windowsToMinimize
         )
     }
@@ -191,11 +239,12 @@ extension AppState {
         currentWindows: [WindowInfo],
         screenID: String
     ) -> Bool {
+        let nonFloatingWindows = excludingFloatingWindows(currentWindows)
         let targetSpaceID = screenManager.screen(for: screenID).map { spaceID(for: $0) }
         guard layoutManager.restoreLayout(
             from: savedInfo,
             template: template,
-            currentWindows: currentWindows,
+            currentWindows: nonFloatingWindows,
             forScreenID: screenID,
             spaceID: targetSpaceID
         ) else {
@@ -204,7 +253,7 @@ extension AppState {
         
         let restoredWindows = layoutManager.state(forScreenID: screenID).allWindows
         processUnassignedWindowsAfterRestore(
-            allWindowsOnScreen: currentWindows,
+            allWindowsOnScreen: nonFloatingWindows,
             restoredWindows: restoredWindows,
             forScreenID: screenID
         )
@@ -246,7 +295,7 @@ extension AppState {
         
         let screenSpaceID = spaceID(for: screen)
         let currentWindows = windowManager.enumerateWindows()
-        let windowsOnScreen = filterWindowsOnScreen(currentWindows, screen: screen)
+        let windowsOnScreen = excludingFloatingWindows(filterWindowsOnScreen(currentWindows, screen: screen))
         var layoutStateToRestore = screenState
         
         if let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID) {
@@ -284,7 +333,7 @@ extension AppState {
         }
         
         let allWindowsToRestore = layoutStateToRestore.slots.enumerated().flatMap { slotIndex, slot in
-            slotIndex < originalFrames.count ? slot.windows : []
+            slotIndex < originalFrames.count ? excludingFloatingWindows(slot.windows) : []
         }
         let axCache = accessibilityService.batchGetAXWindows(for: allWindowsToRestore)
         var batchTargets: [AccessibilityService.BatchFrameTarget] = []
@@ -296,7 +345,7 @@ extension AppState {
 
             layoutManager.updateSlotFrame(slotIndex, frame: originalFrame, forScreenID: screenID)
 
-            for window in slot.windows.reversed() {
+            for window in slot.windows.reversed() where !isWindowFloating(windowID: window.windowID) {
                 batchTargets.append(
                     AccessibilityService.BatchFrameTarget(
                         window: window,
@@ -314,7 +363,9 @@ extension AppState {
             self?.groupIndicatorManager?.hideAll()
         }
         for slot in layoutStateToRestore.slots where slot.windows.count >= 2 {
-            if let primary = slot.primaryWindow, let axWin = axCache[primary.windowID] {
+            if let primary = slot.primaryWindow,
+               !isWindowFloating(windowID: primary.windowID),
+               let axWin = axCache[primary.windowID] {
                 _ = accessibilityService.raiseWindow(axWindow: axWin)
             }
         }
@@ -527,25 +578,23 @@ extension AppState {
             return
         }
 
+        let floatingIDs = floatingWindowService?.getFloatingWindowIDs() ?? []
         let plan = OverlayApplyPlan.build(
             selection: overlaySelection,
             template: template,
             screenWindows: windows,
-            minimizeOthers: minimizeOthersOnApply
+            minimizeOthers: minimizeOthersOnApply,
+            floatingWindowIDs: floatingIDs
         )
         
         // One screen for placing the windows and for the layout that records them
         let activeScreen = screenManager.activeScreen()
         let activeScreenID = screenManager.identifier(for: activeScreen)
         
-        // Frames are from when the overlay opened, so this is where each window came from
-        let takenFromOtherDisplays = plan.allWindows.filter { window in
-            screenManager.identifier(for: screenManager.screen(for: window)) != activeScreenID
-        }
-        
         let screenFrame = screenManager.visibleFrame(for: activeScreen)
         logger.info("Screen frame: origin=(\(screenFrame.origin.x), \(screenFrame.origin.y)), size=(\(screenFrame.width) x \(screenFrame.height))")
         
+        var positionedWindowIDs = Set<CGWindowID>()
         for slot in plan.slots {
             // Calculate absolute frame from relative zone frame (in AppKit coordinates)
             let absoluteFrame = screenManager.calculateAbsoluteFrame(
@@ -561,24 +610,50 @@ extension AppState {
                 if !success {
                     logger.error("Failed to set frame for window '\(window.title, privacy: .public)' (owner: \(window.ownerName, privacy: .public), windowID: \(window.windowID))")
                 } else {
+                    positionedWindowIDs.insert(window.windowID)
                     logger.debug("Successfully positioned window '\(window.title, privacy: .public)' to zone \(slot.zoneIndex + 1)")
                 }
             }
         }
+
+        // Only unfloat/clear and commit floating or pending-return windows whose AX positioning succeeded,
+        // and abort completely when none of the selected windows could be positioned.
+        let protectedFloatingIDs = floatingWindowService?.getFloatingAndPendingReturnWindowIDs() ?? []
+        let committedPlan = plan.committing(
+            positionedWindowIDs: positionedWindowIDs,
+            protectedFloatingIDs: protectedFloatingIDs
+        )
+        if !plan.allWindows.isEmpty && committedPlan.allWindows.isEmpty {
+            logger.warning("No selected windows could be positioned; keeping existing layout and floating state unchanged")
+            isOverlayVisible = false
+            reset()
+            return
+        }
+
+        // Clear floating state (and any pending Dock/fullscreen floating return) for all committed windows
+        // without restoring their previous slots.
+        for window in committedPlan.allWindows {
+            unfloatWindowWithoutRestoring(window.windowID)
+        }
+
+        // Frames are from when the overlay opened, so this is where each window came from
+        let takenFromOtherDisplays = committedPlan.allWindows.filter { window in
+            screenManager.identifier(for: screenManager.screen(for: window)) != activeScreenID
+        }
         
         // Raise secondary grouped windows first, then primary windows in reverse order so each slot's
         // primary window ends up on top of its group and zone 1 stays in front.
-        for slot in plan.slots.reversed() {
+        for slot in committedPlan.slots.reversed() {
             for window in slot.windows.dropFirst().reversed() {
                 accessibilityService.raiseWindow(window)
             }
         }
-        for window in plan.primaryWindows.reversed() {
+        for window in committedPlan.primaryWindows.reversed() {
             accessibilityService.raiseWindow(window)
         }
         
         if minimizeOthersOnApply {
-            minimizeNonAssignedWindows(plan.windowsToMinimize)
+            minimizeNonAssignedWindows(committedPlan.windowsToMinimize)
         }
         
         var sourceScreens: [String: NSScreen] = [:]
@@ -593,10 +668,12 @@ extension AppState {
         }
         
         let currentSpaceID = spaceID(for: activeScreen)
-        layoutManager.setLayout(template: template, windows: plan.primaryWindows, forScreenID: activeScreenID, spaceID: currentSpaceID)
+        layoutManager.setLayout(template: template, windows: [], forScreenID: activeScreenID, spaceID: currentSpaceID)
 
-        if isGroupingEnabled {
-            for slot in plan.slots where slot.windows.count > 1 {
+        for slot in committedPlan.slots {
+            guard let primary = slot.windows.first else { continue }
+            layoutManager.assignWindow(primary, to: slot.zoneIndex, forScreenID: activeScreenID)
+            if isGroupingEnabled && slot.windows.count > 1 {
                 for window in slot.windows.dropFirst() {
                     layoutManager.addWindowToSlot(window, slotIndex: slot.zoneIndex, forScreenID: activeScreenID)
                     debugLog("AppState"," Committed grouped window '\(window.title)' to slot \(slot.zoneIndex)")
@@ -620,8 +697,8 @@ extension AppState {
         }
         debugLog("AppState"," Updated space config with templateID=\(template.id)")
         
-        // Capture ALL selected window IDs (primaries + grouped) before reset clears overlaySelection
-        let assignedWindowIDs = plan.allWindowIDs
+        // Capture ALL committed window IDs (primaries + grouped) before reset clears overlaySelection
+        let assignedWindowIDs = committedPlan.allWindowIDs
         
         // Save ALL visible window IDs at layout apply time
         // Windows that existed but weren't assigned should NOT be auto-grouped later

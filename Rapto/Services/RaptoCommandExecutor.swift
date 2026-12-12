@@ -590,19 +590,43 @@ enum RaptoCommandExecutor {
                 return .failure("Slot \(slotNumber) does not exist on this desktop (available: 1–\(screenState.slots.count)).")
             }
 
+            let wasFloatingOrPending = appState.isWindowFloatingOrPendingReturn(windowID: target.window.windowID)
+            if wasFloatingOrPending {
+                // Verify AX positioning succeeds before clearing floating / pending-return state or
+                // committing the slot, so an AX failure never drops saved state or half-tracks the slot.
+                let slotFrame = screenState.slots[slotIndex].frame
+                guard appState.accessibilityService.setWindowFrame(target.window, frame: slotFrame) else {
+                    return .failure("Could not move \(target.window.ownerName) to Slot \(slotNumber).")
+                }
+            }
+
+            // Clear floating state and any pending Dock/fullscreen return so delayed returnPendingWindows()
+            // never overrides this explicit user placement.
+            appState.unfloatWindowWithoutRestoring(target.window.windowID)
+
             if screenState.slots[slotIndex].windows.contains(where: { $0.windowID == target.window.windowID }) {
                 appState.layoutManager.setActiveWindow(target.window.windowID, in: slotIndex, forScreenID: screenID)
-                appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
+                if !wasFloatingOrPending {
+                    appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
+                }
                 appState.accessibilityService.raiseWindow(target.window)
+                if mode == .autoTiling {
+                    appState.autoTilingService?.markWindowKnown(target.window.windowID, onScreenID: screenID)
+                }
                 appState.groupIndicatorManager?.updateIndicators()
                 return .success("\(target.window.ownerName) is already in Slot \(slotNumber)\n")
             }
 
             appState.layoutManager.addWindowToSlot(target.window, slotIndex: slotIndex, forScreenID: screenID)
             appState.layoutManager.setActiveWindow(target.window.windowID, in: slotIndex, forScreenID: screenID)
-            appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
+            if !wasFloatingOrPending {
+                appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
+            }
             appState.accessibilityService.raiseWindow(target.window)
             appState.layoutManager.saveLayoutInfo(forSpaceID: appState.spaceID(for: screen), screenID: screenID)
+            if mode == .autoTiling {
+                appState.autoTilingService?.markWindowKnown(target.window.windowID, onScreenID: screenID)
+            }
             appState.groupIndicatorManager?.updateIndicators()
             return .success("Moved \(target.window.ownerName) to Slot \(slotNumber)\n")
 
@@ -617,6 +641,7 @@ enum RaptoCommandExecutor {
             guard appState.dragSnapService?.snapWindow(target.window, toRelativeFrame: sortedZones[slotIndex].relativeFrame, on: screen) == true else {
                 return .failure("Could not snap \(target.window.ownerName) to Slot \(slotNumber).")
             }
+            appState.unfloatWindowWithoutRestoring(target.window.windowID)
             return .success("Snapped \(target.window.ownerName) to Slot \(slotNumber)\n")
 
         case .none:
