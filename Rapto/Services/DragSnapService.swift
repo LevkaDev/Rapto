@@ -410,7 +410,7 @@ class DragSnapService: ObservableObject {
         )
         for (windowID, mate) in mates {
             guard let axWin = resolveAXWindow(for: windowID, snapped: mate, liveByID: liveByID) else { continue }
-            setFrame(newFrame, of: axWin, pid: mate.pid)
+            guard accessibilityService.setWindowFrame(axWindow: axWin, frame: newFrame, windowID: windowID) else { continue }
             snappedWindows[windowID]?.axWindow = axWin
             snappedWindows[windowID]?.snappedFrame = frame(of: axWin) ?? newFrame
             snappedWindows[windowID]?.zoneFrame = newFrame
@@ -585,8 +585,8 @@ class DragSnapService: ObservableObject {
             let zone = recomputedZoneFrame(for: snapped, onScreenID: screenID, from: old, to: new)
             snappedWindows[windowID]?.zoneFrame = zone
             if split.immediate.contains(windowID),
-               let axWin = resolveAXWindow(for: windowID, snapped: snapped, liveByID: liveByID) {
-                setFrame(zone, of: axWin, pid: snapped.pid)
+               let axWin = resolveAXWindow(for: windowID, snapped: snapped, liveByID: liveByID),
+               accessibilityService.setWindowFrame(axWindow: axWin, frame: zone, windowID: windowID) {
                 snappedWindows[windowID]?.axWindow = axWin
                 snappedWindows[windowID]?.snappedFrame = frame(of: axWin) ?? zone
                 pendingRescaleWindowIDs.remove(windowID)
@@ -641,7 +641,7 @@ class DragSnapService: ObservableObject {
                 pendingRescaleWindowIDs.remove(windowID)
                 continue
             }
-            guard snapped.screenID == screenID, let live = liveByID[windowID] else { continue }
+            guard snapped.screenID == screenID, liveByID[windowID] != nil else { continue }
             if let setFrameHandler {
                 setFrameHandler(windowID, snapped.zoneFrame)
                 snappedWindows[windowID]?.snappedFrame = snapped.zoneFrame
@@ -650,7 +650,7 @@ class DragSnapService: ObservableObject {
                 continue
             }
             guard let axWin = resolveAXWindow(for: windowID, snapped: snapped, liveByID: liveByID) else { continue }
-            setFrame(snapped.zoneFrame, of: axWin, pid: live.ownerPID)
+            guard accessibilityService.setWindowFrame(axWindow: axWin, frame: snapped.zoneFrame, windowID: windowID) else { continue }
             snappedWindows[windowID]?.axWindow = axWin
             snappedWindows[windowID]?.snappedFrame = frame(of: axWin) ?? snapped.zoneFrame
             pendingRescaleWindowIDs.remove(windowID)
@@ -756,7 +756,7 @@ class DragSnapService: ObservableObject {
             }
             guard AppResponsiveness.isResponding(snapped.pid),
                   let axWin = resolveAXWindow(for: update.windowID, snapped: snapped, liveByID: liveByID) else { continue }
-            setFrame(update.targetFrame, of: axWin, pid: snapped.pid)
+            guard accessibilityService.setWindowFrame(axWindow: axWin, frame: update.targetFrame, windowID: update.windowID) else { continue }
             snappedWindows[update.windowID]?.axWindow = axWin
             snappedWindows[update.windowID]?.zoneFrame = update.targetFrame
             snappedWindows[update.windowID]?.snappedFrame = frame(of: axWin) ?? update.targetFrame
@@ -995,7 +995,11 @@ class DragSnapService: ObservableObject {
         
         logger.debug("Restoring size \(size.width)x\(size.height) after unsnap")
         sizeBeforeSnap = size
-        setFrame(CGRect(origin: origin, size: size), of: axWindow, pid: pid)
+        // The pointer is still moving. Don't wait for a stationary frame here.
+        guard accessibilityService.allowsWindowControl, AppResponsiveness.isResponding(pid) else { return }
+        _ = WindowFrameWriter.withoutAnimations(pid: pid) {
+            WindowFrameWriter.write(axWindow, from: currentFrame, to: CGRect(origin: origin, size: size))
+        }
     }
     
     // MARK: - Snap Zone Detection
@@ -1227,7 +1231,7 @@ class DragSnapService: ObservableObject {
         }
         
         let sizeBefore = sizeBeforeSnap ?? pressedWindow?.frame.size ?? window.frame.size
-        setFrame(cgFrame, of: axWindow, pid: window.ownerPID)
+        guard accessibilityService.setWindowFrame(axWindow: axWindow, frame: cgFrame, windowID: window.windowID) else { return }
         
         let actualFrame = frame(of: axWindow) ?? cgFrame
         let snapped = SnappedWindow(
@@ -1265,7 +1269,7 @@ class DragSnapService: ObservableObject {
         }
 
         let sizeBefore = snappedWindows[window.windowID]?.sizeBefore ?? window.frame.size
-        guard setFrame(cgFrame, of: axWindow, pid: window.ownerPID) else {
+        guard accessibilityService.setWindowFrame(axWindow: axWindow, frame: cgFrame, windowID: window.windowID) else {
             logger.warning("Failed to snap window programmatically: AX frame update failed")
             return false
         }
@@ -1304,43 +1308,6 @@ class DragSnapService: ObservableObject {
         guard AXValueGetValue(positionRef as! AXValue, .cgPoint, &origin),
               AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
         return CGRect(origin: origin, size: size)
-    }
-    
-    // MARK: - Workaround: apps with AXEnhancedUserInterface animate every frame change
-    // While it is on (turned on by assistive apps), the window slides to its new frame slowly and
-    // can stop short. Size, then position, then size again: the first size can be clamped by the
-    // screen edge at the old position, and some apps resize only after they were moved.
-    @discardableResult
-    private func setFrame(_ frame: CGRect, of axWindow: AXUIElement, pid: pid_t) -> Bool {
-        guard accessibilityService.allowsWindowControl, AppResponsiveness.isResponding(pid) else { return false }
-        let app = AXUIElementCreateApplication(pid)
-        let enhancedAttribute = "AXEnhancedUserInterface" as CFString
-        var enhancedValue: CFTypeRef?
-        let wasEnhanced = AXUIElementCopyAttributeValue(app, enhancedAttribute, &enhancedValue) == .success
-            && (enhancedValue as? Bool) == true
-        if wasEnhanced {
-            AXUIElementSetAttributeValue(app, enhancedAttribute, kCFBooleanFalse)
-        }
-        defer {
-            if wasEnhanced {
-                AXUIElementSetAttributeValue(app, enhancedAttribute, kCFBooleanTrue)
-            }
-        }
-        
-        var size = frame.size
-        var origin = frame.origin
-        guard let sizeValue = AXValueCreate(.cgSize, &size),
-              let positionValue = AXValueCreate(.cgPoint, &origin) else { return false }
-        
-        AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeValue)
-        let positionResult = AXUIElementSetAttributeValue(axWindow, kAXPositionAttribute as CFString, positionValue)
-        let sizeResult = AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeValue)
-        
-        if positionResult != .success || sizeResult != .success {
-            logger.warning("Failed to set frame: position=\(positionResult.rawValue), size=\(sizeResult.rawValue)")
-            return false
-        }
-        return true
     }
     
     // MARK: - State Reset

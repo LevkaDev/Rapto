@@ -643,23 +643,8 @@ enum RaptoCommandExecutor {
                 return .failure("Slot \(slotNumber) does not exist on this desktop (available: 1–\(screenState.slots.count)).")
             }
 
-            let wasFloatingOrPending = appState.isWindowFloatingOrPendingReturn(windowID: target.window.windowID)
-            if wasFloatingOrPending {
-                // Verify AX positioning succeeds before clearing floating / pending-return state or
-                // committing the slot, so an AX failure never drops saved state or half-tracks the slot.
-                let slotFrame = screenState.slots[slotIndex].frame
-                let positioned = appState.actionPositionWindowHandler?(target.window, slotIndex, screenID)
-                    ?? appState.accessibilityService.setWindowFrame(target.window, frame: slotFrame)
-                guard positioned else {
-                    return .failure("Could not move \(target.window.ownerName) to Slot \(slotNumber).")
-                }
-            } else if let positionHandler = appState.actionPositionWindowHandler {
-                guard positionHandler(target.window, slotIndex, screenID) else {
-                    return .failure("Could not move \(target.window.ownerName) to Slot \(slotNumber).")
-                }
-            } else if !AXIsProcessTrusted() {
-                return .failure(AppState.accessibilityOffMessage)
-            }
+            let result = appState.positionForExplicitMove(target.window, slotIndex: slotIndex, screenID: screenID)
+            guard result.isPerformed else { return result.controlResponse }
 
             // Clear floating state and any pending Dock/fullscreen return so delayed returnPendingWindows()
             // never overrides this explicit user placement.
@@ -667,9 +652,6 @@ enum RaptoCommandExecutor {
 
             if screenState.slots[slotIndex].windows.contains(where: { $0.windowID == target.window.windowID }) {
                 appState.layoutManager.setActiveWindow(target.window.windowID, in: slotIndex, forScreenID: screenID)
-                if !wasFloatingOrPending && appState.actionPositionWindowHandler == nil {
-                    appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
-                }
                 if let raiseHandler = appState.actionRaiseWindowHandler {
                     _ = raiseHandler(target.window, false)
                 } else {
@@ -684,9 +666,6 @@ enum RaptoCommandExecutor {
 
             appState.layoutManager.addWindowToSlot(target.window, slotIndex: slotIndex, forScreenID: screenID)
             appState.layoutManager.setActiveWindow(target.window.windowID, in: slotIndex, forScreenID: screenID)
-            if !wasFloatingOrPending && appState.actionPositionWindowHandler == nil {
-                appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
-            }
             if let raiseHandler = appState.actionRaiseWindowHandler {
                 _ = raiseHandler(target.window, false)
             } else {
@@ -801,17 +780,10 @@ enum RaptoCommandExecutor {
             return .success("\(source.window.ownerName) is already in Slot \(slotNumber)\n")
         }
 
-        let previousPrimaryID = screenState.slots[source.slotIndex].primaryWindow?.windowID
-        if previousPrimaryID != source.window.windowID {
-            appState.layoutManager.setActiveWindow(source.window.windowID, in: source.slotIndex, forScreenID: source.screenID)
-        }
-        let swapResult = appState.swapSlots(source.slotIndex, targetSlotIndex, on: source.screen)
-        guard swapResult.isPerformed else {
-            if let previousPrimaryID, previousPrimaryID != source.window.windowID {
-                appState.layoutManager.setActiveWindow(previousPrimaryID, in: source.slotIndex, forScreenID: source.screenID)
-            }
-            return swapResult.controlResponse
-        }
+        let swapResult = appState.swapSlots(
+            source.slotIndex, targetSlotIndex, on: source.screen, sourceWindowID: source.window.windowID
+        )
+        guard swapResult.isPerformed else { return swapResult.controlResponse }
         return .success("Swapped \(source.window.ownerName) (Slot \(source.slotIndex + 1)) with Slot \(slotNumber)\n")
     }
 

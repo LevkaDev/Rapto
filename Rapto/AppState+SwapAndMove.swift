@@ -84,7 +84,24 @@ extension AppState {
     }
     
     func setupSwapCallback() {
-        windowSwapService?.onSwapStarting = { [weak self] in
+        windowSwapService?.canRetryMove = { [weak self] screenIDs, windowIDs in
+            guard let self, !self.isPaused, UserSession.isActive,
+                  self.spaceManager.syncSpacesResult() != .unavailable,
+                  self.windowResizeService?.resizeInProgress != true else { return false }
+            for id in screenIDs {
+                guard !self.isScreenPendingResume(id), let screen = self.screenManager.screen(for: id),
+                      let space = self.spaceManager.authoritativeSpaceID(forDisplayID: self.screenManager.displayIdentifier(for: screen)),
+                      self.layoutManager.state(forScreenID: id).belongsTo(spaceID: space),
+                      self.mode(for: screen) == .manualAssignment || self.mode(for: screen) == .autoTiling else { return false }
+            }
+            return windowIDs.allSatisfy { id in
+                !self.isWindowFloatingOrPendingReturn(windowID: id)
+                    && self.focusModeService?.isFocusedWindow(id) != true
+                    && self.focusModeService?.hasPendingReturn(windowID: id) != true
+            }
+        }
+        windowSwapService?.onSwapStarting = { [weak self] windowID in
+            self?.windowResizeService?.ignoreDropResize(of: windowID)
             self?.autoTilingService?.skipSnapBackForCurrentDrop()
             self?.snapBackService?.skipSnapBackForCurrentDrop()
         }

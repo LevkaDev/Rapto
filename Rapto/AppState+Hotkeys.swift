@@ -392,12 +392,14 @@ extension AppState {
         }
         
         debugLog("AppState"," Swapping active window from slot \(sourceSlotIndex) with slot \(targetSlotIndex) on screen \(screenID) (direction: \(direction))")
-        return swapSlots(sourceSlotIndex, targetSlotIndex, on: focusedScreen)
+        return swapSlots(sourceSlotIndex, targetSlotIndex, on: focusedScreen, sourceWindowID: focusedWindow?.windowID)
     }
 
     /// Swaps the active (primary) windows of two slots on `screen` in one parallel frame batch.
     @discardableResult
-    func swapSlots(_ sourceSlotIndex: Int, _ targetSlotIndex: Int, on screen: NSScreen) -> RaptoActionResult {
+    func swapSlots(
+        _ sourceSlotIndex: Int, _ targetSlotIndex: Int, on screen: NSScreen, sourceWindowID: CGWindowID? = nil
+    ) -> RaptoActionResult {
         guard !isPaused else {
             return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
@@ -415,70 +417,57 @@ extension AppState {
             return .performed("Slot \(sourceSlotIndex + 1) is already in place")
         }
 
-        let window1 = preSwapState.slots[sourceSlotIndex].primaryWindow
+        let sourceSlot = preSwapState.slots[sourceSlotIndex]
+        let window1: WindowInfo?
+        if let sourceWindowID {
+            guard let selected = sourceSlot.windows.first(where: { $0.windowID == sourceWindowID }) else {
+                return .failed("The selected window is no longer in the source slot.")
+            }
+            window1 = selected
+        } else {
+            window1 = sourceSlot.primaryWindow
+        }
         let window2 = preSwapState.slots[targetSlotIndex].primaryWindow
         guard window1 != nil || window2 != nil else {
             return .failed("Both Slot \(sourceSlotIndex + 1) and Slot \(targetSlotIndex + 1) are empty.")
         }
 
-        // Cache AXUIElement for BOTH windows BEFORE any operations
-        // This prevents position-based matching failures when both windows belong to the same app.
-        // After moving window1, its new position would be where
-        // window2 was, causing getAXWindow(for: window2) to return window1 instead.
-        let w1AXElement = actionSetWindowFramesHandler == nil ? window1.flatMap { accessibilityService.getAXWindow(for: $0) } : nil
-        let w2AXElement = actionSetWindowFramesHandler == nil ? window2.flatMap { accessibilityService.getAXWindow(for: $0) } : nil
-
-        if actionSetWindowFramesHandler == nil {
-            if window1 != nil && w1AXElement == nil {
-                debugLog("AppState"," ⚠️ Could not cache AXElement for window1 (\(window1?.title ?? "?"))")
-            }
-            if window2 != nil && w2AXElement == nil {
-                debugLog("AppState"," ⚠️ Could not cache AXElement for window2 (\(window2?.title ?? "?"))")
+        guard windowSwapService?.hasPendingMove(forScreenID: screenID) != true else {
+            return .failed("A window is still moving. Try again in a moment.")
+        }
+        for window in [window1, window2].compactMap({ $0 }) {
+            if focusModeService?.isFocusedWindow(window.windowID) == true
+                || focusModeService?.hasPendingReturn(windowID: window.windowID) == true {
+                return .failed("Wait for the window to return from Focus Mode before swapping.")
             }
         }
-
-        // Now perform the swap in layout manager (updates internal model only)
-        _ = layoutManager.swapActiveWindowsOnly(slot1Index: sourceSlotIndex, slot2Index: targetSlotIndex, forScreenID: screenID)
-
-        let layoutState = layoutManager.state(forScreenID: screenID)
-        let targetFrame = layoutState.slots[targetSlotIndex].frame
-        let sourceFrame = layoutState.slots[sourceSlotIndex].frame
-
-        var swapTargets: [AccessibilityService.BatchFrameTarget] = []
-        if let w1 = window1 {
-            swapTargets.append(AccessibilityService.BatchFrameTarget(window: w1, axWindow: w1AXElement, frame: targetFrame))
-        }
-        if let w2 = window2 {
-            swapTargets.append(AccessibilityService.BatchFrameTarget(window: w2, axWindow: w2AXElement, frame: sourceFrame))
-        }
-
-        var startedTransition = false
-        let results: [CGWindowID: Bool]
-        if let actionSetWindowFramesHandler {
-            results = actionSetWindowFramesHandler(swapTargets)
-        } else {
-            results = accessibilityService.batchSetWindowFrames(swapTargets) { [weak self] in
-                startedTransition = true
-                self?.windowHighlightService?.beginLayoutTransition()
-            }
-        }
-        if startedTransition {
-            windowHighlightService?.endLayoutTransition()
-        }
-
-        let anyMoved = results.values.contains(true)
-        if !swapTargets.isEmpty && !anyMoved {
-            // Revert internal model swap if no window could be repositioned at all (e.g. Accessibility off).
-            _ = layoutManager.swapActiveWindowsOnly(slot1Index: sourceSlotIndex, slot2Index: targetSlotIndex, forScreenID: screenID)
+        let targetFrame = preSwapState.slots[targetSlotIndex].frame
+        let sourceFrame = sourceSlot.frame
+        let swapped = accessibilityService.swapWindowFrames(
+            source: window1, target: window2, sourceFrame: sourceFrame, targetFrame: targetFrame,
+            transition: { [weak self] moving in
+                if moving {
+                    self?.windowHighlightService?.beginLayoutTransition()
+                } else {
+                    self?.windowHighlightService?.endLayoutTransition()
+                }
+            },
+            apply: actionSetWindowFramesHandler
+        )
+        guard swapped else {
             return .failed("Could not swap Slot \(sourceSlotIndex + 1) and Slot \(targetSlotIndex + 1).")
         }
 
-        if let w1 = window1, results[w1.windowID] == true {
-            // Update stored frame so next swap can find window by position
-            layoutManager.updateWindowFrame(w1.windowID, newFrame: targetFrame, forScreenID: screenID)
+        // Do not reorder a group until every participant has landed.
+        if let sourceWindowID, sourceWindowID != sourceSlot.primaryWindow?.windowID {
+            layoutManager.setActiveWindow(sourceWindowID, in: sourceSlotIndex, forScreenID: screenID)
         }
-        if let w2 = window2, results[w2.windowID] == true {
-            layoutManager.updateWindowFrame(w2.windowID, newFrame: sourceFrame, forScreenID: screenID)
+        _ = layoutManager.swapActiveWindowsOnly(slot1Index: sourceSlotIndex, slot2Index: targetSlotIndex, forScreenID: screenID)
+        if let window1 {
+            layoutManager.updateWindowFrame(window1.windowID, newFrame: targetFrame, forScreenID: screenID)
+        }
+        if let window2 {
+            layoutManager.updateWindowFrame(window2.windowID, newFrame: sourceFrame, forScreenID: screenID)
         }
 
         let afterState = layoutManager.state(forScreenID: screenID)
@@ -549,21 +538,10 @@ extension AppState {
         
         debugLog("AppState"," Moving window from slot \(sourceSlotIndex) to slot \(targetSlotIndex) on screen \(screenID) (direction: \(direction))")
 
-        if let actionPositionWindowHandler {
-            guard actionPositionWindowHandler(focusedWindow, targetSlotIndex, screenID) else {
-                return .failed("Could not move \(focusedWindow.ownerName) to Slot \(targetSlotIndex + 1).")
-            }
-            layoutManager.removeWindow(focusedWindow.windowID, forScreenID: screenID)
-            layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
-        } else {
-            guard AXIsProcessTrusted() else {
-                return .failed(Self.accessibilityOffMessage)
-            }
-            layoutManager.removeWindow(focusedWindow.windowID, forScreenID: screenID)
-            layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
-            positionWindowInZone(focusedWindow, zoneIndex: targetSlotIndex, forScreenID: screenID)
-        }
-        
+        let placed = positionForExplicitMove(focusedWindow, slotIndex: targetSlotIndex, screenID: screenID)
+        guard placed.isPerformed else { return placed }
+        layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
+
         let screenSpaceID = spaceID(for: focusedScreen)
         layoutManager.saveLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID)
         
@@ -573,6 +551,33 @@ extension AppState {
         return .performed("Moved \(focusedWindow.ownerName) to Slot \(targetSlotIndex + 1)")
     }
     
+    /// A shortcut or command must know the window landed before changing slots.
+    /// Automatic placement of newly opened windows has its own delayed retries.
+    func positionForExplicitMove(_ window: WindowInfo, slotIndex: Int, screenID: String) -> RaptoActionResult {
+        guard !isPaused else { return .failed(RaptoCommandExecutor.pausedErrorMessage) }
+        guard windowSwapService?.hasPendingMove(forScreenID: screenID) != true else {
+            return .failed("A window is still moving. Try again in a moment.")
+        }
+        guard let slot = layoutManager.state(forScreenID: screenID).slot(at: slotIndex) else {
+            return .failed("Slot \(slotIndex + 1) is unavailable.")
+        }
+        let placed: Bool
+        if let actionPositionWindowHandler {
+            placed = actionPositionWindowHandler(window, slotIndex, screenID)
+        } else {
+            guard AXIsProcessTrusted() else { return .failed(Self.accessibilityOffMessage) }
+            windowHighlightService?.beginLayoutTransition()
+            defer { windowHighlightService?.endLayoutTransition() }
+            placed = accessibilityService.setWindowFrame(window, frame: slot.frame)
+        }
+        guard placed else {
+            return .failed("Could not move \(window.ownerName) to Slot \(slotIndex + 1).")
+        }
+        pendingSlotPlacementWindowIDs.remove(window.windowID)
+        windowsToPlaceAfterUnlock.removeValue(forKey: window.windowID)
+        return .performed()
+    }
+
     private func findAdjacentSlotOnScreen(from slotIndex: Int, direction: HotkeyManager.SwapDirection, screenID: String) -> Int? {
         let screenState = layoutManager.state(forScreenID: screenID)
         let slots = screenState.slots

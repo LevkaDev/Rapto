@@ -2499,9 +2499,9 @@ final class SpaceBarController: ObservableObject {
         let now = cgWindowOrigin(windowID: grab.window.windowID) ?? axWin.flatMap { frame(of: $0)?.origin }
         guard let now, now != grab.frame.origin, let axWin else { return }
         logger.notice("Move: putting the window back from \(String(describing: now), privacy: .public) to \(String(describing: grab.frame.origin), privacy: .public)")
-        var origin = grab.frame.origin
-        guard let value = AXValueCreate(.cgPoint, &origin) else { return }
-        AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, value)
+        _ = WindowFrameWriter.withoutAnimations(pid: grab.window.pid, timeout: 0.08) {
+            WindowFrameWriter.setPosition(grab.frame.origin, of: axWin)
+        }
     }
 
     /// Whether a window dragged by `dragOffset` points came along. `start` is where it was just
@@ -2730,9 +2730,9 @@ final class SpaceBarController: ObservableObject {
               SpaceBarController.isProbeShift(from: move.origin, to: now),
               let axWin else { return }
         logger.notice("Move: putting the window back from \(String(describing: now), privacy: .public) to \(String(describing: move.origin), privacy: .public)")
-        var origin = move.origin
-        guard let value = AXValueCreate(.cgPoint, &origin) else { return }
-        AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, value)
+        _ = WindowFrameWriter.withoutAnimations(pid: move.window.pid, timeout: 0.1) {
+            WindowFrameWriter.setPosition(move.origin, of: axWin)
+        }
     }
 
     /// Whether a window ended up off its place by no more than a probe drag and a little.

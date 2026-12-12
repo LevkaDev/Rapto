@@ -22,7 +22,26 @@ class WindowSwapService: ObservableObject {
     @Published private(set) var isActive: Bool = false
     
     /// When true, mouse events are ignored (e.g., during overlay mode)
-    var suppressMouseEvents: Bool = false
+    var suppressMouseEvents: Bool = false {
+        didSet { if suppressMouseEvents { cancelPendingMove() } }
+    }
+
+    private var pendingMoveTask: Task<Void, Never>?
+    private(set) var pendingMoveWindowID: CGWindowID?
+    private var pendingMoveScreenIDs: Set<String> = []
+    var canRetryMove: ((Set<String>, Set<CGWindowID>) -> Bool)?
+
+    func hasPendingMove(forScreenID screenID: String) -> Bool {
+        pendingMoveScreenIDs.contains(screenID)
+    }
+
+    func cancelPendingMove(forScreenID screenID: String? = nil) {
+        if let screenID, !pendingMoveScreenIDs.contains(screenID) { return }
+        pendingMoveTask?.cancel()
+        pendingMoveTask = nil
+        pendingMoveWindowID = nil
+        pendingMoveScreenIDs.removeAll()
+    }
     
     /// The window currently under the cursor (potential swap target)
     @Published private(set) var targetWindow: WindowInfo?
@@ -87,7 +106,7 @@ class WindowSwapService: ObservableObject {
     var isGroupingEnabled: Bool = true
     
     /// Callback when a swap is about to be performed (to disable snap-back)
-    var onSwapStarting: (() -> Void)?
+    var onSwapStarting: ((CGWindowID) -> Void)?
 
     /// Called with `true` right before a batch swap starts and `false` once it completes.
     var onLayoutTransition: ((Bool) -> Void)?
@@ -152,6 +171,7 @@ class WindowSwapService: ObservableObject {
     }
     
     func stop() {
+        cancelPendingMove()
         guard isActive else { return }
         
         logger.info("Stopping WindowSwapService")
@@ -202,6 +222,8 @@ class WindowSwapService: ObservableObject {
     // MARK: - Mouse Event Handling
     
     private func handleMouseEvent(_ event: NSEvent) {
+        guard isActive else { return }
+        if event.type == .leftMouseDown { cancelPendingMove() }
         // Skip event handling when overlay is visible (to prevent accidental window dragging)
         if suppressMouseEvents { return }
         // The Desktops Bar is moving a window with the mouse; this is not the user's drag
@@ -291,7 +313,7 @@ class WindowSwapService: ObservableObject {
         
         if isMovePending {
             logger.info("Move operation: window \(dragged.windowID) to slot of window \(target.windowID)")
-            performMove(dragged: dragged, target: target, draggedOriginalFrame: originalFrame)
+            performMove(dragged: dragged, target: target)
             if moveRequiresShift && NSEvent.modifierFlags.contains(.shift) {
                 HintKeyStore.recordCompletedUse(of: .moveKey)
             }
@@ -667,48 +689,28 @@ class WindowSwapService: ObservableObject {
     
     // MARK: - Swap Execution
     
-    private func performSwap(dragged: WindowInfo, target: WindowInfo, draggedOriginalFrame: CGRect) {
+    func performSwap(dragged: WindowInfo, target: WindowInfo, draggedOriginalFrame: CGRect) {
         logger.info("Swapping window \(dragged.windowID) with window \(target.windowID)")
 
-        onSwapStarting?()
+        onSwapStarting?(dragged.windowID)
 
-        let targetFrame = slotFrame?(target.windowID) ?? target.frame
-        let draggedOriginalFrame = slotFrame?(dragged.windowID) ?? draggedOriginalFrame
-
-        // Move both windows concurrently in one beat using cached AX elements obtained before drag
-        let targets = [
-            AccessibilityService.BatchFrameTarget(window: dragged, axWindow: draggedWindowAXElement, frame: targetFrame),
-            AccessibilityService.BatchFrameTarget(window: target, axWindow: targetWindowAXElement, frame: draggedOriginalFrame)
-        ]
-
-        var startedTransition = false
-        let results = accessibilityService.batchSetWindowFrames(targets) { [weak self] in
-            startedTransition = true
-            self?.onLayoutTransition?(true)
+        let sourceSlot = slotFrame?(dragged.windowID)
+        let targetSlot = slotFrame?(target.windowID)
+        let swapped = accessibilityService.swapWindowFrames(
+            source: dragged, target: target,
+            sourceFrame: sourceSlot ?? draggedOriginalFrame, targetFrame: targetSlot ?? target.frame,
+            sourceAX: draggedWindowAXElement, targetAX: targetWindowAXElement,
+            sourceWasDragged: true, recoverUnresponsiveTarget: sourceSlot != nil && targetSlot != nil,
+            transition: onLayoutTransition
+        )
+        guard swapped else {
+            logger.warning("Swap cancelled for windows \(dragged.windowID) and \(target.windowID)")
+            return
         }
-        if startedTransition {
-            onLayoutTransition?(false)
-        }
-
-        let draggedSuccess = results[dragged.windowID] == true
-        let targetSuccess = results[target.windowID] == true
-
-        if draggedSuccess && targetSuccess {
-            logger.info("Successfully swapped windows")
-            onSwapPerformed?(dragged.windowID, target.windowID)
-        } else if draggedSuccess, !AppResponsiveness.isResponding(target.ownerPID) {
-            // The other window belongs to an app that is not answering and cannot be moved now.
-            // The swap still counts: the dragged window is in its new slot already, and the
-            // other one is put into its slot when its app answers again. Left uncounted, the
-            // dragged window would sit in a slot the layout says is someone else's.
-            logger.info("Swapped with a window of an app that is not responding; it moves when the app answers")
-            debugLog("WindowSwapService", "Swap counted: '\(target.ownerName)' is not responding and moves to its slot when it answers")
-            onSwapPerformed?(dragged.windowID, target.windowID)
-        } else {
-            logger.warning("Swap partially failed: dragged=\(draggedSuccess), target=\(targetSuccess)")
-        }
+        logger.info("Successfully swapped windows")
+        onSwapPerformed?(dragged.windowID, target.windowID)
     }
-    
+
     /// Where a window dropped on another window goes, or nil when the drop is not a move.
     /// On a screen that keeps windows in slots it is the target's slot, not the target window's
     /// own frame: a window that does not fit its slot (an app that refuses the size) sits
@@ -719,7 +721,7 @@ class WindowSwapService: ObservableObject {
         return draggedSlot == nil ? targetWindowFrame : nil
     }
 
-    private func performMove(dragged: WindowInfo, target: WindowInfo, draggedOriginalFrame: CGRect) {
+    private func performMove(dragged: WindowInfo, target: WindowInfo) {
         logger.info("Moving window \(dragged.windowID) to slot of window \(target.windowID)")
         
         guard let targetFrame = Self.moveTargetFrame(
@@ -732,79 +734,145 @@ class WindowSwapService: ObservableObject {
             return
         }
         
-        onSwapStarting?()
-        
-        // Use cached AXUIElement for dragged window (obtained at drag start)
-        // This prevents position-based matching failures since window has moved during drag
-        var success = false
-        if let cachedAXElement = draggedWindowAXElement {
-            debugLog("WindowSwapService", "Using cached AXElement for move operation")
-            success = accessibilityService.setWindowFrame(axWindow: cachedAXElement, frame: targetFrame, windowTitle: dragged.title)
-        } else {
-            debugLog("WindowSwapService", "No cached AXElement for move, falling back to lookup")
-            let result = accessibilityService.setWindowPositionAndSize(dragged, position: targetFrame.origin, size: targetFrame.size)
-            success = result.position && result.size
-        }
-        
-        if success {
-            logger.info("Successfully moved window to new slot")
-            onMovePerformed?(dragged.windowID, target.windowID)
-        } else {
-            logger.warning("Move failed")
-            // Even on failure, try to update slots to avoid indicator desync
-            // The window may have been partially moved - check if it's at target position
-            if let refreshedWindow = windowManager.refreshWindowInfo(for: dragged.windowID) {
-                let tolerance: CGFloat = 50
-                let atTargetPosition = abs(refreshedWindow.frame.origin.x - targetFrame.origin.x) < tolerance &&
-                                       abs(refreshedWindow.frame.origin.y - targetFrame.origin.y) < tolerance
-                if atTargetPosition {
-                    debugLog("WindowSwapService", "Window moved but resize may have failed - updating slot tracking")
-                    onMovePerformed?(dragged.windowID, target.windowID)
-                }
-            }
-        }
+        placeDroppedWindow(dragged, at: targetFrame, destination: .occupied(target.windowID))
     }
-    
+
     private func performMoveToEmptySlot(dragged: WindowInfo, slotIndex: Int, slotFrame: CGRect, screenID: String) {
-        logger.info("Moving window \(dragged.windowID) to empty slot \(slotIndex) on screen \(screenID)")
-        
-        onSwapStarting?()
-        
-        let screenHeight = NSScreen.screens.first?.frame.height ?? 0
-        let cgFrame = CGRect(
-            x: slotFrame.origin.x,
-            y: screenHeight - slotFrame.origin.y - slotFrame.height,
-            width: slotFrame.width,
-            height: slotFrame.height
-        )
-        
-        var success = false
-        if let cachedAXElement = draggedWindowAXElement {
-            debugLog("WindowSwapService", "Using cached AXElement for move to empty slot")
-            success = accessibilityService.setWindowFrame(axWindow: cachedAXElement, frame: cgFrame, windowTitle: dragged.title)
-        } else {
-            debugLog("WindowSwapService", "No cached AXElement, falling back to lookup")
-            let result = accessibilityService.setWindowPositionAndSize(dragged, position: cgFrame.origin, size: cgFrame.size)
-            success = result.position && result.size
+        guard let screenManager else { return }
+        let frame = screenManager.convertToCGCoordinates(frame: slotFrame, for: screenManager.screen(for: screenID))
+        placeDroppedWindow(dragged, at: frame, destination: .empty(screenID, slotIndex))
+    }
+
+    enum MoveDestination {
+        case occupied(CGWindowID)
+        case empty(String, Int)
+    }
+
+    private struct DropSlot: Equatable {
+        let screenID: String
+        let spaceID: String?
+        let layoutID: UUID
+        let slotID: UUID
+        let frame: CGRect
+    }
+
+    private func dropSlot(_ destination: MoveDestination) -> DropSlot? {
+        guard let layoutManager else { return nil }
+        let screenID: String
+        let index: Int
+        switch destination {
+        case .occupied(let id):
+            guard let location = layoutManager.findWindowAcrossScreens(id) else { return nil }
+            (screenID, index) = (location.screenID, location.slotIndex)
+        case .empty(let screen, let slot):
+            (screenID, index) = (screen, slot)
         }
-        
-        if success {
-            logger.info("Successfully moved window to empty slot \(slotIndex)")
-            onMoveToEmptySlot?(dragged.windowID, slotIndex, screenID)
-        } else {
-            logger.warning("Move to empty slot failed")
-            if let refreshedWindow = windowManager.refreshWindowInfo(for: dragged.windowID) {
-                let tolerance: CGFloat = 50
-                let atTargetPosition = abs(refreshedWindow.frame.origin.x - cgFrame.origin.x) < tolerance &&
-                                       abs(refreshedWindow.frame.origin.y - cgFrame.origin.y) < tolerance
-                if atTargetPosition {
-                    debugLog("WindowSwapService", "Window moved to empty slot but resize may have failed - updating slot tracking")
-                    onMoveToEmptySlot?(dragged.windowID, slotIndex, screenID)
-                }
-            }
+        let state = layoutManager.state(forScreenID: screenID)
+        guard let layout = state.template, let slot = state.slot(at: index) else { return nil }
+        if case .empty = destination, !slot.isEmpty { return nil }
+        return DropSlot(screenID: screenID, spaceID: state.spaceID, layoutID: layout.id, slotID: slot.id, frame: slot.frame)
+    }
+
+    private func recordMove(_ id: CGWindowID, to destination: MoveDestination) {
+        switch destination {
+        case .occupied(let other): onMovePerformed?(id, other)
+        case .empty(let screen, let index): onMoveToEmptySlot?(id, index, screen)
         }
     }
-    
+
+    private func placeDroppedWindow(_ window: WindowInfo, at frame: CGRect, destination: MoveDestination) {
+        let id = window.windowID
+        onSwapStarting?(id)
+        // The drag changed the coordinates used to look up some windows. Keep the original
+        // AX element for the write, but always check the exact window number on screen.
+        accessibilityService.applySlotDrop(window, frame: frame, cached: draggedWindowAXElement)
+        let expected = accessibilityService.expectedFrame(frame, windowID: id)
+        if let actual = windowManager.existingWindowBounds(id), Self.matchesDrop(actual, target: frame, expected: expected) {
+            debugLog("WindowSwapService", "Drop verified windowID=\(id) actual=\(actual) target=\(frame)")
+            recordMove(id, to: destination)
+            return
+        }
+
+        guard let source = dropSlot(.occupied(id)), let target = dropSlot(destination),
+              AccessibilityService.framesMatch(target.frame, frame) else {
+            debugLog("WindowSwapService", "Drop unverified outside a managed layout windowID=\(id)")
+            return
+        }
+        var ids: Set<CGWindowID> = [id]
+        if case .occupied(let other) = destination { ids.insert(other) }
+        let screens: Set<String> = [source.screenID, target.screenID]
+        debugLog("WindowSwapService", "Drop pending windowID=\(id) target=\(frame)")
+        cancelPendingMove()
+        pendingMoveWindowID = id
+        pendingMoveScreenIDs = screens
+        pendingMoveTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.pendingMoveTask = nil
+                    self.pendingMoveWindowID = nil
+                    self.pendingMoveScreenIDs.removeAll()
+                }
+            }
+            await self.finishDrop(
+                windowID: id, destination: destination, target: frame, original: source.frame,
+                currentWindow: {
+                    guard self.isActive, !self.suppressMouseEvents, !SpaceBarController.isDrivingMouse,
+                          NSEvent.pressedMouseButtons == 0,
+                          self.canRetryMove?(screens, ids) == true, !Task.isCancelled,
+                          self.dropSlot(.occupied(id)) == source, self.dropSlot(destination) == target else { return nil }
+                    let visible = self.windowManager.enumerateWindows()
+                    guard ids.isSubset(of: visible.map(\.windowID)),
+                          let current = visible.first(where: { $0.windowID == id && $0.ownerPID == window.ownerPID }) else { return nil }
+                    return current
+                }
+            )
+        }
+    }
+
+    private static func matchesDrop(_ actual: CGRect, target: CGRect, expected: CGRect) -> Bool {
+        AccessibilityService.framesMatch(actual, target, tolerance: 10)
+            || AccessibilityService.framesMatch(actual, expected, tolerance: 10)
+    }
+
+    // MARK: - Workaround: Window still resizing on mouse up
+    // Cause: An app can accept the resize while ignoring position writes during the animation.
+    // Context: Let it settle before correcting the position, then verify once more before
+    //          changing either group. A superseded drag must never move a window later.
+    func finishDrop(
+        windowID: CGWindowID, destination: MoveDestination, target: CGRect, original: CGRect,
+        currentWindow: () -> WindowInfo?,
+        wait: () async -> Void = { try? await Task.sleep(for: .milliseconds(230)) }
+    ) async {
+        func read() -> WindowInfo? {
+            guard !Task.isCancelled, let window = currentWindow(), !Task.isCancelled,
+                  window.windowID == windowID else { return nil }
+            return window
+        }
+        func commitIfPlaced(_ window: WindowInfo) -> Bool {
+            let expected = accessibilityService.expectedFrame(target, windowID: windowID)
+            guard Self.matchesDrop(window.frame, target: target, expected: expected) else { return false }
+            debugLog("WindowSwapService", "Drop verified windowID=\(windowID) actual=\(window.frame) target=\(target)")
+            recordMove(windowID, to: destination)
+            return true
+        }
+
+        await wait()
+        guard let window = read(), !commitIfPlaced(window) else { return }
+        debugLog("WindowSwapService", "Drop retry windowID=\(windowID) actual=\(window.frame) target=\(target)")
+        accessibilityService.applySlotDrop(window, frame: target, learnMinimum: true)
+
+        // Record an immediate correction before the next click. Animated windows get
+        // one last check before we try to return them to their original slot.
+        guard let afterWrite = read(), !commitIfPlaced(afterWrite) else { return }
+        await wait()
+        guard let final = read(), !commitIfPlaced(final) else { return }
+        debugLog("WindowSwapService", "Drop failed windowID=\(windowID) actual=\(final.frame) target=\(target), keeping original slot")
+        if !AccessibilityService.framesMatch(final.frame, original, tolerance: 10) {
+            accessibilityService.applySlotDrop(final, frame: original)
+        }
+    }
+
     // MARK: - Preview
     
     private func showPreview(for window: WindowInfo, isMove: Bool = false, hint: DragHint? = nil) {
