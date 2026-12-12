@@ -1334,13 +1334,13 @@ class WindowHighlightService: ObservableObject {
         }
         
         if let shouldHighlightWindow, !shouldHighlightWindow(focusedWindow) {
-            logger.debug("updateHighlight: waiting for '\(focusedWindow.title)' to enter a slot, hiding")
+            logger.debug("updateHighlight: waiting for window \(focusedWindow.windowID) to enter a slot, hiding")
             hideHighlight(keepObservingApp: true)
             startObservingWindowEvents(pid: frontApp.processIdentifier)
             return
         }
 
-        logger.debug("updateHighlight: showing for '\(focusedWindow.title)'")
+        logger.debug("updateHighlight: showing for window \(focusedWindow.windowID)")
         
         currentHighlightedWindowID = focusedWindow.windowID
         currentHighlightedPID = focusedWindow.ownerPID

@@ -1649,12 +1649,12 @@ extension AppState {
             // Exclude small windows (likely dialogs, color pickers, popovers)
             let minSize = WindowManager.minimumTilableSize
             guard window.frame.width >= minSize && window.frame.height >= minSize else {
-                logger.debug("Excluding small window: '\(window.title)' (\(Int(window.frame.width))x\(Int(window.frame.height)))")
+                logger.debug("Excluding small window \(window.windowID) (\(Int(window.frame.width))x\(Int(window.frame.height)))")
                 return false
             }
             
             if !WindowClassifier.shared.isTilable(window) {
-                logger.debug("Excluding non-tilable window: '\(window.title)'")
+                logger.debug("Excluding non-tilable window \(window.windowID)")
                 return false
             }
             

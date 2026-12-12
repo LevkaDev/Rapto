@@ -501,7 +501,7 @@ class FocusModeService: ObservableObject {
 
             if restored {
                 self.pendingReturns.removeValue(forKey: focused.windowID)
-                logger.info("Restored '\(window.title)' from focus mode")
+                logger.info("Restored window \(window.windowID) from focus mode")
             } else {
                 logger.warning("Failed to fully restore window; keeping pending return for retry")
             }
@@ -622,7 +622,7 @@ class FocusModeService: ObservableObject {
            let lastWindowID = lastClickWindowID,
            lastWindowID == windowUnderCursor.windowID,
            currentTime.timeIntervalSince(lastTime) < doubleTapInterval {
-            logger.debug("\(self.doubleTapModifier.displayName)+Double-tap detected on window '\(windowUnderCursor.title)', isInFocusMode=\(self.isInFocusMode)")
+            logger.debug("\(self.doubleTapModifier.displayName)+Double-tap detected on window \(windowUnderCursor.windowID), isInFocusMode=\(self.isInFocusMode)")
             
             let screen = screenManager.screen(for: windowUnderCursor)
             if let focused = focusedWindows[windowUnderCursor.windowID] {

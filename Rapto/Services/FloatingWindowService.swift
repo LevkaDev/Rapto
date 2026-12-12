@@ -595,7 +595,7 @@ class FloatingWindowService {
            let lastWindowID = lastClickWindowID,
            lastWindowID == windowUnderCursor.windowID,
            currentTime.timeIntervalSince(lastTime) < doubleTapInterval {
-            logger.debug("\(self.doubleTapModifier.displayName)+Double-tap detected on window '\(windowUnderCursor.title)' for floating")
+            logger.debug("\(self.doubleTapModifier.displayName)+Double-tap detected on window \(windowUnderCursor.windowID) for floating")
             
             if yieldsDoubleTap?(event.modifierFlags) == true {
                 debugLog("FloatingWindowService", "Double-click also holds the focus mode key, leaving it to focus mode")

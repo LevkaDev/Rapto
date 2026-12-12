@@ -175,7 +175,7 @@ class SnapBackService: ObservableObject {
                         continue
                     }
                     
-                    logger.debug("Repositioning '\(window.title)' to slot \(slot.index + 1) on screen \(screenID)")
+                    logger.debug("Repositioning window \(window.windowID) to slot \(slot.index + 1) on screen \(screenID)")
                     // Use atomic method to avoid race condition
                     if let setFrameHandler {
                         _ = setFrameHandler(window, slotFrame)
@@ -208,7 +208,7 @@ class SnapBackService: ObservableObject {
                     continue
                 }
                 
-                logger.debug("Repositioning '\(window.title)' to slot \(slot.index + 1)")
+                logger.debug("Repositioning window \(window.windowID) to slot \(slot.index + 1)")
                 // Use atomic method to avoid race condition
                 if let setFrameHandler {
                     _ = setFrameHandler(window, slotFrame)

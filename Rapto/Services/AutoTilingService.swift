@@ -1056,7 +1056,7 @@ class AutoTilingService: ObservableObject {
                     let currentScreenID = screenManager.identifier(for: currentScreen)
                     
                     if currentScreenID != screenID {
-                        logger.debug("Window '\(window.title)' moved to different screen (\(screenID) -> \(currentScreenID))")
+                        logger.debug("Window \(window.windowID) moved to different screen (\(screenID) -> \(currentScreenID))")
                         crossScreenMoves.append((window, screenID, currentScreenID))
                         continue
                     }
@@ -1080,7 +1080,7 @@ class AutoTilingService: ObservableObject {
         }
         
         for (window, fromScreenID, toScreenID) in crossScreenMoves {
-            logger.info("Transferring '\(window.title)' from \(fromScreenID) to \(toScreenID) in Auto-tiling")
+            logger.info("Transferring window \(window.windowID) from \(fromScreenID) to \(toScreenID) in Auto-tiling")
             
             if activeScreens.contains(toScreenID) {
                 // Both screens are laid out again for their new window counts: putting the window into
@@ -1173,7 +1173,7 @@ class AutoTilingService: ObservableObject {
                 for (slotIndex, window) in layoutManager.windowsNeedingRepositioning(forScreenID: screenID) {
                     let slot = layoutManager.state(forScreenID: screenID).slots[slotIndex]
                     _ = accessibilityService.setWindowFrame(window, frame: slot.frame)
-                    logger.debug("Repositioned '\(window.title)' to slot \(slotIndex + 1)")
+                    logger.debug("Repositioned window \(window.windowID) to slot \(slotIndex + 1)")
                 }
             }
         }
@@ -1223,7 +1223,7 @@ class AutoTilingService: ObservableObject {
         var windowsBySlotIndex: [Int: [WindowInfo]] = [:]
         
         for slot in currentState.slots {
-            logger.debug("Slot \(slot.index): \(slot.windows.count) windows - \(slot.windows.map { "\($0.title) (ID:\($0.windowID))" })")
+            logger.debug("Slot \(slot.index): count=\(slot.windows.count), window IDs=\(slot.windows.map(\.windowID), privacy: .public)")
             let visibleWindows = slot.windows.filter { visibleWindowIDs.contains($0.windowID) }
             logger.debug("  -> \(visibleWindows.count) visible after filter")
             if !visibleWindows.isEmpty {
@@ -1267,7 +1267,7 @@ class AutoTilingService: ObservableObject {
                 if let fresh = freshWindowsByID[staleWindow.windowID] {
                     return fresh
                 } else {
-                    logger.debug("Window '\(staleWindow.title)' (ID: \(staleWindow.windowID)) no longer exists, removing from slot")
+                    logger.debug("Window \(staleWindow.windowID) no longer exists, removing from slot")
                     return nil
                 }
             }
@@ -1719,7 +1719,7 @@ class AutoTilingService: ObservableObject {
                 } else {
                     accessibilityService.raiseWindow(frontmost)
                 }
-                logger.info("Raised frontmost window '\(frontmost.title)' after redistribution")
+                logger.info("Raised frontmost window \(frontmost.windowID) after redistribution")
             }
         }
 
@@ -2007,7 +2007,7 @@ class AutoTilingService: ObservableObject {
             // Exclude small windows (likely dialogs, color pickers, popovers)
             let minSize = WindowManager.minimumTilableSize
             guard window.frame.width >= minSize && window.frame.height >= minSize else {
-                logger.debug("Excluding small window: '\(window.title)' (\(Int(window.frame.width))x\(Int(window.frame.height)))")
+                logger.debug("Excluding small window \(window.windowID) (\(Int(window.frame.width))x\(Int(window.frame.height)))")
                 return false
             }
 
@@ -2033,7 +2033,7 @@ class AutoTilingService: ObservableObject {
                 debugLog("AutoTiling", " Keeping unresponsive saved-layout window '\(window.ownerName)' (windowID=\(window.windowID))")
                 break
             default:
-                logger.debug("Excluding non-tilable window: '\(window.title)'")
+                logger.debug("Excluding non-tilable window \(window.windowID)")
                 return false
             }
             

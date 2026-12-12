@@ -129,7 +129,7 @@ extension AppState {
             
             let slot = screenState.slots[slotIndex]
             _ = accessibilityService.setWindowFrame(window, frame: slot.frame)
-            logger.debug("Repositioned '\(window.title)' to slot \(slotIndex + 1)")
+            logger.debug("Repositioned window \(window.windowID) to slot \(slotIndex + 1)")
         }
         
         if result.wasGrouping {

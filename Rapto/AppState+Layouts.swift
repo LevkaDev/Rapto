@@ -573,12 +573,12 @@ extension AppState {
         switch result {
         case .unselected(let zoneIndex):
             debugLog("AppState", " Unassigned '\(window.title)' from zone \(zoneIndex + 1)")
-            logger.info("Unassigned window '\(window.title, privacy: .public)'")
+            logger.info("Unassigned window \(window.windowID)")
         case .grouped(let zoneIndex, let groupSize):
             debugLog("AppState"," ✅ Added '\(window.title)' to pending group in zone \(zoneIndex + 1) (now \(groupSize) windows)")
-            logger.info("Added window '\(window.title, privacy: .public)' to pending group in zone \(zoneIndex + 1)")
+            logger.info("Added window \(window.windowID) to pending group in zone \(zoneIndex + 1)")
         case .assigned(let zoneIndex, let filledZoneCount, let isComplete):
-            logger.info("Assigned window '\(window.title, privacy: .public)' (PID: \(window.ownerPID)) to zone \(zoneIndex + 1) (\(filledZoneCount) of \(template.zones.count))")
+            logger.info("Assigned window \(window.windowID) (PID: \(window.ownerPID)) to zone \(zoneIndex + 1) (\(filledZoneCount) of \(template.zones.count))")
             if isComplete {
                 logger.info("All zones filled, applying layout...")
                 applyLayout()
@@ -644,10 +644,10 @@ extension AppState {
                 debugLog("AppState"," Positioning window for zone \(slot.zoneIndex + 1): \(window.title)")
                 let success = accessibilityService.setWindowFrame(window, frame: cgFrame)
                 if !success {
-                    logger.error("Failed to set frame for window '\(window.title, privacy: .public)' (owner: \(window.ownerName, privacy: .public), windowID: \(window.windowID))")
+                    logger.error("Failed to set frame for window \(window.windowID) (PID: \(window.ownerPID))")
                 } else {
                     positionedWindowIDs.insert(window.windowID)
-                    logger.debug("Successfully positioned window '\(window.title, privacy: .public)' to zone \(slot.zoneIndex + 1)")
+                    logger.debug("Successfully positioned window \(window.windowID) to zone \(slot.zoneIndex + 1)")
                 }
             }
         }
@@ -773,9 +773,9 @@ extension AppState {
         for window in targets {
             let success = accessibilityService.minimizeWindow(window)
             if success {
-                logger.debug("Minimized window '\(window.title, privacy: .public)'")
+                logger.debug("Minimized window \(window.windowID)")
             } else {
-                logger.warning("Failed to minimize window '\(window.title, privacy: .public)'")
+                logger.warning("Failed to minimize window \(window.windowID)")
             }
         }
     }
