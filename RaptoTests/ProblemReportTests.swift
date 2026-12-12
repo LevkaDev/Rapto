@@ -45,7 +45,7 @@ struct ProblemReportTests {
 
     @Test("The link's field names are the ids of the form in the repository")
     func fieldNamesMatchTheForm() throws {
-        let form = URL(fileURLWithPath: #filePath)
+        let form = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".github/ISSUE_TEMPLATE/bug_report.yml")
         let text = try String(contentsOf: form, encoding: .utf8)

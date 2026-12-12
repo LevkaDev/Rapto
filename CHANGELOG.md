@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Added
+- Run independent Swift tests on pull requests and pushes to main without launching Rapto. The full Xcode suite still compiles in CI.
+
 ### Fixed
 - Hardened `CLIInstaller` (`Rapto/Services/CLIInstaller.swift`) and Settings → General → Command Line Tool (`CommandLineToolSettingsSection.swift`) against overwriting or deleting existing files, directories, or foreign symlinks: `CLIInstaller.status()` scans candidate directories in `PATH` order via `lstat`, classifies regular files, directories, and non-Rapto symlinks as `.conflict` (surfaced as a warning in `rapto doctor`), requires explicit `replaceExistingRaptoLink` opt-in to update another verified Rapto symlink, and verifies target identity without pre-deletion in both writable and privileged shell paths.
 - Validated imported settings value types and custom layout definitions (`Zone.hasValidRelativeFrame`, `GridTemplate.hasValidZones`) in `SettingsBackup.read(_:)` before applying, added empty-zone guards in `CustomTemplateStorage.loadTemplates()`, `applyTemplateDirectly`, `applyTemplateToScreen`, `placeWindows`, `selectTemplate`, and `applyLayout`, and distinguished missing vs unreadable/corrupted `custom_templates.json` in `SettingsBackup.export` so safety backups before UI or CLI import fail cleanly instead of silently writing `"[]"`.

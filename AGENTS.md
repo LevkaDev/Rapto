@@ -37,7 +37,8 @@ launch). Do not "finish" the rename there.
 - `RaptoTests/`: unit tests with Swift Testing (`import Testing`, `@Test`), not XCTest.
 - `Animations/`: sources of the onboarding videos in `Rapto/Resources/Onboarding/`.
 - `Config/`: signing settings shared by every target; the team itself is local.
-- `scripts/`, `build.sh`, `release.sh`: repository checks, release build and publishing.
+- `scripts/`: repository checks and the temporary Swift package used for headless tests.
+  `build.sh` and `release.sh` build and publish releases.
 
 AppKit puts the screen origin at the bottom left, Core Graphics and Accessibility at the top
 left. Convert with `ScreenManager`, never by hand.
@@ -54,18 +55,25 @@ xcodebuild test -project Rapto.xcodeproj -scheme Rapto -destination 'platform=ma
 # one suite or one test:
 xcodebuild test -project Rapto.xcodeproj -scheme Rapto -destination 'platform=macOS' \
   -only-testing:RaptoTests/IntegrationTests/overlayToggleChangesVisibility
+# Run the CI subset without launching Rapto
+scripts/test-headless.sh
 # Check release versions and notes without building or publishing
 scripts/test-release-notes.sh
 ```
 
-The Xcode tests start a second copy of the app, so Rapto Debug has to be closed while they run.
+The full Xcode tests start a second copy of the app, so Rapto Debug has to be closed while they run.
 It is the maintainer's working copy: ask before quitting it (see Ask the maintainer first).
 
+CI builds the app, compiles the full test suite and runs `scripts/test-headless.sh` on macOS.
+The script links selected source files into a temporary Swift package. To add a test file,
+list it in the script and check that its tests use synthetic windows and temporary storage.
+In mixed suites keep cases that need the app, a live desktop or sockets under
+`#if !RAPTO_HEADLESS_TESTS`. Run both test commands when changing the selection.
+
 A change is done when the project builds without new warnings, every test passes and
-`scripts/check-repo.sh` passes. CI builds every pull request and runs the same check; it
-does not run the tests, because they need a logged-in desktop with real windows. Behaviour that needs real windows, displays or desktops
-cannot be unit tested: list exactly what has to be checked by hand. Never report something
-as tested or working when it was not.
+`scripts/check-repo.sh` passes. CI runs the same repository check. List what still needs
+manual verification with real windows, displays or desktops. Never report something as
+tested or working when it was not.
 
 ## How work is done
 

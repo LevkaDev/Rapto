@@ -14,16 +14,18 @@ concurrency:
 
 jobs:
   build:
-    # Built with the Xcode of the macos-26 image, the oldest Xcode Rapto supports. The tests
-    # are compiled but not run: they start the app and need a logged-in desktop with real
-    # windows.
+    # Keep the full Xcode build and run the independent tests without an app host.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Show Xcode
         run: |
           ls /Applications | grep -i xcode
           xcodebuild -version
+      - name: Run headless Swift tests
+        run: scripts/test-headless.sh
       - name: Build the app and compile the tests
         run: |
           xcodebuild build-for-testing \

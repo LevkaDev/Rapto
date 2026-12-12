@@ -221,6 +221,7 @@ struct RaptoCommandTests {
         #expect(fallbackPath == "/tmp/rapto-501-release.sock")
     }
 
+    #if !RAPTO_HEADLESS_TESTS
     @Test("RaptoControlServer enforces 0600 permissions, handles JSON round-trip, and removes socket on stop")
     func controlServerSocketRoundTrip() throws {
         let socketPath = "/tmp/rapto-test-\(UUID().uuidString.prefix(8)).sock"
@@ -277,6 +278,7 @@ struct RaptoCommandTests {
         server.stop()
         #expect(!FileManager.default.fileExists(atPath: socketPath))
     }
+    #endif
 
     @Test("RaptoControlClient isolates explicit Debug/Release/socket targets and aligns timeouts with server")
     func controlClientSocketTargetResolution() {
@@ -348,6 +350,7 @@ struct RaptoCommandTests {
         #expect(RaptoControlClient.defaultReadTimeoutSeconds > RaptoControlServer.defaultHandlerTimeoutSeconds)
     }
 
+    #if !RAPTO_HEADLESS_TESTS
     @Test("RaptoControlClient falls back only on pre-connect errors and never retries a second socket after sending")
     func controlClientFallbackAndNoDuplicateDelivery() throws {
         final class AtomicCounter: @unchecked Sendable {
@@ -597,6 +600,7 @@ struct RaptoCommandTests {
         #expect(dropResult.status != 0)
         #expect(dropResult.stderr.contains("unknown"))
     }
+    #endif
 
     @Test("CLIInstaller installs, detects external links, updates, and uninstalls cleanly in an isolated bin dir")
     func cliInstallerLifecycle() throws {

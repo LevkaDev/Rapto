@@ -12,7 +12,7 @@ struct WindowLogPrivacyTests {
     func systemLogMessagesOmitWindowTitles() throws {
         // Logger runs even when file logging is off. Check the arguments at the call
         // sites, since a redacted message in Console can hide a title passed to Logger.
-        let sources = URL(fileURLWithPath: #filePath)
+        let sources = URL(fileURLWithPath: #filePath).resolvingSymlinksInPath()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Rapto")
         let files = try #require(FileManager.default.enumerator(at: sources, includingPropertiesForKeys: nil))
