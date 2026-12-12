@@ -149,14 +149,10 @@ class AccessibilityService {
         }
         
         if !window.title.isEmpty {
-            var axTitles: [String] = []
-            
             for axWindow in windows {
                 var titleRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success,
                    let title = titleRef as? String {
-                    axTitles.append(title)
-                    
                     if title == window.title {
                         return true
                     }
@@ -164,7 +160,7 @@ class AccessibilityService {
                     // Flexible match: AX title contains CGWindow title or vice versa
                     // This handles cases like CGWindow="Inbox" vs AX="Inbox — Mail"
                     if title.contains(window.title) || window.title.contains(title) {
-                        logger.debug("isWindowAccessible: Flexible match for '\(window.title)' ~ '\(title)'")
+                        logger.debug("isWindowAccessible: Flexible match for window \(window.windowID)")
                         return true
                     }
                 }
@@ -174,12 +170,12 @@ class AccessibilityService {
             // This handles cases where titles differ significantly
             for axWindow in windows {
                 if matchesByFrame(axWindow: axWindow, window: window) {
-                    logger.debug("isWindowAccessible: Frame match for '\(window.title)'")
+                    logger.debug("isWindowAccessible: Frame match for window \(window.windowID)")
                     return true
                 }
             }
             
-            logger.debug("isWindowAccessible: No match for '\(window.title)' in AX titles: \(axTitles)")
+            logger.debug("isWindowAccessible: No match for window \(window.windowID) among \(windows.count) AX windows")
             return false
         }
         
@@ -460,7 +456,7 @@ class AccessibilityService {
         // Don't fall back to an arbitrary window: that would resize the wrong window.
         // If we couldn't match by title or position, the target window may have been closed.
         // Returning a different window would cause unintended operations.
-        logger.warning("No match found for '\(window.title, privacy: .public)' (windowID=\(window.windowID)) - window may have been closed")
+        logger.warning("No match for window \(window.windowID), possibly closed")
         return nil
     }
     
@@ -471,7 +467,7 @@ class AccessibilityService {
         debugLog("AccessibilityService", " setWindowPosition '\(window.title)' to (\(position.x), \(position.y)) [caller: \(caller)]")
         
         guard let axWindow = getAXWindow(for: window) else {
-            logger.error("Could not find AXWindow for '\(window.title, privacy: .public)'")
+            logger.error("Could not find AXWindow for window \(window.windowID)")
             return false
         }
         
@@ -489,10 +485,10 @@ class AccessibilityService {
     @discardableResult
     func setWindowSize(_ window: WindowInfo, size: CGSize) -> Bool {
         guard allowsWindowControl else { return false }
-        logger.info("Setting size for '\(window.title, privacy: .public)' to (\(size.width) x \(size.height))")
+        logger.info("Setting size for window \(window.windowID) to (\(size.width) x \(size.height))")
         
         guard let axWindow = getAXWindow(for: window) else {
-            logger.error("Could not find AXWindow for '\(window.title, privacy: .public)'")
+            logger.error("Could not find AXWindow for window \(window.windowID)")
             return false
         }
         
@@ -520,7 +516,7 @@ class AccessibilityService {
         debugLog("AccessibilityService", "setWindowPositionAndSize '\(window.title)' to (\(position.x), \(position.y)), size=\(size.width)x\(size.height)")
         
         guard let axWindow = getAXWindow(for: window) else {
-            logger.error("Could not find AXWindow for '\(window.title, privacy: .public)'")
+            logger.error("Could not find AXWindow for window \(window.windowID)")
             return (false, false)
         }
         
@@ -1065,10 +1061,10 @@ class AccessibilityService {
     @discardableResult
     func minimizeWindow(_ window: WindowInfo) -> Bool {
         guard allowsWindowControl else { return false }
-        logger.info("Minimizing window '\(window.title, privacy: .public)'")
+        logger.info("Minimizing window \(window.windowID)")
         
         guard let axWindow = getAXWindow(for: window) else {
-            logger.error("Could not find AXWindow for '\(window.title, privacy: .public)'")
+            logger.error("Could not find AXWindow for window \(window.windowID)")
             return false
         }
         
@@ -1079,7 +1075,7 @@ class AccessibilityService {
         )
         
         if result != .success {
-            logger.warning("Failed to minimize window '\(window.title, privacy: .public)': \(result.rawValue)")
+            logger.warning("Failed to minimize window \(window.windowID): \(result.rawValue)")
         }
         
         return result == .success

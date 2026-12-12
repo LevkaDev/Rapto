@@ -1196,7 +1196,7 @@ class DragSnapService: ObservableObject {
         }
         
         let screenID = screenManager.identifier(for: targetScreen)
-        logger.info("Applying snap: '\(window.title, privacy: .public)' to \(zone.displayName) on screen \(screenID)")
+        logger.info("Applying snap: window \(window.windowID) to \(zone.displayName) on screen \(screenID)")
         
         let screenFrame = screenManager.visibleFrame(for: targetScreen)
         let absoluteFrame = screenManager.calculateAbsoluteFrame(

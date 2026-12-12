@@ -506,7 +506,7 @@ class WindowLayoutManager: ObservableObject {
         
         syncStateToScreenStates()
         
-        logger.info("Assigned '\(window.title)' to slot \(slotIndex)")
+        logger.info("Assigned window \(window.windowID) to slot \(slotIndex)")
         slotUpdated.send((slotIndex, state.slots[slotIndex]))
     }
     
@@ -536,7 +536,7 @@ class WindowLayoutManager: ObservableObject {
             state = screenState
         }
         
-        logger.info("Assigned '\(window.title)' to slot \(slotIndex) on screen \(screenID)")
+        logger.info("Assigned window \(window.windowID) to slot \(slotIndex) on screen \(screenID)")
         slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
     }
     
@@ -563,7 +563,7 @@ class WindowLayoutManager: ObservableObject {
         }
         
         let windowCount = screenState.slots[slotIndex].windowCount
-        logger.info("Added '\(window.title)' to slot \(slotIndex) group on screen \(screenID) (now \(windowCount) windows)")
+        logger.info("Added window \(window.windowID) to slot \(slotIndex) group on screen \(screenID) (now \(windowCount) windows)")
         slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
     }
     
@@ -732,7 +732,7 @@ class WindowLayoutManager: ObservableObject {
             if screenID == activeScreenID {
                 state = screenState
             }
-            logger.info("Slot \(slotIndex) on screen \(screenID): active was minimized, switching to '\(firstVisible.title)'")
+            logger.info("Slot \(slotIndex) on screen \(screenID): active was minimized, switching to window \(firstVisible.windowID)")
             groupCycled.send((slotIndex, firstVisible))
             slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
             return firstVisible
@@ -758,7 +758,7 @@ class WindowLayoutManager: ObservableObject {
             state = screenState
         }
         
-        logger.info("Cycled slot \(slotIndex) on screen \(screenID) \(direction) (skipping minimized): new active = '\(nextWindow.title)'")
+        logger.info("Cycled slot \(slotIndex) on screen \(screenID) \(direction) (skipping minimized): new active = window \(nextWindow.windowID)")
         groupCycled.send((slotIndex, nextWindow))
         slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
         return nextWindow
@@ -1349,7 +1349,7 @@ class WindowLayoutManager: ObservableObject {
         
         let slotFrame = targetState.slots[finalSlotIndex].frame
         debugLog("WindowLayoutManager"," transferWindow: slot \(finalSlotIndex) frame = \(slotFrame)")
-        logger.info("Window '\(window.title)' transferred to screen \(toScreenID), slot \(finalSlotIndex)")
+        logger.info("Window \(window.windowID) transferred to screen \(toScreenID), slot \(finalSlotIndex)")
         slotUpdated.send((finalSlotIndex, targetState.slots[finalSlotIndex]))
         
         return finalSlotIndex
@@ -2111,7 +2111,7 @@ class WindowLayoutManager: ObservableObject {
                 screenState.slots[emptySlotIndex].originalOwnerName = windowToMove.ownerName
                 
                 windowsToReposition.append((emptySlotIndex, windowToMove))
-                logger.info("Moved '\(windowToMove.title)' from slot \(groupIndex) to empty slot \(emptySlotIndex) on screen \(screenID)")
+                logger.info("Moved window \(windowToMove.windowID) from slot \(groupIndex) to empty slot \(emptySlotIndex) on screen \(screenID)")
                 
                 debugLog("WindowLayoutManager", " 📊 After move: slot \(groupIndex) now has \(screenState.slots[groupIndex].windows.count) windows, slot \(emptySlotIndex) now has \(screenState.slots[emptySlotIndex].windows.count) windows")
             }

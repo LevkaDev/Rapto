@@ -25,8 +25,7 @@ extension AppState {
         snapBackService?.onCrossScreenMoveWithScreenInfo = { [weak self] crossScreenMoves in
             guard let self, !self.isPaused else { return }
             
-            let windowNames = crossScreenMoves.map { $0.window.title }.joined(separator: ", ")
-            logger.info("Cross-screen move detected: \(crossScreenMoves.count) windows [\(windowNames)]")
+            logger.info("Cross-screen move: count=\(crossScreenMoves.count), window IDs=\(crossScreenMoves.map { $0.window.windowID }, privacy: .public)")
             
             var autoTilingSourceScreens: Set<String> = []
             

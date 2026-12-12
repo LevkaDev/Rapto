@@ -765,7 +765,7 @@ extension AppState {
                             layoutManager.saveLayoutInfo(forSpaceID: spaceID(for: screen), screenID: screenID)
                         }
                         
-                        logger.info("Promoted '\(windowToPromote.title)' to empty slot \(slotIndex) on screen \(screenID)")
+                        logger.info("Promoted window \(windowToPromote.windowID) to empty slot \(slotIndex) on screen \(screenID)")
                         
                         // Only fill one slot at a time per screen
                         break
@@ -1494,7 +1494,7 @@ extension AppState {
                 
                 setupSwapHotkeys()
                 
-                logger.info("Initialized layout '\(template.name)' with '\(newWindow.title)' on screen \(targetScreenID)")
+                logger.info("Initialized layout '\(template.name)' with window \(newWindow.windowID) on screen \(targetScreenID)")
                 return
             }
             
@@ -1633,7 +1633,7 @@ extension AppState {
                 layoutManager.saveLayoutInfo(forSpaceID: targetSpaceID, screenID: targetScreenID)
                 groupIndicatorManager?.updateIndicators()
                 
-                logger.info("Assigned '\(newWindow.title)' to empty slot at index \(slotIndex) on screen \(targetScreenID)")
+                logger.info("Assigned window \(newWindow.windowID) to empty slot at index \(slotIndex) on screen \(targetScreenID)")
                 return
             }
         }
@@ -1745,7 +1745,7 @@ extension AppState {
         let updatedLayoutState = layoutManager.state(forScreenID: targetScreenID)
         let windowCount = updatedLayoutState.slots[slotIndex].windowCount
         debugLog("AppState"," ✅ Added to slot group (now \(windowCount) windows), set as primary")
-        logger.info("Auto-grouped window '\(newWindow.title, privacy: .public)' into slot group as primary")
+        logger.info("Auto-grouped window \(newWindow.windowID) into slot group as primary")
         
         setupAXObserver(for: newWindow.ownerPID)
         

@@ -273,7 +273,7 @@ class WindowSwapService: ObservableObject {
            let emptySlotIndex = targetEmptySlotIndex,
            let emptySlotFrame = targetEmptySlotFrame,
            let screenID = targetEmptySlotScreenID {
-            logger.info("Move to empty slot: '\(dragged.title, privacy: .public)' to slot \(emptySlotIndex)")
+            logger.info("Move to empty slot: window \(dragged.windowID) to slot \(emptySlotIndex)")
             performMoveToEmptySlot(dragged: dragged, slotIndex: emptySlotIndex, slotFrame: emptySlotFrame, screenID: screenID)
             if moveRequiresShift && NSEvent.modifierFlags.contains(.shift) {
                 HintKeyStore.recordCompletedUse(of: .moveKey)
@@ -290,13 +290,13 @@ class WindowSwapService: ObservableObject {
         }
         
         if isMovePending {
-            logger.info("Move operation: '\(dragged.title, privacy: .public)' to slot of '\(target.title, privacy: .public)'")
+            logger.info("Move operation: window \(dragged.windowID) to slot of window \(target.windowID)")
             performMove(dragged: dragged, target: target, draggedOriginalFrame: originalFrame)
             if moveRequiresShift && NSEvent.modifierFlags.contains(.shift) {
                 HintKeyStore.recordCompletedUse(of: .moveKey)
             }
         } else if isSwapPending {
-            logger.info("Swap operation: '\(dragged.title, privacy: .public)' with '\(target.title, privacy: .public)'")
+            logger.info("Swap operation: window \(dragged.windowID) with window \(target.windowID)")
             performSwap(dragged: dragged, target: target, draggedOriginalFrame: originalFrame)
             let onDragStartScreen = dragStartPosition.map { start in
                 NSScreen.screens.first { $0.frame.contains(start) } == NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
@@ -668,7 +668,7 @@ class WindowSwapService: ObservableObject {
     // MARK: - Swap Execution
     
     private func performSwap(dragged: WindowInfo, target: WindowInfo, draggedOriginalFrame: CGRect) {
-        logger.info("Swapping '\(dragged.title, privacy: .public)' with '\(target.title, privacy: .public)'")
+        logger.info("Swapping window \(dragged.windowID) with window \(target.windowID)")
 
         onSwapStarting?()
 
@@ -720,7 +720,7 @@ class WindowSwapService: ObservableObject {
     }
 
     private func performMove(dragged: WindowInfo, target: WindowInfo, draggedOriginalFrame: CGRect) {
-        logger.info("Moving '\(dragged.title, privacy: .public)' to slot of '\(target.title, privacy: .public)'")
+        logger.info("Moving window \(dragged.windowID) to slot of window \(target.windowID)")
         
         guard let targetFrame = Self.moveTargetFrame(
             draggedSlot: slotFrame?(dragged.windowID),
@@ -766,7 +766,7 @@ class WindowSwapService: ObservableObject {
     }
     
     private func performMoveToEmptySlot(dragged: WindowInfo, slotIndex: Int, slotFrame: CGRect, screenID: String) {
-        logger.info("Moving '\(dragged.title, privacy: .public)' to empty slot \(slotIndex) on screen \(screenID)")
+        logger.info("Moving window \(dragged.windowID) to empty slot \(slotIndex) on screen \(screenID)")
         
         onSwapStarting?()
         
