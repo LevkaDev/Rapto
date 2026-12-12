@@ -49,10 +49,10 @@ struct SpaceConfigurationStorage {
         }
     }
     
-    static func save(_ configurations: [String: SpaceConfiguration]) {
+    static func save(_ configurations: [String: SpaceConfiguration], to store: UserDefaults) {
         do {
             let data = try JSONEncoder().encode(configurations)
-            UserDefaults.standard.set(data, forKey: key)
+            store.set(data, forKey: key)
         } catch {
             debugLog("SpaceConfigurationStorage", "Failed to encode configurations: \(error)")
         }

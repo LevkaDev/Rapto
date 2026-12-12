@@ -369,7 +369,7 @@ extension AppState {
             layoutManager.saveManualLayoutFromSavedInfo(forSpaceID: spaceKey, screenID: screenID)
         }
         config.mode = mode
-        ScreenConfigurationStorage.setConfiguration(config, forSpaceID: spaceKey, screenID: screenID, in: &screenConfigurations)
+        setConfiguration(config, forSpaceID: spaceKey, screenID: screenID)
     }
 }
 

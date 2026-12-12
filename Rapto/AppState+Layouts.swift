@@ -729,7 +729,7 @@ extension AppState {
         config.templateID = template.id
         spaceConfigurations[currentSpaceID] = config
         if startsServices {
-            SpaceConfigurationStorage.save(spaceConfigurations)
+            SpaceConfigurationStorage.save(spaceConfigurations, to: layoutManager.storageDefaults)
         }
         debugLog("AppState"," Updated space config with templateID=\(template.id)")
         
@@ -1106,7 +1106,7 @@ extension AppState {
     }
     
     private func saveHiddenStandardTemplates() {
-        UserDefaults.standard.set(hiddenStandardTemplateIDs.map(\.uuidString), forKey: Self.hiddenStandardTemplatesKey)
+        layoutManager.storageDefaults.set(hiddenStandardTemplateIDs.map(\.uuidString), forKey: Self.hiddenStandardTemplatesKey)
         logger.info("Standard layouts removed from the lists: \(self.hiddenStandardTemplateIDs.count)")
     }
 

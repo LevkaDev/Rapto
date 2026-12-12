@@ -37,6 +37,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Validate two- and three-part versions before publishing, align the bundled notes before archiving, and prepare the next minor version in advance. Dry runs leave the notes untouched and retries reuse the exact version block.
 - Restore the imported Manual layout per desktop and display. Reuse local window positions only for matching layout IDs, including legacy snapshots, and keep named arrangements for explicit layout switches.
 - Isolate custom layouts and pre-import backups by build, use temporary storage for tests, and reserve migration from GridSnap for the release build.
+- Give each test layout manager a temporary preferences domain so mode changes, slot assignments and saved layouts cannot overwrite the app's settings.
 - Use window IDs in macOS unified logs and omit lists of Accessibility window titles. Optional file logging is unchanged.
 - Correct the AppleScript `apply layout` description for Drag to Snap. Holding Option while dragging lets a window move freely.
 - Resolve missing window titles for AppleScript and both `rapto windows` formats with a shared, time-limited Accessibility lookup off the main thread. Keep the existing JSON fields and fall back to the app name.

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import Rapto
@@ -35,6 +36,103 @@ struct StorageIsolationTests {
         let temporary = FileManager.default.temporaryDirectory.standardizedFileURL
         #expect(backups.standardizedFileURL.path.hasPrefix(temporary.path + "/"))
     }
+
+    @Test("A test layout manager cannot save positions to the app or to another test")
+    func layoutSnapshotsStayLocal() throws {
+        let screens = ScreenManager(startMonitoring: false)
+        let first = WindowLayoutManager(screenManager: screens)
+        let second = WindowLayoutManager(screenManager: screens)
+        try #require(first.storageDefaults !== UserDefaults.standard)
+        try #require(second.storageDefaults !== first.storageDefaults)
+        let screen = "test-display"
+        let space = "default-space"
+        let key = WindowLayoutManager.storageKey(forSpaceID: space, screenID: screen)
+        let before = UserDefaults.standard.data(forKey: key)
+        let frame = CGRect(x: 0, y: 0, width: 600, height: 400)
+        let window = WindowInfo(windowID: 901, ownerPID: 900, title: "", ownerName: "Example", frame: frame)
+        let slot = Slot(id: debugLayout.zones[0].id, index: 0, frame: frame, windows: [window])
+        first.setLayoutWithSlots(template: debugLayout, slots: [slot], forScreenID: screen, spaceID: space)
+        first.saveLayoutInfo(forSpaceID: space, screenID: screen)
+        first.saveManualLayout(forSpaceID: space, screenID: screen)
+        #expect(first.storageDefaults.data(forKey: key) != nil)
+        #expect(second.storageDefaults.data(forKey: key) == nil)
+        #expect(first.loadManualLayout(forSpaceID: space, screenID: screen)?.templateID == debugLayout.id)
+        #expect(second.loadManualLayout(forSpaceID: space, screenID: screen) == nil)
+        #expect(UserDefaults.standard.data(forKey: key) == before)
+    }
+
+    #if !RAPTO_HEADLESS_TESTS
+    @Test("Setting a display limit preserves the isolated default mode and layout")
+    func newDesktopDefaults() throws {
+        let app = AppState(startServices: false)
+        try #require(app.layoutManager.storageDefaults !== UserDefaults.standard)
+        let screen = app.screenManager.activeScreen()
+        let screenID = app.screenManager.identifier(for: screen)
+        let spaceID = app.spaceID(for: screen)
+        app.isPaused = true
+        app.defaultModeForNewSpaces = .manualAssignment
+        app.defaultTemplateForNewSpaces = debugLayout.id
+        app.setAutoTilingMaxWindows(4, forScreenID: screenID)
+        #expect(app.mode(for: screen) == .manualAssignment)
+        #expect(app.configuration(forSpaceID: spaceID, screenID: screenID).templateID == debugLayout.id)
+    }
+
+    @Test("Changing desktop modes in a test never replaces the working app's preferences")
+    func modeChangesStayLocal() throws {
+        let app = AppState(startServices: false)
+        let defaults = app.layoutManager.storageDefaults
+        try #require(defaults !== UserDefaults.standard)
+        let before = UserDefaults.standard.data(forKey: "screenConfigurations_v1")
+        let screen = app.screenManager.activeScreen()
+        let screenID = app.screenManager.identifier(for: screen)
+        let spaceID = app.spaceID(for: screen)
+        let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
+        app.isPaused = true
+        for mode in [TilingMode.dragSnap, .manualAssignment, .autoTiling] {
+            app.setMode(mode, for: screen)
+            #expect(ScreenConfigurationStorage.load(from: defaults)[key]?.mode == mode)
+        }
+        app.setAutoTilingMaxWindows(3, forScreenID: screenID)
+        app.setDragSnapTemplate(debugLayout, forSpaceKey: spaceID, screenID: screenID)
+        let saved = try #require(ScreenConfigurationStorage.load(from: defaults)[key])
+        #expect(saved.autoTilingMaxWindows == 3)
+        #expect(saved.dragSnapTemplateID == debugLayout.id)
+        let other = AppState(startServices: false)
+        other.loadScreenConfigurations()
+        #expect(other.screenConfigurations.isEmpty)
+        #expect(UserDefaults.standard.data(forKey: "screenConfigurations_v1") == before)
+    }
+
+    @Test("An injected preferences store supplies the defaults and receives changes after setup")
+    func injectedDesktopPreferences() throws {
+        let fixture = TestDefaults(prefix: "rapto.desktop")
+        defer { fixture.remove() }
+        let app = AppState(startServices: false)
+        let original = app.layoutManager.storageDefaults
+        try #require(original !== UserDefaults.standard)
+        let before = UserDefaults.standard.data(forKey: "screenConfigurations_v1")
+        let hiddenBefore = UserDefaults.standard.stringArray(forKey: AppState.hiddenStandardTemplatesKey)
+        let template = PredefinedTemplates.halvesVertical
+        fixture.defaults.set(TilingMode.manualAssignment.rawValue, forKey: "defaultModeForNewSpaces")
+        fixture.defaults.set(template.id.uuidString, forKey: "defaultTemplateForNewSpaces")
+        app.layoutManager.storageDefaults = fixture.defaults
+        let display = app.screenManager.activeScreen()
+        let screen = app.screenManager.identifier(for: display)
+        let desktop = app.spaceID(for: display)
+        #expect(app.mode(for: display) == .manualAssignment)
+        let config = app.configuration(forSpaceID: desktop, screenID: screen)
+        #expect(config.mode == .manualAssignment)
+        #expect(config.templateID == template.id)
+        app.setDragSnapTemplate(debugLayout, forSpaceKey: desktop, screenID: screen)
+        app.hideStandardTemplate(template)
+        let key = ConfigurationKey.make(spaceID: desktop, screenID: screen)
+        #expect(ScreenConfigurationStorage.load(from: fixture.defaults)[key]?.dragSnapTemplateID == debugLayout.id)
+        #expect(fixture.defaults.stringArray(forKey: AppState.hiddenStandardTemplatesKey) == [template.id.uuidString])
+        #expect(ScreenConfigurationStorage.load(from: original).isEmpty)
+        #expect(UserDefaults.standard.data(forKey: "screenConfigurations_v1") == before)
+        #expect(UserDefaults.standard.stringArray(forKey: AppState.hiddenStandardTemplatesKey) == hiddenBefore)
+    }
+    #endif
 
     @Test("Debug starts empty and its saves and recovery copies leave Release intact")
     func independentLayoutFiles() throws {

@@ -22,8 +22,7 @@ struct ScreenConfiguration: Codable, Equatable {
     /// Windows beyond this count will be grouped into existing slots
     var autoTilingMaxWindows: Int?
     
-    static var userDefault: ScreenConfiguration {
-        let defaults = UserDefaults.standard
+    static func userDefault(from defaults: UserDefaults) -> ScreenConfiguration {
         var mode: TilingMode = .none
         
         if let savedModeRaw = defaults.string(forKey: "defaultModeForNewSpaces"),
@@ -166,7 +165,7 @@ struct ScreenConfigurationStorage {
         }
     }
     
-    static func save(_ configurations: [String: ScreenConfiguration], to store: UserDefaults = .standard) {
+    static func save(_ configurations: [String: ScreenConfiguration], to store: UserDefaults) {
         do {
             let data = try JSONEncoder().encode(configurations)
             store.set(data, forKey: key)
@@ -174,27 +173,4 @@ struct ScreenConfigurationStorage {
             debugLog("ScreenConfigurationStorage", "Failed to encode configurations: \(error)")
         }
     }
-    
-    /// Returns user-customizable default if not set
-    static func configuration(
-        forSpaceID spaceID: String,
-        screenID: String,
-        in configurations: [String: ScreenConfiguration]
-    ) -> ScreenConfiguration {
-        let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
-        return configurations[key] ?? .userDefault
-    }
-    
-    /// Sets the configuration for a Space + Screen combination and saves all configurations
-    static func setConfiguration(
-        _ config: ScreenConfiguration,
-        forSpaceID spaceID: String,
-        screenID: String,
-        in configurations: inout [String: ScreenConfiguration]
-    ) {
-        let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
-        configurations[key] = config
-        save(configurations)
-    }
-    
 }
