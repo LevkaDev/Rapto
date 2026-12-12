@@ -18,6 +18,9 @@
 - Auto Tiling now keeps respecting your maximum window limit after closing a window, and deleting a custom layout automatically falls back to a built-in layout instead of leaving broken selections behind.
 - Opening a Workspace now stops cleanly if you switch to another desktop, pause Rapto, change that desktop's mode, or open a different Workspace, so windows on another desktop are never rearranged.
 - Switching desktops while opening a Workspace or reordering desktops no longer misses the transition or delays restoring the new desktop's layout.
+- Switching to an empty Manual desktop no longer carries over windows or groups from the previous desktop, and displays set to None are no longer pulled back into a layout after launching Rapto or changing gaps.
+- Minimized windows in Manual groups stay in their group when another window closes, opens, or moves onto that desktop.
+- Using Focus Mode on one display no longer blocks new or moved windows from tiling and grouping on your other displays.
 
 ---
 

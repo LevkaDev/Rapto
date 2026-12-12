@@ -156,7 +156,7 @@ extension AppState {
         debugLog("AppState", " Display Space changed: display=\(displayID) screen=\(screenName) space='\(oldSpaceID)' -> '\(newSpaceID)'")
         if !oldSpaceID.isEmpty {
             let screenState = layoutManager.state(forScreenID: screenID)
-            if screenState.isActive {
+            if screenState.isActive && screenState.belongsTo(spaceID: oldSpaceID) {
                 updateSlotFramesFromWindows(forScreenID: screenID)
                 layoutManager.saveLayoutInfo(forSpaceID: oldSpaceID, screenID: screenID)
             }
@@ -338,7 +338,7 @@ extension AppState {
             return
         }
         let windows = windowManager.enumerateWindows()
-        layoutManager.syncWithVisibleWindows(Set(windows.map(\.windowID)), forScreenID: screenID, skipRedistribution: true)
+        syncManualScreenSlots(forScreenID: screenID, visibleWindowIDs: Set(windows.map(\.windowID)))
         for windowID in pending {
             // Only windows on the current desktop are listed. Others wait for the next visit.
             guard let window = windows.first(where: { $0.windowID == windowID }) else { continue }
@@ -451,11 +451,52 @@ extension AppState {
             .store(in: &cancellables)
     }
     
+    /// Attempts to restore a Manual screen's saved layout into `layoutManager` for `spaceID`.
+    /// When no saved layout exists, its template was deleted, or no windows match, clears only
+    /// `screenID`'s stale active layout so an empty desktop never inherits or saves the prior desktop.
+    @discardableResult
+    func restoreManualLayoutState(
+        spaceID: String,
+        screenID: String,
+        screen: NSScreen,
+        windowsOnScreen: [WindowInfo],
+        allowIdentityFallbackWithoutOverlap: Bool = false
+    ) -> Bool {
+        guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID) else {
+            debugLog("AppState", " No saved layout for space '\(spaceID)' screen '\(screenID)' - clearing stale layout state")
+            layoutManager.clearLayout(forScreenID: screenID)
+            snapBackService?.stop(forScreenID: screenID)
+            return false
+        }
+        guard let template = allTemplates.first(where: { $0.id == loaded.info.templateID }) else {
+            debugLog("AppState", " Template not found for saved layout: \(loaded.info.templateID) - clearing stale layout state")
+            layoutManager.clearLayout(forScreenID: screenID)
+            snapBackService?.stop(forScreenID: screenID)
+            return false
+        }
+        let restored = layoutManager.restoreLayout(
+            from: loaded.info,
+            template: template,
+            currentWindows: windowsOnScreen,
+            forScreenID: screenID,
+            spaceID: spaceID,
+            allowIdentityFallbackWithoutOverlap: allowIdentityFallbackWithoutOverlap
+        )
+        if !restored {
+            debugLog("AppState", " Layout restore failed for space '\(spaceID)' screen '\(screenID)' - clearing stale layout state")
+            layoutManager.clearLayout(forScreenID: screenID)
+            snapBackService?.stop(forScreenID: screenID)
+        }
+        return restored
+    }
+
     private func restoreLayoutForDisplaySpace(spaceID: String, screenID: String, screen: NSScreen) {
         debugLog("AppState", " Restoring layout for display space='\(spaceID)', screen='\(screenID)'...")
         
         guard let loaded = layoutManager.loadSavedLayout(forSpaceID: spaceID, screenID: screenID) else {
-            debugLog("AppState", " No saved layout for space '\(spaceID)' screen '\(screenID)' - not repositioning windows")
+            debugLog("AppState", " No saved layout for space '\(spaceID)' screen '\(screenID)' - clearing stale layout state")
+            layoutManager.clearLayout(forScreenID: screenID)
+            snapBackService?.stop(forScreenID: screenID)
             // Still update indicators in case there are groups on other screens
             groupIndicatorManager?.updateIndicators()
             return
@@ -467,8 +508,10 @@ extension AppState {
             savedLayoutWasRescaled: loaded.wasRescaled
         )
         
-        guard let template = allTemplates.first(where: { $0.id == savedInfo.templateID }) else {
-            debugLog("AppState", " Template not found for saved layout: \(savedInfo.templateID)")
+        guard allTemplates.contains(where: { $0.id == savedInfo.templateID }) else {
+            debugLog("AppState", " Template not found for saved layout: \(savedInfo.templateID) - clearing stale layout state")
+            layoutManager.clearLayout(forScreenID: screenID)
+            snapBackService?.stop(forScreenID: screenID)
             groupIndicatorManager?.updateIndicators()
             return
         }
@@ -482,11 +525,11 @@ extension AppState {
             .filter { !isWindowFloating(windowID: $0.windowID) }
         debugLog("AppState", " Found \(windowsOnScreen.count) windows on screen for restore (resync=\(needsResync))")
         
-        if layoutManager.restoreLayout(
-            from: savedInfo,
-            template: template,
-            currentWindows: windowsOnScreen,
-            forScreenID: screenID,
+        if restoreManualLayoutState(
+            spaceID: spaceID,
+            screenID: screenID,
+            screen: screen,
+            windowsOnScreen: windowsOnScreen,
             allowIdentityFallbackWithoutOverlap: needsResync
         ) {
             debugLog("AppState", " ✅ Layout state restored for space '\(spaceID)' screen '\(screenID)'")
@@ -512,8 +555,6 @@ extension AppState {
             }
             fitWindowsOnAllDesktops(windowsOnScreen, forScreenID: screenID)
             markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
-        } else {
-            debugLog("AppState", " Layout restore failed for space '\(spaceID)' screen '\(screenID)' - windows may have changed")
         }
         
         groupIndicatorManager?.updateIndicators()
@@ -591,6 +632,7 @@ extension AppState {
             template: template,
             currentWindows: eligibleWindows,
             forScreenID: screenID,
+            spaceID: spaceID,
             allowIdentityFallbackWithoutOverlap: needsResync
         ) {
             let screenState = layoutManager.state(forScreenID: screenID)

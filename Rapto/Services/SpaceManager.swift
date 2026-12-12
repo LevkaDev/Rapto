@@ -246,6 +246,52 @@ class SpaceManager: ObservableObject {
         return shownSpaces.isDisjoint(with: windowSpaces)
     }
 
+    /// Returns the subset of `windowIDs` that live on desktops other than `displayID`'s current desktop.
+    /// Windows with an empty CGS space list (such as minimized windows on macOS) are NOT included so
+    /// minimized windows remain preserved in their Manual slots.
+    func windowsNotOnCurrentDesktop(among windowIDs: Set<CGWindowID>, displayID: String) -> Set<CGWindowID> {
+        guard !windowIDs.isEmpty else { return [] }
+        let connection = CGSMainConnectionID()
+        guard let displays = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]],
+              let currentSpaceID64 = Self.currentSpaceID64(
+                forDisplayID: displayID,
+                in: displays,
+                screensHaveSeparateSpaces: NSScreen.screensHaveSeparateSpaces
+              ) else {
+            return []
+        }
+        return windowIDs.filter { windowID in
+            let windows = [NSNumber(value: windowID)] as CFArray
+            let spaces = CGSCopySpacesForWindows(connection, allSpacesSelector, windows) as? [NSNumber] ?? []
+            return Self.isOnHiddenDesktop(windowSpaces: spaces.map(\.uint64Value), shownSpaces: [currentSpaceID64])
+        }
+    }
+
+    nonisolated static func currentSpaceID64(
+        forDisplayID displayID: String,
+        in rawDisplays: [[String: Any]],
+        screensHaveSeparateSpaces: Bool
+    ) -> UInt64? {
+        func extractID64(_ display: [String: Any]) -> UInt64? {
+            let current = display["Current Space"] as? [String: Any]
+            return (current?["id64"] as? NSNumber)?.uint64Value
+                ?? (current?["ManagedSpaceID"] as? NSNumber)?.uint64Value
+        }
+        if let match = rawDisplays.first(where: { ($0["Display Identifier"] as? String) == displayID }),
+           let id64 = extractID64(match) {
+            return id64
+        }
+        guard !screensHaveSeparateSpaces else { return nil }
+        if let main = rawDisplays.first(where: { ($0["Display Identifier"] as? String) == "Main" }),
+           let id64 = extractID64(main) {
+            return id64
+        }
+        if rawDisplays.count == 1, let only = rawDisplays.first {
+            return extractID64(only)
+        }
+        return nil
+    }
+
     // MARK: - Workaround: activeSpaceDidChangeNotification can come a second after the new desktop shows
     /// Reads the live desktop of every display through the single transition path.
     /// If one changed, handles it synchronously so late macOS notifications do not duplicate or miss it.

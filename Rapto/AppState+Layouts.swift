@@ -59,11 +59,13 @@ extension AppState {
         currentWindows: [WindowInfo],
         screenID: String
     ) -> Bool {
+        let targetSpaceID = screenManager.screen(for: screenID).map { spaceID(for: $0) }
         guard layoutManager.restoreLayout(
             from: savedInfo,
             template: template,
             currentWindows: currentWindows,
-            forScreenID: screenID
+            forScreenID: screenID,
+            spaceID: targetSpaceID
         ) else {
             return false
         }
@@ -495,7 +497,8 @@ extension AppState {
             debugLog("AppState", " The overlay took windows from screen \(sourceID) to \(activeScreenID)")
         }
         
-        layoutManager.setLayout(template: template, windows: assignedWindows, forScreenID: activeScreenID)
+        let currentSpaceID = spaceID(for: activeScreen)
+        layoutManager.setLayout(template: template, windows: assignedWindows, forScreenID: activeScreenID, spaceID: currentSpaceID)
         
         if isGroupingEnabled && !pendingGroups.isEmpty {
             for (zoneID, groupWindows) in pendingGroups {
@@ -518,7 +521,6 @@ extension AppState {
         
         enterManualKeepingLayout(on: activeScreen)
         
-        let currentSpaceID = spaceID(for: activeScreen)
         layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: activeScreenID)
         debugLog("AppState"," Saved layout for space '\(currentSpaceID)' screen '\(activeScreenID)'")
         
