@@ -13,6 +13,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ### Fixed
 - Hardened `CLIInstaller` (`Rapto/Services/CLIInstaller.swift`) and Settings → General → Command Line Tool (`CommandLineToolSettingsSection.swift`) against overwriting or deleting existing files, directories, or foreign symlinks: `CLIInstaller.status()` scans candidate directories in `PATH` order via `lstat`, classifies regular files, directories, and non-Rapto symlinks as `.conflict` (surfaced as a warning in `rapto doctor`), requires explicit `replaceExistingRaptoLink` opt-in to update another verified Rapto symlink, and verifies target identity without pre-deletion in both writable and privileged shell paths.
 - Validated imported settings value types and custom layout definitions (`Zone.hasValidRelativeFrame`, `GridTemplate.hasValidZones`) in `SettingsBackup.read(_:)` before applying, added empty-zone guards in `CustomTemplateStorage.loadTemplates()`, `applyTemplateDirectly`, `applyTemplateToScreen`, `placeWindows`, `selectTemplate`, and `applyLayout`, and distinguished missing vs unreadable/corrupted `custom_templates.json` in `SettingsBackup.export` so safety backups before UI or CLI import fail cleanly instead of silently writing `"[]"`.
+- Blocked live Accessibility window mutations in `AccessibilityService` (`allowsWindowControl`) while running under `XCTest` so unit tests can never move, resize, raise, minimize, or close windows on the user's desktop alongside a running Rapto instance.
 
 ## [6.9] - 2026-12-11
 
