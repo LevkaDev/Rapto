@@ -184,6 +184,7 @@ class DragSnapService: ObservableObject {
     /// Stable ring order per Drag to Snap group key so forward and backward cycling walk all 3+ windows
     /// deterministically and opposite directions are exact inverses even though raising only moves a window to z-index 0.
     private var groupCycleOrders: [String: [CGWindowID]] = [:]
+    var spaceIDForScreen: ((String) -> String?)?
     private var pendingGroupCycles: [String: (fromWindowID: CGWindowID, toWindowID: CGWindowID, date: Date)] = [:]
     nonisolated static let pendingCycleLifetime: TimeInterval = 0.35
     
@@ -289,7 +290,7 @@ class DragSnapService: ObservableObject {
         layoutPicker.hide()
         resetDragState()
         activeScreens.removeAll()
-        groupCycleOrders.removeAll()
+        // Visiting a desktop in another mode also stops this service. Keep the saved rings.
         pendingGroupCycles.removeAll()
         isActive = false
     }
@@ -321,8 +322,23 @@ class DragSnapService: ObservableObject {
         let byZone = Dictionary(grouping: inPlace) { groupKey(of: $0.value) }
         return byZone.compactMap { key, members in
             guard members.count >= 2, let first = members.first?.value else { return nil }
-            return SnapGroup(key: key, screenID: first.screenID, frame: first.zoneFrame, windowIDs: Set(members.map(\.key)))
+            let spaceID = spaceIDForScreen?(first.screenID) ?? ""
+            return SnapGroup(key: "snap|\(spaceID)|\(key)", screenID: first.screenID, frame: first.zoneFrame, windowIDs: Set(members.map(\.key)))
         }
+    }
+
+    /// The indicator, scroll wheel and keyboard all use the same order.
+    func snapGroupOrder(groupKey: String, memberIDsInZOrder: [CGWindowID]) -> [CGWindowID] {
+        let liveSet = Set(memberIDsInZOrder)
+        // A window can disappear from the list for part of a desktop animation.
+        // Keep its place in the ring but skip it until it becomes visible again.
+        var order = (groupCycleOrders[groupKey] ?? []).filter {
+            liveSet.contains($0) || stillSnapped($0, in: groupKey)
+        }
+        let existing = Set(order)
+        order.append(contentsOf: memberIDsInZOrder.filter { !existing.contains($0) })
+        groupCycleOrders[groupKey] = order
+        return order.filter(liveSet.contains)
     }
 
     /// Selects the next window in a Drag to Snap group in `direction` using a stable ring order,
@@ -340,16 +356,12 @@ class DragSnapService: ObservableObject {
             return nil
         }
 
-        let liveSet = Set(memberIDsInZOrder)
-        var order = (groupCycleOrders[groupKey] ?? []).filter { liveSet.contains($0) }
-        let existing = Set(order)
-        order.append(contentsOf: memberIDsInZOrder.filter { !existing.contains($0) })
-        groupCycleOrders[groupKey] = order
+        let order = snapGroupOrder(groupKey: groupKey, memberIDsInZOrder: memberIDsInZOrder)
 
         var anchorID = currentWindowID
         if let pending = pendingGroupCycles[groupKey],
            now.timeIntervalSince(pending.date) < Self.pendingCycleLifetime,
-           liveSet.contains(pending.toWindowID),
+           order.contains(pending.toWindowID),
            currentWindowID == pending.fromWindowID {
             anchorID = pending.toWindowID
         }
@@ -368,8 +380,16 @@ class DragSnapService: ObservableObject {
     }
 
     func pruneSnapGroupCycleOrders(activeKeys: Set<String>) {
-        groupCycleOrders = groupCycleOrders.filter { activeKeys.contains($0.key) }
+        groupCycleOrders = groupCycleOrders.filter { key, ids in
+            activeKeys.contains(key) || ids.contains { stillSnapped($0, in: key) }
+        }
         pendingGroupCycles = pendingGroupCycles.filter { activeKeys.contains($0.key) }
+    }
+
+    private func stillSnapped(_ windowID: CGWindowID, in key: String) -> Bool {
+        guard let snapped = snappedWindows[windowID] else { return false }
+        // The desktop prefix is for the visible group. A hidden member only knows its zone.
+        return key.hasSuffix("|\(groupKey(of: snapped))")
     }
     
     private func groupKey(of snapped: SnappedWindow) -> String {

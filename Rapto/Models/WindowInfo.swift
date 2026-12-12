@@ -9,6 +9,13 @@ import Foundation
 import CoreGraphics
 
 struct WindowInfo: Identifiable, Equatable, Codable {
+    /// Window numbers can be reused after a restart, even if Rapto saved the same process ID.
+    static let currentBootTime: Int = {
+        var time = timeval()
+        var size = MemoryLayout<timeval>.size
+        return sysctlbyname("kern.boottime", &time, &size, nil, 0) == 0 ? Int(time.tv_sec) : 0
+    }()
+
     let id: UUID
     let windowID: CGWindowID
     let ownerPID: pid_t

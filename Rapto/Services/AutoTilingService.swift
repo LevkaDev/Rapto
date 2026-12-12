@@ -2109,7 +2109,7 @@ class AutoTilingService: ObservableObject {
     }
     
     /// Restore window-to-slot assignments from saved layout info
-    /// Matches windows by bundleIdentifier or ownerName to preserve order across Space switches
+    /// Keep surviving groups together while leaving enough windows to fill vacant slots.
     private func restoreWindowAssignmentsFromSaved(
         savedInfo: SavedLayoutInfo,
         eligibleWindows: [WindowInfo],
@@ -2123,8 +2123,21 @@ class AutoTilingService: ObservableObject {
         
         debugLog("AutoTiling", " Restoring window assignments from saved layout (\(savedInfo.slots.count) slots)")
         
+        let members = savedInfo.orderedMembers(in: eligibleWindows)
+        var extraWindows = max(0, eligibleWindows.count - slotCount)
+        for index in slotAssignments.indices {
+            guard let group = members[index] else { continue }
+            for window in group {
+                let isExtra = !slotAssignments[index].isEmpty
+                if isExtra && extraWindows == 0 { break }
+                guard matchedWindowIDs.insert(window.windowID).inserted else { continue }
+                slotAssignments[index].append(window)
+                if isExtra { extraWindows -= 1 }
+            }
+        }
+
         for savedSlot in savedInfo.slots {
-            guard savedSlot.index < slotCount else { continue }
+            guard slotAssignments.indices.contains(savedSlot.index), slotAssignments[savedSlot.index].isEmpty else { continue }
             
             let matchingWindow = eligibleWindows.first { window in
                 guard !matchedWindowIDs.contains(window.windowID) else { return false }
