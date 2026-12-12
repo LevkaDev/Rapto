@@ -240,11 +240,13 @@ extension AppState {
 
             let close = NSMenu()
             close.autoenablesItems = false
+            let switcherSnapshot = spaceBarController.switcherWindows()
+            let appKeyLookup = WorkspaceSession.makeAppKeyLookup(for: switcherSnapshot)
             for workspace in workspaces {
                 let item = SpaceBarMenuItem(title: workspace.name) { [weak self] in
                     self?.closeWorkspace(workspace)
                 }
-                item.isEnabled = hasWindowsToClose(workspace)
+                item.isEnabled = hasWindowsToClose(workspace, in: switcherSnapshot, appKey: appKeyLookup)
                 close.addItem(item)
             }
             let closeItem = NSMenuItem(title: "Close Workspace", action: nil, keyEquivalent: "")

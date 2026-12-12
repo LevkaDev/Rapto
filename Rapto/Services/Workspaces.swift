@@ -53,8 +53,52 @@ enum WorkspaceSession {
     private static let key = "workspaces.windows.v1"
     private static let bootKey = "workspaces.windows.boot"
 
+    enum CloseSelection {
+        /// Recorded window IDs from this boot session: never falls back to unrelated windows.
+        case recorded([WindowSwitcherEntry])
+        /// No recorded session (e.g. after a Mac restart): concrete candidates requiring user choice.
+        case unrecordedCandidates([WindowSwitcherEntry])
+
+        var entries: [WindowSwitcherEntry] {
+            switch self {
+            case .recorded(let list), .unrecordedCandidates(let list):
+                return list
+            }
+        }
+
+        var requiresWindowSelection: Bool {
+            if case .unrecordedCandidates = self { return true }
+            return false
+        }
+    }
+
     static var windowIDs: [UUID: Set<CGWindowID>] = load() {
-        didSet { save() }
+        didSet {
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            save(windowIDs)
+        }
+    }
+
+    /// Expected window count per app key inside `workspace`.
+    static func wantedAppCounts(for workspace: Workspace) -> [String: Int] {
+        var wanted: [String: Int] = [:]
+        for app in workspace.screens.flatMap(\.slots).flatMap(\.apps) {
+            wanted[app.key, default: 0] += 1
+        }
+        return wanted
+    }
+
+    /// Resolves each PID's bundle identifier once per snapshot instead of querying NSRunningApplication repeatedly.
+    static func makeAppKeyLookup(for entries: [WindowSwitcherEntry]) -> (WindowSwitcherEntry) -> String {
+        var bundleIDByPID: [pid_t: String] = [:]
+        for entry in entries where bundleIDByPID[entry.window.pid] == nil {
+            if let bundleID = NSRunningApplication(processIdentifier: entry.window.pid)?.bundleIdentifier {
+                bundleIDByPID[entry.window.pid] = bundleID
+            }
+        }
+        return { entry in
+            bundleIDByPID[entry.window.pid] ?? entry.appName
+        }
     }
 
     /// The recorded windows that still belong to one of the workspace's apps. Window ids start
@@ -68,9 +112,96 @@ enum WorkspaceSession {
         entries.filter { recorded.contains($0.window.windowID) && appKeys.contains(appKey($0)) }
     }
 
-    private static func load() -> [UUID: Set<CGWindowID>] {
-        let defaults = UserDefaults.standard
-        guard defaults.integer(forKey: bootKey) == bootTime else {
+    /// Determines which windows may be closed for `workspace`.
+    /// When `recorded` is non-nil (even empty, e.g. after all recorded windows were closed or minimized),
+    /// only those exact recorded windows are returned — never substituting unrelated windows of the same app.
+    /// When `recorded` is nil (legacy/post-restart session), returns matching-app candidates on the best desktop
+    /// so the user can choose specific windows before anything is closed.
+    static func closeSelection(
+        for workspace: Workspace,
+        in entries: [WindowSwitcherEntry],
+        recorded: Set<CGWindowID>?,
+        appKey: (WindowSwitcherEntry) -> String
+    ) -> CloseSelection {
+        let wanted = wantedAppCounts(for: workspace)
+        let appKeys = Set(wanted.keys)
+        if let recorded {
+            return .recorded(recordedWindows(in: entries, recorded: recorded, appKeys: appKeys, appKey: appKey))
+        }
+
+        var bestScore = 0
+        var bestIsCurrent = false
+        var bestEntries: [WindowSwitcherEntry] = []
+
+        for spaceID in Set(entries.map(\.spaceID)) {
+            let matchingOnSpace = entries.filter { $0.spaceID == spaceID && appKeys.contains(appKey($0)) }
+            guard !matchingOnSpace.isEmpty else { continue }
+            var remaining = wanted
+            var score = 0
+            for entry in matchingOnSpace {
+                let key = appKey(entry)
+                if let left = remaining[key], left > 0 {
+                    remaining[key] = left - 1
+                    score += 1
+                }
+            }
+            let isCurrent = matchingOnSpace.first?.isOnCurrentDesktop == true
+            if score > bestScore || (score == bestScore && isCurrent && !bestIsCurrent) {
+                bestScore = score
+                bestIsCurrent = isCurrent
+                bestEntries = matchingOnSpace
+            }
+        }
+        return .unrecordedCandidates(bestEntries)
+    }
+
+    /// Pre-checks unambiguous matches (no more open windows of an app than the workspace saved)
+    /// and leaves ambiguous multi-window apps unchecked so the user deliberately picks the right window.
+    static func defaultCheckedWindowIDs(
+        for workspace: Workspace,
+        candidates: [WindowSwitcherEntry],
+        appKey: (WindowSwitcherEntry) -> String
+    ) -> Set<CGWindowID> {
+        let wanted = wantedAppCounts(for: workspace)
+        var counts: [String: Int] = [:]
+        for entry in candidates {
+            counts[appKey(entry), default: 0] += 1
+        }
+        return Set(candidates.compactMap { entry in
+            let key = appKey(entry)
+            guard let expected = wanted[key], (counts[key] ?? 0) <= expected else { return nil }
+            return entry.window.windowID
+        })
+    }
+
+    /// Keeps recorded IDs for windows that failed to close or stayed open (e.g. cancelled save dialog),
+    /// while preserving an empty Set once all recorded windows have closed.
+    static func remainingAfterClose(
+        recorded: Set<CGWindowID>,
+        attempted: Set<CGWindowID>,
+        stillOpen: Set<CGWindowID>
+    ) -> Set<CGWindowID> {
+        let actuallyClosed = attempted.subtracting(stillOpen)
+        return recorded.subtracting(actuallyClosed)
+    }
+
+    /// Human-readable label for a window in Close Workspace confirmation and picker dialogs.
+    static func windowDisplayLabel(for entry: WindowSwitcherEntry, resolvedTitle: String? = nil) -> String {
+        let rawTitle = (resolvedTitle ?? (entry.lacksListedTitle ? nil : entry.window.title))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title: String? = (rawTitle?.isEmpty == false && rawTitle != entry.appName) ? rawTitle : nil
+        let base = title.map { "\(entry.appName) — \($0)" } ?? entry.appName
+        guard !entry.isOnCurrentDesktop else { return base }
+        let desktop = entry.desktopNumber > 0 ? "Desktop \(entry.desktopNumber)" : "Other Desktop"
+        return "\(base) (\(desktop))"
+    }
+
+    static func load(
+        from defaults: UserDefaults = .standard,
+        currentBootTime: Int? = nil
+    ) -> [UUID: Set<CGWindowID>] {
+        let effectiveBootTime = currentBootTime ?? bootTime
+        guard defaults.integer(forKey: bootKey) == effectiveBootTime else {
             debugLog("Workspaces", "Mac restarted since the workspace windows were recorded, dropping them")
             return [:]
         }
@@ -82,10 +213,15 @@ enum WorkspaceSession {
         return result
     }
 
-    private static func save() {
-        let stored = Dictionary(uniqueKeysWithValues: windowIDs.map { ($0.key.uuidString, Array($0.value)) })
-        UserDefaults.standard.set(stored, forKey: key)
-        UserDefaults.standard.set(bootTime, forKey: bootKey)
+    static func save(
+        _ ids: [UUID: Set<CGWindowID>],
+        to defaults: UserDefaults = .standard,
+        currentBootTime: Int? = nil
+    ) {
+        let effectiveBootTime = currentBootTime ?? bootTime
+        let stored = Dictionary(uniqueKeysWithValues: ids.map { ($0.key.uuidString, Array($0.value)) })
+        defaults.set(stored, forKey: key)
+        defaults.set(effectiveBootTime, forKey: bootKey)
     }
 
     private static let bootTime: Int = {
@@ -125,7 +261,7 @@ extension AppState {
     /// Asks for a name and saves the windows on screen now as a workspace.
     /// A workspace with the same name is replaced.
     func saveWorkspaceFromScreen() {
-        guard let captured = captureWorkspace(named: "") else {
+        guard let captured = captureWorkspaceWithWindowIDs(named: "") else {
             NSSound.beep()
             showInfoAlert(
                 title: "Nothing to Save",
@@ -139,7 +275,7 @@ extension AppState {
             button: "Save",
             initial: nextWorkspaceName()
         ) else { return }
-        var workspace = captured
+        var workspace = captured.workspace
         workspace.name = name
         if let index = workspaces.firstIndex(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
             workspace.id = workspaces[index].id
@@ -147,7 +283,8 @@ extension AppState {
         } else {
             workspaces.append(workspace)
         }
-        debugLog("Workspaces", "Saved '\(name)': \(workspace.screens.count) screens, \(workspace.appCount) apps")
+        WorkspaceSession.windowIDs[workspace.id] = captured.windowIDs
+        debugLog("Workspaces", "Saved '\(name)': \(workspace.screens.count) screens, \(workspace.appCount) apps, \(captured.windowIDs.count) recorded windows")
     }
 
     func renameWorkspace(_ workspace: Workspace) {
@@ -167,43 +304,31 @@ extension AppState {
     }
 
     func hasWindowsToClose(_ workspace: Workspace) -> Bool {
-        !windowsToClose(for: workspace).isEmpty
+        let entries = spaceBarController.switcherWindows()
+        let appKey = WorkspaceSession.makeAppKeyLookup(for: entries)
+        return hasWindowsToClose(workspace, in: entries, appKey: appKey)
     }
 
-    /// The workspace's windows on any desktop: the ones it placed or, when none of
-    /// those are open, windows of its apps on the desktop that has the most of them.
-    private func windowsToClose(for workspace: Workspace) -> [WindowSwitcherEntry] {
-        let entries = spaceBarController.switcherWindows()
-        var wanted: [String: Int] = [:]
-        for app in workspace.screens.flatMap(\.slots).flatMap(\.apps) {
-            wanted[app.key, default: 0] += 1
-        }
-        let appKey = { (entry: WindowSwitcherEntry) in
-            NSRunningApplication(processIdentifier: entry.window.pid)?.bundleIdentifier ?? entry.appName
-        }
-        let tracked = WorkspaceSession.recordedWindows(
+    func hasWindowsToClose(
+        _ workspace: Workspace,
+        in entries: [WindowSwitcherEntry],
+        appKey: (WindowSwitcherEntry) -> String
+    ) -> Bool {
+        !WorkspaceSession.closeSelection(
+            for: workspace,
             in: entries,
-            recorded: WorkspaceSession.windowIDs[workspace.id] ?? [],
-            appKeys: Set(wanted.keys),
+            recorded: WorkspaceSession.windowIDs[workspace.id],
             appKey: appKey
-        )
-        if !tracked.isEmpty { return tracked }
+        ).entries.isEmpty
+    }
 
-        var best: [WindowSwitcherEntry] = []
-        for spaceID in Set(entries.map(\.spaceID)) {
-            var remaining = wanted
-            let picked = entries.filter { entry in
-                guard entry.spaceID == spaceID else { return false }
-                let key = appKey(entry)
-                guard let left = remaining[key], left > 0 else { return false }
-                remaining[key] = left - 1
-                return true
-            }
-            if picked.count > best.count || (picked.count == best.count && picked.first?.isOnCurrentDesktop == true) {
-                best = picked
-            }
+    private func resolveWindowTitles(for entries: [WindowSwitcherEntry]) -> [CGWindowID: String] {
+        var byPID: [pid_t: Set<CGWindowID>] = [:]
+        for entry in entries where entry.lacksListedTitle {
+            byPID[entry.window.pid, default: []].insert(entry.window.windowID)
         }
-        return best
+        guard !byPID.isEmpty else { return [:] }
+        return WindowTitleResolver.titles(for: byPID)
     }
 
     // MARK: - Workaround:
@@ -213,27 +338,45 @@ extension AppState {
     /// Closes the workspace's windows wherever they are. Apps are not quit, and ask
     /// to save changes as usual.
     func closeWorkspace(_ workspace: Workspace) {
-        let entries = windowsToClose(for: workspace)
-        guard !entries.isEmpty else {
+        let allEntries = spaceBarController.switcherWindows()
+        let appKey = WorkspaceSession.makeAppKeyLookup(for: allEntries)
+        let selection = WorkspaceSession.closeSelection(
+            for: workspace,
+            in: allEntries,
+            recorded: WorkspaceSession.windowIDs[workspace.id],
+            appKey: appKey
+        )
+        let candidates = selection.entries
+        guard !candidates.isEmpty else {
             NSSound.beep()
             return
         }
+
+        let resolvedTitles = resolveWindowTitles(for: candidates)
+        let chosenEntries: [WindowSwitcherEntry]
+
         NSApp.activate(ignoringOtherApps: true)
-        let alert = NSAlert()
-        alert.messageText = "Close “\(workspace.name)”?"
-        var seen = Set<String>()
-        let apps = entries.map(\.appName).filter { seen.insert($0).inserted }
-        let count = entries.count == 1 ? "1 window" : "\(entries.count) windows"
-        let elsewhere = entries.contains { !$0.isOnCurrentDesktop }
-            ? " Rapto switches to their desktop for a moment and brings you back"
-            : ""
-        alert.informativeText = "Closes \(count): \(apps.joined(separator: ", ")).\(elsewhere)"
-        alert.addButton(withTitle: "Close")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        switch selection {
+        case .recorded(let tracked):
+            guard confirmClosingRecordedWindows(tracked, for: workspace, resolvedTitles: resolvedTitles) else { return }
+            chosenEntries = tracked
+        case .unrecordedCandidates(let unrecorded):
+            let defaultChecked = WorkspaceSession.defaultCheckedWindowIDs(
+                for: workspace,
+                candidates: unrecorded,
+                appKey: appKey
+            )
+            guard let picked = askUserToPickWindowsToClose(
+                unrecorded,
+                defaultChecked: defaultChecked,
+                for: workspace,
+                resolvedTitles: resolvedTitles
+            ), !picked.isEmpty else { return }
+            chosenEntries = picked
+        }
 
         var groups: [(spaceID: UInt64, displayID: String, windowIDs: Set<CGWindowID>)] = []
-        for entry in entries.sorted(by: { $0.isOnCurrentDesktop && !$1.isOnCurrentDesktop }) {
+        for entry in chosenEntries.sorted(by: { $0.isOnCurrentDesktop && !$1.isOnCurrentDesktop }) {
             if let index = groups.firstIndex(where: { $0.spaceID == entry.spaceID }) {
                 groups[index].windowIDs.insert(entry.window.windowID)
             } else {
@@ -244,8 +387,104 @@ extension AppState {
         for group in groups where homes[group.displayID] == nil {
             homes[group.displayID] = spaceBarController.currentDesktopID(on: group.displayID)
         }
-        debugLog("Workspaces", "Closing '\(workspace.name)': \(entries.count) windows on \(groups.count) desktops")
+        debugLog("Workspaces", "Closing '\(workspace.name)': \(chosenEntries.count) windows on \(groups.count) desktops")
         closeWindows(in: groups, workspace: workspace, homes: homes)
+    }
+
+    private func confirmClosingRecordedWindows(
+        _ entries: [WindowSwitcherEntry],
+        for workspace: Workspace,
+        resolvedTitles: [CGWindowID: String]
+    ) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Close “\(workspace.name)”?"
+        let count = entries.count == 1 ? "1 window" : "\(entries.count) windows"
+        let elsewhere = entries.contains { !$0.isOnCurrentDesktop }
+            ? " Rapto switches to their desktop for a moment and brings you back."
+            : ""
+        let labels = entries.map {
+            "• " + WorkspaceSession.windowDisplayLabel(for: $0, resolvedTitle: resolvedTitles[$0.window.windowID])
+        }
+        let maxListed = 8
+        var listLines = Array(labels.prefix(maxListed))
+        if labels.count > maxListed {
+            listLines.append("• and \(labels.count - maxListed) more")
+        }
+        alert.informativeText = "Closes \(count):\(elsewhere)\n\n" + listLines.joined(separator: "\n")
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func askUserToPickWindowsToClose(
+        _ candidates: [WindowSwitcherEntry],
+        defaultChecked: Set<CGWindowID>,
+        for workspace: Workspace,
+        resolvedTitles: [CGWindowID: String]
+    ) -> [WindowSwitcherEntry]? {
+        let alert = NSAlert()
+        alert.messageText = "Choose Windows to Close"
+        let elsewhere = candidates.contains { !$0.isOnCurrentDesktop }
+            ? " Rapto switches to their desktop for a moment and brings you back."
+            : ""
+        alert.informativeText = "Rapto does not have a record of which exact windows belonged to “\(workspace.name)”. Choose which windows to close:\(elsewhere)"
+        let closeButton = alert.addButton(withTitle: "Close Selected")
+        alert.addButton(withTitle: "Cancel")
+
+        final class CheckboxCoordinator: NSObject {
+            var checkboxes: [(entry: WindowSwitcherEntry, button: NSButton)] = []
+            weak var closeButton: NSButton?
+
+            @objc func selectionChanged() {
+                closeButton?.isEnabled = checkboxes.contains { $0.button.state == .on }
+            }
+        }
+
+        let coordinator = CheckboxCoordinator()
+        coordinator.closeButton = closeButton
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        for entry in candidates {
+            let label = WorkspaceSession.windowDisplayLabel(for: entry, resolvedTitle: resolvedTitles[entry.window.windowID])
+            let button = NSButton(checkboxWithTitle: label, target: coordinator, action: #selector(CheckboxCoordinator.selectionChanged))
+            button.state = defaultChecked.contains(entry.window.windowID) ? .on : .off
+            button.lineBreakMode = .byTruncatingMiddle
+            stack.addArrangedSubview(button)
+            coordinator.checkboxes.append((entry, button))
+        }
+        coordinator.selectionChanged()
+
+        let width: CGFloat = 340
+        let contentHeight = CGFloat(candidates.count) * 24 + 8
+        let containerHeight = min(max(contentHeight, 32), 220)
+
+        final class FlippedView: NSView {
+            override var isFlipped: Bool { true }
+        }
+
+        let documentView = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: max(contentHeight, containerHeight)))
+        documentView.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: documentView.topAnchor, constant: 4),
+            stack.leadingAnchor.constraint(equalTo: documentView.leadingAnchor, constant: 4),
+            stack.trailingAnchor.constraint(equalTo: documentView.trailingAnchor, constant: -4),
+            stack.widthAnchor.constraint(lessThanOrEqualToConstant: width - 8)
+        ])
+
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: containerHeight))
+        scrollView.documentView = documentView
+        scrollView.hasVerticalScroller = contentHeight > containerHeight
+        scrollView.drawsBackground = false
+        scrollView.borderType = contentHeight > containerHeight ? .bezelBorder : .noBorder
+
+        alert.accessoryView = scrollView
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return coordinator.checkboxes.compactMap { $0.button.state == .on ? $0.entry : nil }
     }
 
     private func closeWindows(
@@ -260,11 +499,19 @@ extension AppState {
         spaceBarController.perform(on: group.spaceID, displayID: group.displayID) { [weak self] in
             guard let self else { return }
             let windows = self.windowManager.enumerateWindows().filter { group.windowIDs.contains($0.windowID) }
-            let closed = windows.filter { self.accessibilityService.closeWindow($0) }.count
-            WorkspaceSession.windowIDs[workspace.id]?.subtract(group.windowIDs)
-            debugLog("Workspaces", "Closed \(closed) of \(group.windowIDs.count) windows on desktop \(group.spaceID)")
+            let attemptedClosedIDs = Set(windows.filter { self.accessibilityService.closeWindow($0) }.map(\.windowID))
+            debugLog("Workspaces", "Requested close for \(attemptedClosedIDs.count) of \(group.windowIDs.count) windows on desktop \(group.spaceID)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-                self?.closeWindows(in: rest, workspace: workspace, homes: homes)
+                guard let self else { return }
+                if let recorded = WorkspaceSession.windowIDs[workspace.id] {
+                    let stillOpen = Set(attemptedClosedIDs.filter { self.windowManager.windowExists($0) })
+                    WorkspaceSession.windowIDs[workspace.id] = WorkspaceSession.remainingAfterClose(
+                        recorded: recorded,
+                        attempted: attemptedClosedIDs,
+                        stillOpen: stillOpen
+                    )
+                }
+                self.closeWindows(in: rest, workspace: workspace, homes: homes)
             }
         }
     }
@@ -288,6 +535,7 @@ extension AppState {
         alert.buttons.first?.hasDestructiveAction = true
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         workspaces.removeAll { $0.id == workspace.id }
+        WorkspaceSession.windowIDs.removeValue(forKey: workspace.id)
     }
 
     /// Opens the workspace on the desktops on screen now. Each display whose desktop
@@ -464,9 +712,14 @@ extension AppState {
     // MARK: Capture
 
     func captureWorkspace(named name: String) -> Workspace? {
+        captureWorkspaceWithWindowIDs(named: name)?.workspace
+    }
+
+    private func captureWorkspaceWithWindowIDs(named name: String) -> (workspace: Workspace, windowIDs: Set<CGWindowID>)? {
         let windows = windowManager.enumerateWindows()
         let liveIDs = Set(windows.map(\.windowID))
         var parts: [Workspace.Screen] = []
+        var capturedWindowIDs = Set<CGWindowID>()
 
         for screen in NSScreen.screens {
             let screenID = screenManager.identifier(for: screen)
@@ -476,26 +729,31 @@ extension AppState {
 
             if [.manualAssignment, .autoTiling].contains(screenMode), state.isActive,
                let template = state.template, allTemplates.contains(where: { $0.id == template.id }) {
-                let slots = state.slots.sorted { $0.index < $1.index }.map { slot in
-                    Workspace.Slot(
+                var screenWindowIDs = Set<CGWindowID>()
+                let slots = state.slots.sorted { $0.index < $1.index }.map { slot -> Workspace.Slot in
+                    let liveWindows = slot.windows.filter { liveIDs.contains($0.windowID) }
+                    screenWindowIDs.formUnion(liveWindows.map(\.windowID))
+                    return Workspace.Slot(
                         frame: relative(slot.frame, in: visible),
-                        apps: slot.windows.filter { liveIDs.contains($0.windowID) }.map(workspaceApp)
+                        apps: liveWindows.map(workspaceApp)
                     )
                 }
                 if slots.contains(where: { !$0.apps.isEmpty }) {
                     parts.append(workspaceScreen(screen, templateID: template.id, slots: slots))
+                    capturedWindowIDs.formUnion(screenWindowIDs)
                 }
                 continue
             }
 
             let onScreen = windows.filter { screenManager.identifier(for: screenManager.screen(for: $0)) == screenID }
             guard !onScreen.isEmpty else { continue }
+            capturedWindowIDs.formUnion(onScreen.map(\.windowID))
             let slots = onScreen.map { Workspace.Slot(frame: relative($0.frame, in: visible), apps: [workspaceApp($0)]) }
             parts.append(workspaceScreen(screen, templateID: nil, slots: slots))
         }
 
         guard !parts.isEmpty else { return nil }
-        return Workspace(name: name, screens: parts)
+        return (Workspace(name: name, screens: parts), capturedWindowIDs)
     }
 
     // MARK: Opening
