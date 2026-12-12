@@ -20,6 +20,7 @@ APP_NAME="Rapto"
 APP_PATH="$BUILD_DIR/$APP_NAME.app"
 DMG_PATH="$BUILD_DIR/$APP_NAME.dmg"
 RELEASE_NOTES_FILE="$PROJECT_DIR/RELEASE_NOTES.md"
+source "$PROJECT_DIR/scripts/release-notes.sh"
 LANDING_REPO="${LANDING_REPO:-$PROJECT_DIR/../rapto-landing}"
 HOMEBREW_TAP_REPO="${HOMEBREW_TAP_REPO:-$PROJECT_DIR/../homebrew-tap}"
 
@@ -83,88 +84,6 @@ sign_for_sparkle() {
   echo "$signature"
 }
 
-# Sync the version in the first block of RELEASE_NOTES.md with the app version
-sync_release_notes_version() {
-  local app_version="$1"
-  
-  if [ ! -f "$RELEASE_NOTES_FILE" ]; then
-    info "RELEASE_NOTES.md not found"
-    return 0
-  fi
-  
-  # Get current version from first block
-  local current_rn_version
-  current_rn_version="$(grep -m1 -E '^## Version [0-9]' "$RELEASE_NOTES_FILE" | sed -E 's/## Version ([0-9.]+)/\1/')"
-  
-  if [ "$current_rn_version" = "$app_version" ]; then
-    info "RELEASE_NOTES.md already has version $app_version"
-    return 0
-  fi
-  
-  info "📝 Syncing version in RELEASE_NOTES.md: $current_rn_version → $app_version"
-  
-  # Replace version number in first "## Version X.Y" line
-  # macOS sed has no "0,/re/" address; perl without /g replaces only the first block
-  APP_VERSION="$app_version" perl -0pi -e 's/^## Version [0-9.]+$/## Version $ENV{APP_VERSION}/m' "$RELEASE_NOTES_FILE"
-  if [ "$(grep -m1 -E '^## Version [0-9]' "$RELEASE_NOTES_FILE")" != "## Version $app_version" ]; then
-    die "Failed to update the version in RELEASE_NOTES.md"
-  fi
-  
-  success "RELEASE_NOTES.md updated to version $app_version"
-}
-
-# Create an empty block for the next version after the release
-create_next_version_block() {
-  local released_version="$1"
-  
-  if [ ! -f "$RELEASE_NOTES_FILE" ]; then
-    return 0
-  fi
-  
-  # Calculate next version (increment minor)
-  local major minor
-  major="${released_version%%.*}"
-  minor="${released_version#*.}"
-  local next_version="$major.$((minor + 1))"
-  
-  info "📝 Creating block for the next version: $next_version"
-  
-  local new_block="## Version $next_version
-
-### New
-- 
-
-### Improvements
-- 
-
-### Fixes
-- 
-
----
-
-"
-
-  # Insert new block at the top (after "# Release Notes" header)
-  /usr/bin/python3 << EOF
-import re
-
-with open("$RELEASE_NOTES_FILE", "r") as f:
-    content = f.read()
-
-# Find first "## Version" line
-match = re.search(r'^## Version', content, re.MULTILINE)
-if match:
-    pos = match.start()
-    new_content = content[:pos] + """$new_block""" + content[pos:]
-    
-    with open("$RELEASE_NOTES_FILE", "w") as f:
-        f.write(new_content)
-    print("✅ Created block for version $next_version")
-else:
-    print("⚠️ Could not find the version in RELEASE_NOTES.md")
-EOF
-}
-
 # Update the rapto.app/changelog page: a copy of RELEASE_NOTES.md and the release date.
 # Files on disk only: the site commit and push are done after the docs are checked and the user approves.
 update_landing_changelog() {
@@ -189,36 +108,6 @@ with open(path, "w") as f:
     f.write("\n")
 PYSCRIPT
   success "Site changelog updated (not committed): $content_dir"
-}
-
-extract_release_notes() {
-  local version="$1"
-  local notes=""
-  
-  if [ -f "$RELEASE_NOTES_FILE" ]; then
-    # Match the requested version block first so --publish-public still finds it after
-    # release.sh has already added an empty block for the next version at the top.
-    notes="$(awk -v ver="$version" '$0 == "## Version " ver {found=1; next} found && /^(## |---)/{exit} found{print}' "$RELEASE_NOTES_FILE")"
-    if [ -z "$notes" ]; then
-      notes="$(awk '/^## Version/{if(found)exit; found=1; next} found && /^(## |---)/{exit} found{print}' "$RELEASE_NOTES_FILE")"
-    fi
-  fi
-  
-  # Drop empty bullets and the sections left without items, so an unfilled part of the
-  # template is not published.
-  notes="$(printf '%s\n' "$notes" | awk '
-    /^-[[:space:]]*$/ { next }
-    /^### / { heading = $0; next }
-    /^[[:space:]]*$/ { if (!heading && printed) blank = 1; next }
-    { if (heading) { if (printed) print ""; print heading; heading = "" } else if (blank) print ""
-      blank = 0; printed = 1; print }
-  ')"
-
-  if [ -z "$notes" ]; then
-    echo "❌ The top block of RELEASE_NOTES.md (version $version) has no items. Write the release notes first." >&2
-    return 1
-  fi
-  echo "$notes"
 }
 
 convert_markdown_to_html() {
@@ -312,7 +201,7 @@ APPCAST_HEADER
 APPCAST_FOOTER
   else
     # Check if version already exists in appcast.xml
-    if grep -q "shortVersionString>$version<" "$appcast_path"; then
+    if grep -Fq "shortVersionString>$version<" "$appcast_path"; then
       # Version exists - REPLACE existing entry
       info "⚠️  Version $version is already in appcast.xml - updating..."
       
@@ -486,7 +375,7 @@ Options:
   --notes "TEXT"      Specify release notes manually
   --publish-public    Publish the DMG release to $SOURCE_GITHUB_REPO and update Homebrew tap
                       (run after pushing Release X.Y and tag vX.Y)
-  --dry-run           Show what will be done
+  --dry-run           Preview notes without editing files, signing or publishing
   -h, --help          Help
 
 Before running, execute: ./build.sh
@@ -502,32 +391,14 @@ EOF
 
 # === MAIN ===
 
-DRY_RUN=false
-PUBLISH_PUBLIC=false
-MANUAL_NOTES=""
-
-while [[ $# -gt 0 ]]; do
-  case $1 in
-    --notes) MANUAL_NOTES="$2"; shift 2 ;;
-    --publish-public) PUBLISH_PUBLIC=true; shift ;;
-    --dry-run) DRY_RUN=true; shift ;;
-    -h|--help) show_help; exit 0 ;;
-    *) die "Unknown argument: $1" ;;
-  esac
-done
+parse_release_options "$@"
 
 echo "🚀 RAPTO RELEASE SCRIPT"
 echo "======================="
 
 # Checks
-command -v gh >/dev/null 2>&1 || die "GitHub CLI (gh) is required. Install: brew install gh"
-gh auth status >/dev/null 2>&1 || die "GitHub CLI is not authenticated. Run: gh auth login"
 [ -f "$DMG_PATH" ] || die "DMG not found: $DMG_PATH. Run build.sh first"
 [ -d "$APP_PATH" ] || die "App not found: $APP_PATH. Run build.sh first"
-
-if [ "$PUBLISH_PUBLIC" = false ]; then
-  find_sparkle_tools
-fi
 
 VERSION="$(get_app_version)"
 BUILD="$(get_app_build)"
@@ -536,18 +407,8 @@ MIN_OS="$(get_min_system_version)"
 info "Version: $VERSION (build $BUILD)"
 info "Minimum macOS: $MIN_OS"
 
-# Sync the version in RELEASE_NOTES.md with the app version (skipped on --publish-public,
-# which runs after release.sh has already added the empty block for the next version).
-if [ "$PUBLISH_PUBLIC" = false ]; then
-  sync_release_notes_version "$VERSION"
-fi
-
-# Release notes
-if [ -n "$MANUAL_NOTES" ]; then
-  RELEASE_NOTES="$MANUAL_NOTES"
-else
-  RELEASE_NOTES="$(extract_release_notes "$VERSION")" || exit 1
-fi
+# Validate the version and prepare the next block before any signing or upload.
+prepare_release_notes "$VERSION"
 
 echo ""
 echo "📝 Release Notes:"
@@ -585,20 +446,25 @@ if check_empty_notes "$RELEASE_NOTES"; then
   echo ""
 fi
 
-if [ "$PUBLISH_PUBLIC" = true ]; then
-  if [ "$DRY_RUN" = true ]; then
+if [ "$DRY_RUN" = true ]; then
+  if [ "$PUBLISH_PUBLIC" = true ]; then
     info "[DRY RUN] Will publish v$VERSION to $SOURCE_GITHUB_REPO and update $HOMEBREW_TAP_REPO/Casks/rapto.rb"
-    exit 0
+  else
+    info "[DRY RUN] Will do: staple → Sparkle signature → appcast → GitHub"
   fi
+  exit 0
+fi
+
+command -v gh >/dev/null 2>&1 || die "GitHub CLI (gh) is required. Install: brew install gh"
+gh auth status >/dev/null 2>&1 || die "GitHub CLI is not authenticated. Run: gh auth login"
+
+if [ "$PUBLISH_PUBLIC" = true ]; then
   publish_source_release "$VERSION" "$RELEASE_NOTES"
   update_homebrew_cask "$VERSION"
   exit 0
 fi
 
-if [ "$DRY_RUN" = true ]; then
-  info "[DRY RUN] Will do: staple → Sparkle signature → appcast → GitHub"
-  exit 0
-fi
+find_sparkle_tools
 
 # Step 1: Staple
 staple_dmg
@@ -613,8 +479,8 @@ update_appcast "$VERSION" "$BUILD" "$SIGNATURE" "$MIN_OS" "$RELEASE_NOTES"
 # Step 4: Push to GitHub
 push_to_github "$VERSION" "$RELEASE_NOTES"
 
-# Step 5: Create a block for the next version in RELEASE_NOTES.md
-create_next_version_block "$VERSION"
+# Step 5: Install the notes prepared before publishing.
+finish_release_notes
 
 # Step 6: Changelog on rapto.app
 update_landing_changelog "$VERSION"

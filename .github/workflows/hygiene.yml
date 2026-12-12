@@ -20,6 +20,8 @@ jobs:
           fetch-depth: 0
       - name: Check tracked files
         run: scripts/check-repo.sh
+      - name: Check release versioning and notes on temporary files
+        run: scripts/test-release-notes.sh
       - name: Check commit messages
         if: github.event_name == 'pull_request'
         run: |

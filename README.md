@@ -129,6 +129,8 @@ installed next to the released app.
 
 `build.sh` and `release.sh` produce the signed, notarized release and publish it. They are
 only useful to maintainers; see `release.local.env.example`.
+Run `scripts/test-release-notes.sh` to test version bumps and release notes on temporary
+files using Bash and Python 3. It needs no signing credentials or network access.
 
 ## Contributing
 
