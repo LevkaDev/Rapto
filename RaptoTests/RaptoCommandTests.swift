@@ -139,6 +139,73 @@ struct RaptoCommandTests {
         }
     }
 
+    @Test("Rejects invalid, conflicting, or unsupported rapto:// query parameters instead of falling back to the active window")
+    func urlSchemeStrictValidation() throws {
+        let invalidURLs = [
+            // Invalid or empty window / app / follow values must not silently fall back to the active window
+            "rapto://move-to-space/2?window=unknown",
+            "rapto://move-to-space/2?window=",
+            "rapto://move-to-space/2?app=",
+            "rapto://move-to-space/2?app=%20%20",
+            "rapto://move-to-space/2?app=Slack&window=42",
+            "rapto://move-to-space/2?follow=maybe",
+            "rapto://move-to-space/2?win=42",
+            "rapto://space?move=2&window=bad",
+            "rapto://space?move=2&app=Slack&window=42",
+            "rapto://space?move=2&follow=maybe",
+            "rapto://space/2?app=Safari",
+            "rapto://move?slot=2&window=bad",
+            "rapto://move/slot/2?window=",
+            "rapto://move/slot/2?app=",
+            "rapto://move/slot/2?app=Slack&window=42",
+            "rapto://move/slot/2?window=10&window=20",
+            // Directional move/swap must reject app/window rather than silently ignoring them
+            "rapto://move/left?app=Safari",
+            "rapto://move/up?window=42",
+            "rapto://swap/left?app=Safari",
+            "rapto://swap/right?window=42",
+            "rapto://swap/left?with=2",
+            // Swap slot validation
+            "rapto://swap?slot=1&window=bad",
+            "rapto://swap?slot=1&app=",
+            "rapto://swap?slot=1&with=",
+            "rapto://swap?slot=1&with=bad",
+            "rapto://swap/slot/1/3?app=Safari",
+            "rapto://swap/slot/1/3?with=2",
+            // Focus validation
+            "rapto://focus?window=bad",
+            "rapto://focus?app=",
+            "rapto://focus?slot=99",
+            "rapto://focus/left?window=bad",
+            "rapto://focus?app=Slack&window=777",
+            "rapto://focus/slot/4?app=Slack",
+            // Strict boolean flags and stray parameters
+            "rapto://pause?toggle=maybe",
+            "rapto://pause?toggle=",
+            "rapto://pause/toggle?toggle=false",
+            "rapto://layout?restore=maybe",
+            "rapto://layout?restore=false",
+            "rapto://float?app=Safari",
+            "rapto://mode/auto?foo=bar"
+        ]
+
+        for raw in invalidURLs {
+            let url = try #require(URL(string: raw))
+            if case .success(let command) = RaptoCommandParser.parse(url: url) {
+                Issue.record("Expected \(raw) to be rejected, but parsed as \(command)")
+            }
+        }
+
+        // Valid URLs without explicit window/app and valid boolean variants still work
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://move-to-space/2"))) == .success(.moveWindowToSpace(target: .number(2), app: nil, windowID: nil, follow: nil)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://space?move=2&follow=true"))) == .success(.moveWindowToSpace(target: .number(2), app: nil, windowID: nil, follow: true)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://move/left"))) == .success(.move(.left)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://pause"))) == .success(.pause(.pause)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://pause?toggle=0"))) == .success(.pause(.pause)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://pause/toggle"))) == .success(.pause(.toggle)))
+        #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://layout?restore=true"))) == .success(.restoreLayout))
+    }
+
     @Test("Control socket path separates Release and Debug and stays within macOS sun_path limit")
     func controlSocketPaths() {
         let shortHome = URL(fileURLWithPath: "/Users/example")
@@ -209,6 +276,326 @@ struct RaptoCommandTests {
 
         server.stop()
         #expect(!FileManager.default.fileExists(atPath: socketPath))
+    }
+
+    @Test("RaptoControlClient isolates explicit Debug/Release/socket targets and aligns timeouts with server")
+    func controlClientSocketTargetResolution() {
+        let home = URL(fileURLWithPath: "/Users/example")
+        let releasePath = RaptoControlPaths.socketPath(bundleID: RaptoControlPaths.releaseBundleID, homeDirectory: home, uid: 501)
+        let debugPath = RaptoControlPaths.socketPath(bundleID: RaptoControlPaths.debugBundleID, homeDirectory: home, uid: 501)
+
+        // Explicit RAPTO_SOCKET never falls back
+        let custom = RaptoControlClient.resolveSocketTarget(
+            environment: ["RAPTO_SOCKET": "/tmp/custom.sock", "RAPTO_DEBUG": "1"],
+            executablePath: "/Applications/Rapto.app/Contents/Helpers/rapto",
+            homeDirectory: home,
+            uid: 501
+        )
+        #expect(custom == .explicitSocket("/tmp/custom.sock"))
+        #expect(custom.candidatePaths == ["/tmp/custom.sock"])
+
+        // RAPTO_DEBUG=1 targets Debug only and must never fall back to Release
+        let envDebug = RaptoControlClient.resolveSocketTarget(
+            environment: ["RAPTO_DEBUG": "1"],
+            executablePath: "/Applications/Rapto.app/Contents/Helpers/rapto",
+            homeDirectory: home,
+            uid: 501
+        )
+        #expect(envDebug == .explicitDebug(debugPath))
+        #expect(envDebug.candidatePaths == [debugPath])
+
+        // RAPTO_DEBUG=0 targets Release only and must never fall back to Debug
+        let envRelease = RaptoControlClient.resolveSocketTarget(
+            environment: ["RAPTO_DEBUG": "0"],
+            executablePath: "/Applications/Rapto Debug.app/Contents/Helpers/rapto",
+            homeDirectory: home,
+            uid: 501
+        )
+        #expect(envRelease == .explicitRelease(releasePath))
+        #expect(envRelease.candidatePaths == [releasePath])
+
+        // Debug binary targets Debug only
+        let debugBundle = RaptoControlClient.resolveSocketTarget(
+            environment: [:],
+            executablePath: "/Applications/Rapto Debug.app/Contents/Helpers/rapto",
+            homeDirectory: home,
+            uid: 501
+        )
+        #expect(debugBundle == .explicitDebug(debugPath))
+        #expect(debugBundle.candidatePaths == [debugPath])
+
+        let derivedDebug = RaptoControlClient.resolveSocketTarget(
+            environment: [:],
+            executablePath: "/tmp/DerivedData/Build/Products/Debug/rapto",
+            homeDirectory: home,
+            uid: 501
+        )
+        #expect(derivedDebug == .explicitDebug(debugPath))
+        #expect(derivedDebug.candidatePaths == [debugPath])
+
+        // Release binary without explicit env tries Release first, then Debug only if connect fails
+        let auto = RaptoControlClient.resolveSocketTarget(
+            environment: [:],
+            executablePath: "/Applications/Rapto.app/Contents/Helpers/rapto",
+            homeDirectory: home,
+            uid: 501
+        )
+        #expect(auto == .auto(primary: releasePath, fallback: debugPath))
+        #expect(auto.candidatePaths == [releasePath, debugPath])
+
+        // Client read timeout must exceed server handler timeout (so 6s+ slow replies succeed and server timeouts arrive cleanly)
+        #expect(RaptoControlServer.defaultHandlerTimeoutSeconds >= 10)
+        #expect(RaptoControlClient.defaultReadTimeoutSeconds > RaptoControlServer.defaultHandlerTimeoutSeconds)
+    }
+
+    @Test("RaptoControlClient falls back only on pre-connect errors and never retries a second socket after sending")
+    func controlClientFallbackAndNoDuplicateDelivery() throws {
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        struct SocketSetupError: Error {}
+
+        func startRawSocketServer(at path: String, onAccept: @escaping @Sendable (Int32) -> Void) throws -> (fd: Int32, stop: () -> Void) {
+            unlink(path)
+            let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+            guard fd >= 0 else { throw SocketSetupError() }
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let pathBytes = Array(path.utf8CString)
+            withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+                raw.copyBytes(from: pathBytes.map { UInt8(bitPattern: $0) })
+            }
+            let bindResult = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            guard bindResult == 0, listen(fd, 4) == 0 else {
+                close(fd)
+                unlink(path)
+                throw SocketSetupError()
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                let clientFD = accept(fd, nil, nil)
+                guard clientFD >= 0 else { return }
+                onAccept(clientFD)
+                close(clientFD)
+            }
+
+            return (fd, {
+                shutdown(fd, SHUT_RDWR)
+                close(fd)
+                unlink(path)
+            })
+        }
+
+        // 1. Pre-connect failure (missing primary socket) falls back to live secondary
+        let missingPrimary = "/tmp/rapto-missing-\(UUID().uuidString.prefix(8)).sock"
+        let secondaryPath = "/tmp/rapto-sec-\(UUID().uuidString.prefix(8)).sock"
+        let secondaryHits = AtomicCounter()
+        let secondaryServer = RaptoControlServer(socketPath: secondaryPath) { request in
+            secondaryHits.increment()
+            return .success("secondary:\(request.argv.joined(separator: ","))")
+        }
+        #expect(secondaryServer.start())
+        defer { secondaryServer.stop() }
+
+        let fallbackResponse = RaptoControlClient.send(
+            arguments: ["status"],
+            to: .auto(primary: missingPrimary, fallback: secondaryPath),
+            readTimeout: 2.0
+        )
+        #expect(fallbackResponse.ok)
+        #expect(fallbackResponse.stdout == "secondary:status")
+        #expect(secondaryHits.count == 1)
+
+        // 2. Primary reads request and drops connection without replying -> must NOT retry secondary
+        let dropPrimaryPath = "/tmp/rapto-drop-\(UUID().uuidString.prefix(8)).sock"
+        let dropPrimaryReceived = DispatchSemaphore(value: 0)
+        let dropServer = try startRawSocketServer(at: dropPrimaryPath) { clientFD in
+            var buf = [UInt8](repeating: 0, count: 1024)
+            _ = read(clientFD, &buf, buf.count)
+            dropPrimaryReceived.signal()
+            // Close immediately without sending a response
+        }
+        defer { dropServer.stop() }
+
+        let dropResponse = RaptoControlClient.send(
+            arguments: ["pause", "--toggle"],
+            to: .auto(primary: dropPrimaryPath, fallback: secondaryPath),
+            readTimeout: 2.0
+        )
+        #expect(dropPrimaryReceived.wait(timeout: .now() + 2.0) == .success)
+        #expect(!dropResponse.ok)
+        #expect(dropResponse.exitCode != 0)
+        #expect(dropResponse.stderr.contains("unknown"))
+        #expect(secondaryHits.count == 1)
+
+        // 3. Primary reads request and stalls past client read timeout -> must NOT retry secondary
+        let stallPrimaryPath = "/tmp/rapto-stall-\(UUID().uuidString.prefix(8)).sock"
+        let releaseStall = DispatchSemaphore(value: 0)
+        let stallServer = try startRawSocketServer(at: stallPrimaryPath) { clientFD in
+            var buf = [UInt8](repeating: 0, count: 1024)
+            _ = read(clientFD, &buf, buf.count)
+            _ = releaseStall.wait(timeout: .now() + 2.0)
+        }
+        defer {
+            releaseStall.signal()
+            stallServer.stop()
+        }
+
+        let timeoutResponse = RaptoControlClient.send(
+            arguments: ["pause", "--toggle"],
+            to: .auto(primary: stallPrimaryPath, fallback: secondaryPath),
+            readTimeout: 0.2
+        )
+        #expect(!timeoutResponse.ok)
+        #expect(timeoutResponse.exitCode != 0)
+        #expect(timeoutResponse.stderr.contains("timed out"))
+        #expect(secondaryHits.count == 1)
+
+        // 4. Slow reply within timeout succeeds on primary without touching secondary
+        let slowPrimaryPath = "/tmp/rapto-slow-\(UUID().uuidString.prefix(8)).sock"
+        let slowServer = try startRawSocketServer(at: slowPrimaryPath) { clientFD in
+            var buf = [UInt8](repeating: 0, count: 1024)
+            _ = read(clientFD, &buf, buf.count)
+            Thread.sleep(forTimeInterval: 0.25)
+            if var data = try? JSONEncoder().encode(RaptoControlResponse.success("slow-ok\n")) {
+                data.append(0x0A)
+                data.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        _ = write(clientFD, base, data.count)
+                    }
+                }
+            }
+        }
+        defer { slowServer.stop() }
+
+        let slowResponse = RaptoControlClient.send(
+            arguments: ["status"],
+            to: .auto(primary: slowPrimaryPath, fallback: secondaryPath),
+            readTimeout: 2.0
+        )
+        #expect(slowResponse.ok)
+        #expect(slowResponse.stdout == "slow-ok\n")
+        #expect(secondaryHits.count == 1)
+    }
+
+    @Test("RaptoControlServer returns a clean timeout failure without racing late handler completion")
+    func controlServerTimeoutHandling() throws {
+        let socketPath = "/tmp/rapto-timeout-\(UUID().uuidString.prefix(8)).sock"
+        let handlerDone = DispatchSemaphore(value: 0)
+        let server = RaptoControlServer(socketPath: socketPath, handlerTimeout: 0.15) { _ in
+            Thread.sleep(forTimeInterval: 0.35)
+            handlerDone.signal()
+            return .success("late-reply")
+        }
+        #expect(server.start())
+        defer { server.stop() }
+
+        let response = RaptoControlClient.send(
+            arguments: ["status"],
+            to: .explicitSocket(socketPath),
+            readTimeout: 2.0
+        )
+        #expect(!response.ok)
+        #expect(response.exitCode != 0)
+        #expect(response.stderr.contains("Timed out"))
+
+        // Let the slow handler finish cleanly so late ReplySlot.store runs before the test exits
+        #expect(handlerDone.wait(timeout: .now() + 2.0) == .success)
+    }
+
+    @Test("Bundled rapto CLI binary honors RAPTO_SOCKET and exits non-zero when server drops connection")
+    func bundledCLIBinaryTransportSafety() throws {
+        let cliBinary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/rapto")
+        guard FileManager.default.isExecutableFile(atPath: cliBinary.path) else {
+            return
+        }
+
+        func runCLI(_ args: [String], env: [String: String]) throws -> (status: Int32, stdout: String, stderr: String) {
+            let process = Process()
+            process.executableURL = cliBinary
+            process.arguments = args
+            var mergedEnv = env
+            mergedEnv["LLVM_PROFILE_FILE"] = "/dev/null"
+            process.environment = mergedEnv
+            process.currentDirectoryURL = FileManager.default.temporaryDirectory
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            process.standardOutput = outPipe
+            process.standardError = errPipe
+            try process.run()
+            process.waitUntilExit()
+            let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let stderr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (process.terminationStatus, stdout, stderr)
+        }
+
+        let socketPath = "/tmp/rapto-cli-bin-\(UUID().uuidString.prefix(8)).sock"
+        let server = RaptoControlServer(socketPath: socketPath) { request in
+            .success("bin:\(request.argv.joined(separator: ","))\n")
+        }
+        #expect(server.start())
+        defer { server.stop() }
+
+        let okResult = try runCLI(["status"], env: ["RAPTO_SOCKET": socketPath])
+        #expect(okResult.status == 0)
+        #expect(okResult.stdout == "bin:status\n")
+        #expect(okResult.stderr.isEmpty)
+
+        server.stop()
+        let downResult = try runCLI(["status"], env: ["RAPTO_SOCKET": socketPath])
+        #expect(downResult.status != 0)
+        #expect(downResult.stderr.contains(socketPath))
+
+        // Drop connection right after reading request -> binary must exit non-zero and report unknown outcome
+        let dropPath = "/tmp/rapto-cli-drop-\(UUID().uuidString.prefix(8)).sock"
+        unlink(dropPath)
+        let dropFD = socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(dropFD >= 0)
+        defer {
+            shutdown(dropFD, SHUT_RDWR)
+            close(dropFD)
+            unlink(dropPath)
+        }
+        var dropAddr = sockaddr_un()
+        dropAddr.sun_family = sa_family_t(AF_UNIX)
+        let dropPathBytes = Array(dropPath.utf8CString)
+        withUnsafeMutableBytes(of: &dropAddr.sun_path) { raw in
+            raw.copyBytes(from: dropPathBytes.map { UInt8(bitPattern: $0) })
+        }
+        let dropBound = withUnsafePointer(to: &dropAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                bind(dropFD, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(dropBound == 0)
+        #expect(listen(dropFD, 4) == 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let clientFD = accept(dropFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            var buf = [UInt8](repeating: 0, count: 1024)
+            _ = read(clientFD, &buf, buf.count)
+            close(clientFD)
+        }
+
+        let dropResult = try runCLI(["pause", "--toggle"], env: ["RAPTO_SOCKET": dropPath])
+        #expect(dropResult.status != 0)
+        #expect(dropResult.stderr.contains("unknown"))
     }
 
     @Test("CLIInstaller installs, detects external links, updates, and uninstalls cleanly in an isolated bin dir")

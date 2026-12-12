@@ -14,6 +14,7 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
     typealias Handler = @MainActor @Sendable (RaptoControlRequest) -> RaptoControlResponse
 
     let socketPath: String
+    let handlerTimeout: TimeInterval
 
     private let queue = DispatchQueue(label: "app.rapto.control-server")
     private let handler: Handler
@@ -22,9 +23,17 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
 
     private static let maxRequestBytes = 64 * 1024
     private static let readTimeoutSeconds = 2
+    /// Kept strictly shorter than `RaptoControlClient.defaultReadTimeoutSeconds` (12s)
+    /// so the CLI receives the server's timeout response instead of timing out blindly.
+    static let defaultHandlerTimeoutSeconds: TimeInterval = 10
 
-    init(socketPath: String = RaptoControlPaths.socketPath(), handler: @escaping Handler) {
+    init(
+        socketPath: String = RaptoControlPaths.socketPath(),
+        handlerTimeout: TimeInterval = RaptoControlServer.defaultHandlerTimeoutSeconds,
+        handler: @escaping Handler
+    ) {
         self.socketPath = socketPath
+        self.handlerTimeout = max(0.05, handlerTimeout)
         self.handler = handler
     }
 
@@ -133,13 +142,14 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
             setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
             let handler = self.handler
+            let handlerTimeout = self.handlerTimeout
             DispatchQueue.global(qos: .userInitiated).async {
-                Self.serveClient(fd: clientFD, handler: handler)
+                Self.serveClient(fd: clientFD, handler: handler, handlerTimeout: handlerTimeout)
             }
         }
     }
 
-    private static func serveClient(fd: Int32, handler: @escaping Handler) {
+    private static func serveClient(fd: Int32, handler: @escaping Handler, handlerTimeout: TimeInterval) {
         guard let requestData = readLine(from: fd) else {
             send(response: .failure("Empty or invalid request."), to: fd)
             close(fd)
@@ -155,17 +165,47 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
             return
         }
 
-        let semaphore = DispatchSemaphore(value: 0)
-        final class Box: @unchecked Sendable {
-            var response: RaptoControlResponse = .failure("Internal error.")
+        final class ReplySlot: @unchecked Sendable {
+            private let lock = NSLock()
+            private var response: RaptoControlResponse?
+            private var didTimeOut = false
+
+            func store(_ value: RaptoControlResponse) {
+                lock.lock()
+                defer { lock.unlock() }
+                guard !didTimeOut else { return }
+                response = value
+            }
+
+            func takeOrMarkTimedOut() -> RaptoControlResponse? {
+                lock.lock()
+                defer { lock.unlock() }
+                if let response {
+                    return response
+                }
+                didTimeOut = true
+                return nil
+            }
         }
-        let box = Box()
+
+        let semaphore = DispatchSemaphore(value: 0)
+        let replySlot = ReplySlot()
         DispatchQueue.main.async {
-            box.response = handler(request)
+            replySlot.store(handler(request))
             semaphore.signal()
         }
-        _ = semaphore.wait(timeout: .now() + .seconds(10))
-        send(response: box.response, to: fd)
+
+        let waitResult = semaphore.wait(timeout: .now() + handlerTimeout)
+        let response: RaptoControlResponse
+        if let reply = replySlot.takeOrMarkTimedOut() {
+            response = reply
+        } else if waitResult == .timedOut {
+            response = .failure("Timed out waiting for Rapto to finish the command.")
+        } else {
+            response = .failure("Internal error.")
+        }
+
+        send(response: response, to: fd)
         close(fd)
     }
 

@@ -7,7 +7,6 @@
 //
 
 import Foundation
-import Darwin
 
 nonisolated enum RaptoDirection: String, CaseIterable, Sendable, Equatable {
     case left
@@ -114,54 +113,6 @@ nonisolated struct RaptoCommandError: Error, Equatable, Sendable {
     init(_ message: String, exitCode: Int32 = 2) {
         self.message = message
         self.exitCode = exitCode
-    }
-}
-
-nonisolated struct RaptoControlRequest: Codable, Sendable, Equatable {
-    let argv: [String]
-}
-
-nonisolated struct RaptoControlResponse: Codable, Sendable, Equatable {
-    let ok: Bool
-    let exitCode: Int32
-    let stdout: String
-    let stderr: String
-
-    static func success(_ output: String = "") -> RaptoControlResponse {
-        RaptoControlResponse(ok: true, exitCode: 0, stdout: output, stderr: "")
-    }
-
-    static func failure(_ message: String, exitCode: Int32 = 1) -> RaptoControlResponse {
-        let normalized = message.hasSuffix("\n") ? message : "\(message)\n"
-        return RaptoControlResponse(ok: false, exitCode: exitCode, stdout: "", stderr: normalized)
-    }
-}
-
-nonisolated enum RaptoControlPaths {
-    static let releaseBundleID = "app.rapto.mac"
-    static let debugBundleID = "app.rapto.mac.debug"
-    /// `sockaddr_un.sun_path` holds 104 bytes on macOS including the trailing NUL.
-    static let maxUnixSocketPathBytes = 103
-
-    static func socketFilename(forBundleID bundleID: String?) -> String {
-        bundleID == debugBundleID ? "control-debug.sock" : "control.sock"
-    }
-
-    static func socketPath(
-        bundleID: String? = Bundle.main.bundleIdentifier,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-        uid: uid_t = getuid()
-    ) -> String {
-        let filename = socketFilename(forBundleID: bundleID)
-        let preferred = homeDirectory
-            .appendingPathComponent("Library/Application Support/Rapto", isDirectory: true)
-            .appendingPathComponent(filename)
-            .path
-        if preferred.utf8.count <= maxUnixSocketPathBytes {
-            return preferred
-        }
-        let suffix = bundleID == debugBundleID ? "debug" : "release"
-        return "/tmp/rapto-\(uid)-\(suffix).sock"
     }
 }
 
@@ -589,7 +540,11 @@ nonisolated enum RaptoCommandParser {
         let pathSegments = url.pathComponents.filter { $0 != "/" }
         var query: [String: String] = [:]
         for item in components.queryItems ?? [] {
-            query[item.name.lowercased()] = item.value ?? ""
+            let key = item.name.lowercased()
+            if query[key] != nil {
+                return .failure(RaptoCommandError("Duplicate query parameter '\(item.name)'."))
+            }
+            query[key] = item.value ?? ""
         }
 
         // Security: never allow external web links to overwrite settings or export files on disk.
@@ -599,155 +554,346 @@ nonisolated enum RaptoCommandParser {
 
         switch action {
         case "mode":
-            let token = query["set"] ?? query["value"] ?? pathSegments.first ?? ""
+            if let error = validateAllowedQueryKeys(query, allowed: ["set", "value"], action: action) {
+                return .failure(error)
+            }
+            guard pathSegments.count <= 1 else {
+                return .failure(RaptoCommandError("Too many path segments in rapto://mode URL."))
+            }
+            let token: String
+            switch singleURLValue(from: query, keys: ["set", "value"], pathValue: pathSegments.first, label: "mode") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): token = value ?? ""
+            }
             guard let target = RaptoModeTarget.parse(token) else {
                 return .failure(RaptoCommandError("Invalid mode '\(token)'. Expected manual, auto, snap, off, or cycle."))
             }
             return .success(.setMode(target))
 
         case "layout":
-            if query["restore"] == "1" || query["restore"]?.lowercased() == "true"
-                || pathSegments.first?.lowercased() == "restore" {
+            if let error = validateAllowedQueryKeys(query, allowed: ["restore", "apply", "id", "name"], action: action) {
+                return .failure(error)
+            }
+            let pathTarget = pathSegments.isEmpty ? nil : pathSegments.joined(separator: "/")
+            if query["restore"] != nil {
+                let restoreFlag: Bool?
+                switch parseOptionalStrictBool(from: query, key: "restore") {
+                case .failure(let error): return .failure(error)
+                case .success(let value): restoreFlag = value
+                }
+                guard restoreFlag == true else {
+                    return .failure(RaptoCommandError("Expected restore=true in rapto://layout URL."))
+                }
+                let hasLayoutTarget = query["apply"] != nil || query["id"] != nil || query["name"] != nil
+                let hasConflictingPath = pathTarget != nil && pathTarget?.lowercased() != "restore"
+                if hasLayoutTarget || hasConflictingPath {
+                    return .failure(RaptoCommandError("Cannot combine restore with a layout name or ID."))
+                }
                 return .success(.restoreLayout)
             }
-            let target = query["apply"] ?? query["id"] ?? query["name"] ?? pathSegments.joined(separator: "/")
-            let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            if pathSegments.count == 1 && pathSegments[0].lowercased() == "restore" && query.isEmpty {
+                return .success(.restoreLayout)
+            }
+            let rawTarget: String
+            switch singleURLValue(from: query, keys: ["apply", "id", "name"], pathValue: pathTarget, label: "layout") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): rawTarget = value ?? ""
+            }
+            let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 return .failure(RaptoCommandError("Missing layout name or ID in rapto://layout URL."))
             }
             return .success(.applyLayout(query: trimmed))
 
         case "workspace":
-            let target = query["open"] ?? query["id"] ?? query["name"] ?? pathSegments.joined(separator: "/")
-            let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let error = validateAllowedQueryKeys(query, allowed: ["open", "id", "name"], action: action) {
+                return .failure(error)
+            }
+            let pathTarget = pathSegments.isEmpty ? nil : pathSegments.joined(separator: "/")
+            let rawTarget: String
+            switch singleURLValue(from: query, keys: ["open", "id", "name"], pathValue: pathTarget, label: "workspace") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): rawTarget = value ?? ""
+            }
+            let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 return .failure(RaptoCommandError("Missing workspace name or ID in rapto://workspace URL."))
             }
             return .success(.openWorkspace(query: trimmed))
 
         case "space", "desktop":
-            if let moveToken = query["move"] ?? query["move-window"] {
+            if query["move"] != nil || query["move-window"] != nil {
+                if let error = validateAllowedQueryKeys(query, allowed: ["move", "move-window", "app", "window", "follow"], action: action) {
+                    return .failure(error)
+                }
+                guard pathSegments.isEmpty else {
+                    return .failure(RaptoCommandError("Cannot combine a desktop path segment with move query parameters."))
+                }
+                let moveToken: String
+                switch singleURLValue(from: query, keys: ["move", "move-window"], pathValue: nil, label: "desktop target") {
+                case .failure(let error): return .failure(error)
+                case .success(let value): moveToken = value ?? ""
+                }
                 guard let target = RaptoSpaceTarget.parse(moveToken) else {
                     return .failure(RaptoCommandError("Invalid desktop target '\(moveToken)'."))
                 }
-                let app = query["app"].flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                let windowID = query["window"].flatMap(UInt32.init)
-                return .success(.moveWindowToSpace(target: target, app: app, windowID: windowID, follow: parseOptionalBool(query["follow"])))
+                let windowTarget: (app: String?, windowID: UInt32?)
+                switch parseOptionalURLTarget(from: query) {
+                case .failure(let error): return .failure(error)
+                case .success(let value): windowTarget = value
+                }
+                let follow: Bool?
+                switch parseOptionalStrictBool(from: query, key: "follow") {
+                case .failure(let error): return .failure(error)
+                case .success(let value): follow = value
+                }
+                return .success(.moveWindowToSpace(target: target, app: windowTarget.app, windowID: windowTarget.windowID, follow: follow))
             }
-            let token = query["switch"] ?? query["to"] ?? pathSegments.first ?? ""
+            if let error = validateAllowedQueryKeys(query, allowed: ["switch", "to"], action: action) {
+                return .failure(error)
+            }
+            guard pathSegments.count <= 1 else {
+                return .failure(RaptoCommandError("Too many path segments in rapto://\(action) URL."))
+            }
+            let token: String
+            switch singleURLValue(from: query, keys: ["switch", "to"], pathValue: pathSegments.first, label: "desktop target") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): token = value ?? ""
+            }
             guard let target = RaptoSpaceTarget.parse(token) else {
                 return .failure(RaptoCommandError("Invalid desktop target '\(token)'."))
             }
             return .success(.switchSpace(target))
 
         case "move-to-space", "move-to-desktop":
-            let token = query["to"] ?? query["desktop"] ?? pathSegments.first ?? ""
+            if let error = validateAllowedQueryKeys(query, allowed: ["to", "desktop", "app", "window", "follow"], action: action) {
+                return .failure(error)
+            }
+            guard pathSegments.count <= 1 else {
+                return .failure(RaptoCommandError("Too many path segments in rapto://\(action) URL."))
+            }
+            let token: String
+            switch singleURLValue(from: query, keys: ["to", "desktop"], pathValue: pathSegments.first, label: "desktop target") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): token = value ?? ""
+            }
             guard let target = RaptoSpaceTarget.parse(token) else {
                 return .failure(RaptoCommandError("Invalid desktop target '\(token)'."))
             }
-            let app = query["app"].flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            let windowID = query["window"].flatMap(UInt32.init)
-            return .success(.moveWindowToSpace(target: target, app: app, windowID: windowID, follow: parseOptionalBool(query["follow"])))
+            let windowTarget: (app: String?, windowID: UInt32?)
+            switch parseOptionalURLTarget(from: query) {
+            case .failure(let error): return .failure(error)
+            case .success(let value): windowTarget = value
+            }
+            let follow: Bool?
+            switch parseOptionalStrictBool(from: query, key: "follow") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): follow = value
+            }
+            return .success(.moveWindowToSpace(target: target, app: windowTarget.app, windowID: windowTarget.windowID, follow: follow))
 
         case "focus":
-            if let appRaw = query["app"]?.trimmingCharacters(in: .whitespacesAndNewlines), !appRaw.isEmpty {
-                return .success(.focusApp(appRaw))
+            if let error = validateAllowedQueryKeys(query, allowed: ["app", "window", "id", "slot", "direction"], action: action) {
+                return .failure(error)
             }
-            if pathSegments.count >= 2 && pathSegments[0].lowercased() == "app" {
-                let appName = pathSegments.dropFirst().joined(separator: "/").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !appName.isEmpty {
-                    return .success(.focusApp(appName))
+            let selectorCount =
+                (query["app"] != nil ? 1 : 0)
+                + (query["window"] != nil ? 1 : 0)
+                + (query["id"] != nil ? 1 : 0)
+                + (query["slot"] != nil ? 1 : 0)
+                + (query["direction"] != nil ? 1 : 0)
+                + (pathSegments.isEmpty ? 0 : 1)
+            guard selectorCount == 1 else {
+                return .failure(RaptoCommandError(
+                    selectorCount == 0
+                        ? "Missing target in rapto://focus URL."
+                        : "Specify only one target in rapto://focus URL."
+                ))
+            }
+            if query["app"] != nil {
+                switch parseOptionalURLApp(from: query) {
+                case .failure(let error): return .failure(error)
+                case .success(let app?): return .success(.focusApp(app))
+                case .success(nil): return .failure(RaptoCommandError("App name cannot be empty."))
                 }
             }
-            if let winRaw = query["window"] ?? query["id"], let windowID = UInt32(winRaw) {
-                return .success(.focusWindow(windowID))
+            if query["window"] != nil || query["id"] != nil {
+                switch parseOptionalURLWindowID(from: query, keys: ["window", "id"]) {
+                case .failure(let error): return .failure(error)
+                case .success(let windowID?): return .success(.focusWindow(windowID))
+                case .success(nil): return .failure(RaptoCommandError("Expected a numeric window ID."))
+                }
             }
-            if let slotRaw = query["slot"], let slot = Int(slotRaw), (1...9).contains(slot) {
-                return .success(.focusSlot(slot))
+            if let slotRaw = query["slot"] {
+                return parseSlotNumber(slotRaw).map { .focusSlot($0) }
             }
-            if pathSegments.count == 2 && pathSegments[0].lowercased() == "slot",
-               let slot = Int(pathSegments[1]), (1...9).contains(slot) {
-                return .success(.focusSlot(slot))
-            }
-            let dirToken = query["direction"] ?? pathSegments.first ?? ""
-            if let direction = RaptoDirection.parse(dirToken) {
+            if let dirRaw = query["direction"] {
+                guard let direction = RaptoDirection.parse(dirRaw) else {
+                    return .failure(RaptoCommandError("Invalid direction '\(dirRaw)' for rapto://focus."))
+                }
                 return .success(.focusDirection(direction))
             }
-            if let windowID = UInt32(dirToken) {
+            if pathSegments[0].lowercased() == "app" {
+                let appName = pathSegments.dropFirst().joined(separator: "/").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard pathSegments.count >= 2, !appName.isEmpty else {
+                    return .failure(RaptoCommandError("App name cannot be empty."))
+                }
+                return .success(.focusApp(appName))
+            }
+            if pathSegments[0].lowercased() == "slot" {
+                guard pathSegments.count == 2 else {
+                    return .failure(RaptoCommandError("Invalid rapto://focus/slot URL."))
+                }
+                return parseSlotNumber(pathSegments[1]).map { .focusSlot($0) }
+            }
+            guard pathSegments.count == 1 else {
+                return .failure(RaptoCommandError("Invalid rapto://focus URL."))
+            }
+            let token = pathSegments[0]
+            if let direction = RaptoDirection.parse(token) {
+                return .success(.focusDirection(direction))
+            }
+            if let windowID = UInt32(token) {
                 return .success(.focusWindow(windowID))
             }
             return .failure(RaptoCommandError("Invalid rapto://focus URL."))
 
         case "swap":
-            let app = query["app"].flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            let windowID = query["window"].flatMap(UInt32.init)
-            if app != nil && windowID != nil {
-                return .failure(RaptoCommandError("Specify either app or window, not both."))
+            if let error = validateAllowedQueryKeys(query, allowed: ["slot", "with", "other", "app", "window", "direction"], action: action) {
+                return .failure(error)
             }
+            let windowTarget: (app: String?, windowID: UInt32?)
+            switch parseOptionalURLTarget(from: query) {
+            case .failure(let error): return .failure(error)
+            case .success(let value): windowTarget = value
+            }
+            if query["with"] != nil && query["other"] != nil {
+                return .failure(RaptoCommandError("Specify either with or other, not both."))
+            }
+            let queryOtherRaw = query["with"] ?? query["other"]
+
             if let slotRaw = query["slot"] {
-                guard let slot = Int(slotRaw), (1...9).contains(slot) else {
-                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                guard pathSegments.isEmpty && query["direction"] == nil else {
+                    return .failure(RaptoCommandError("Cannot combine slot query parameter with a path or direction in rapto://swap."))
+                }
+                let slot: Int
+                switch parseSlotNumber(slotRaw) {
+                case .failure(let error): return .failure(error)
+                case .success(let value): slot = value
                 }
                 var otherSlot: Int?
-                if let withRaw = query["with"] ?? query["other"], !withRaw.isEmpty {
-                    guard let parsed = Int(withRaw), (1...9).contains(parsed) else {
-                        return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                if let queryOtherRaw {
+                    switch parseSlotNumber(queryOtherRaw) {
+                    case .failure(let error): return .failure(error)
+                    case .success(let value): otherSlot = value
                     }
-                    otherSlot = parsed
                 }
-                if otherSlot != nil && (app != nil || windowID != nil) {
+                if otherSlot != nil && (windowTarget.app != nil || windowTarget.windowID != nil) {
                     return .failure(RaptoCommandError("Cannot combine a second slot number with app or window."))
                 }
-                return .success(.swapSlot(slot: slot, otherSlot: otherSlot, app: app, windowID: windowID))
+                return .success(.swapSlot(slot: slot, otherSlot: otherSlot, app: windowTarget.app, windowID: windowTarget.windowID))
             }
-            if pathSegments.first?.lowercased() == "slot" && (2...3).contains(pathSegments.count) {
-                guard let slot = Int(pathSegments[1]), (1...9).contains(slot) else {
-                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+            if pathSegments.first?.lowercased() == "slot" {
+                guard query["direction"] == nil, (2...3).contains(pathSegments.count) else {
+                    return .failure(RaptoCommandError("Invalid rapto://swap/slot URL."))
+                }
+                let slot: Int
+                switch parseSlotNumber(pathSegments[1]) {
+                case .failure(let error): return .failure(error)
+                case .success(let value): slot = value
                 }
                 var otherSlot: Int?
                 if pathSegments.count == 3 {
-                    guard let parsed = Int(pathSegments[2]), (1...9).contains(parsed) else {
-                        return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                    guard queryOtherRaw == nil else {
+                        return .failure(RaptoCommandError("Specify the second slot either in the path or as a query parameter, not both."))
                     }
-                    otherSlot = parsed
+                    switch parseSlotNumber(pathSegments[2]) {
+                    case .failure(let error): return .failure(error)
+                    case .success(let value): otherSlot = value
+                    }
+                } else if let queryOtherRaw {
+                    switch parseSlotNumber(queryOtherRaw) {
+                    case .failure(let error): return .failure(error)
+                    case .success(let value): otherSlot = value
+                    }
                 }
-                if otherSlot != nil && (app != nil || windowID != nil) {
+                if otherSlot != nil && (windowTarget.app != nil || windowTarget.windowID != nil) {
                     return .failure(RaptoCommandError("Cannot combine a second slot number with app or window."))
                 }
-                return .success(.swapSlot(slot: slot, otherSlot: otherSlot, app: app, windowID: windowID))
+                return .success(.swapSlot(slot: slot, otherSlot: otherSlot, app: windowTarget.app, windowID: windowTarget.windowID))
             }
-            let token = query["direction"] ?? pathSegments.first ?? ""
+            if queryOtherRaw != nil {
+                return .failure(RaptoCommandError("The 'with'/'other' parameter requires a slot in rapto://swap."))
+            }
+            if windowTarget.app != nil || windowTarget.windowID != nil {
+                return .failure(RaptoCommandError("Directional rapto://swap does not support app or window parameters; use rapto://swap/slot/<1-9> instead."))
+            }
+            guard pathSegments.count <= 1 else {
+                return .failure(RaptoCommandError("Too many path segments in rapto://swap URL."))
+            }
+            let token: String
+            switch singleURLValue(from: query, keys: ["direction"], pathValue: pathSegments.first, label: "direction") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): token = value ?? ""
+            }
             guard let direction = RaptoDirection.parse(token) else {
                 return .failure(RaptoCommandError("Invalid direction '\(token)' for rapto://swap."))
             }
             return .success(.swap(direction))
 
         case "move":
-            let app = query["app"].flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            let windowID = query["window"].flatMap(UInt32.init)
-            if app != nil && windowID != nil {
-                return .failure(RaptoCommandError("Specify either app or window, not both."))
+            if let error = validateAllowedQueryKeys(query, allowed: ["slot", "app", "window", "direction"], action: action) {
+                return .failure(error)
+            }
+            let windowTarget: (app: String?, windowID: UInt32?)
+            switch parseOptionalURLTarget(from: query) {
+            case .failure(let error): return .failure(error)
+            case .success(let value): windowTarget = value
             }
             if let slotRaw = query["slot"] {
-                guard let slot = Int(slotRaw), (1...9).contains(slot) else {
-                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                guard pathSegments.isEmpty && query["direction"] == nil else {
+                    return .failure(RaptoCommandError("Cannot combine slot query parameter with a path or direction in rapto://move."))
                 }
-                return .success(.moveToSlot(slot: slot, app: app, windowID: windowID))
-            }
-            if pathSegments.count == 2 && pathSegments[0].lowercased() == "slot" {
-                guard let slot = Int(pathSegments[1]), (1...9).contains(slot) else {
-                    return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+                return parseSlotNumber(slotRaw).map { slot in
+                    .moveToSlot(slot: slot, app: windowTarget.app, windowID: windowTarget.windowID)
                 }
-                return .success(.moveToSlot(slot: slot, app: app, windowID: windowID))
             }
-            let token = query["direction"] ?? pathSegments.first ?? ""
+            if pathSegments.first?.lowercased() == "slot" {
+                guard query["direction"] == nil, pathSegments.count == 2 else {
+                    return .failure(RaptoCommandError("Invalid rapto://move/slot URL."))
+                }
+                return parseSlotNumber(pathSegments[1]).map { slot in
+                    .moveToSlot(slot: slot, app: windowTarget.app, windowID: windowTarget.windowID)
+                }
+            }
+            if windowTarget.app != nil || windowTarget.windowID != nil {
+                return .failure(RaptoCommandError("Directional rapto://move does not support app or window parameters; use rapto://move/slot/<1-9> instead."))
+            }
+            guard pathSegments.count <= 1 else {
+                return .failure(RaptoCommandError("Too many path segments in rapto://move URL."))
+            }
+            let token: String
+            switch singleURLValue(from: query, keys: ["direction"], pathValue: pathSegments.first, label: "direction") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): token = value ?? ""
+            }
             guard let direction = RaptoDirection.parse(token) else {
                 return .failure(RaptoCommandError("Invalid direction '\(token)' for rapto://move."))
             }
             return .success(.move(direction))
 
         case "group":
-            let token = (query["direction"] ?? pathSegments.first ?? "next").lowercased()
+            if let error = validateAllowedQueryKeys(query, allowed: ["direction"], action: action) {
+                return .failure(error)
+            }
+            guard pathSegments.count <= 1 else {
+                return .failure(RaptoCommandError("Too many path segments in rapto://group URL."))
+            }
+            let token: String
+            switch singleURLValue(from: query, keys: ["direction"], pathValue: pathSegments.first, label: "direction") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): token = (value ?? "next").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
             switch token {
             case "next", "right": return .success(.cycleGroup(next: true))
             case "prev", "previous", "left": return .success(.cycleGroup(next: false))
@@ -756,27 +902,64 @@ nonisolated enum RaptoCommandParser {
             }
 
         case "float":
+            if let error = validateToggleOnlyURL(query: query, pathSegments: pathSegments, action: action) {
+                return .failure(error)
+            }
             return .success(.toggleFloat)
 
         case "focus-mode":
+            if let error = validateToggleOnlyURL(query: query, pathSegments: pathSegments, action: action) {
+                return .failure(error)
+            }
             return .success(.toggleFocusMode)
 
         case "flow", "window-flow":
+            if let error = validateNoArgumentURL(query: query, pathSegments: pathSegments, action: action) {
+                return .failure(error)
+            }
             return .success(.openWindowFlow)
 
         case "overlay":
+            if let error = validateToggleOnlyURL(query: query, pathSegments: pathSegments, action: action) {
+                return .failure(error)
+            }
             return .success(.toggleOverlay)
 
         case "indicators":
+            if let error = validateToggleOnlyURL(query: query, pathSegments: pathSegments, action: action) {
+                return .failure(error)
+            }
             return .success(.toggleGroupIndicators)
 
         case "pause":
-            if parseOptionalBool(query["toggle"]) == true || pathSegments.first?.lowercased() == "toggle" {
+            if let error = validateAllowedQueryKeys(query, allowed: ["toggle"], action: action) {
+                return .failure(error)
+            }
+            let pathToggle: Bool
+            if pathSegments.isEmpty {
+                pathToggle = false
+            } else if pathSegments.count == 1 && pathSegments[0].lowercased() == "toggle" {
+                pathToggle = true
+            } else {
+                return .failure(RaptoCommandError("Invalid path in rapto://pause URL."))
+            }
+            let queryToggle: Bool?
+            switch parseOptionalStrictBool(from: query, key: "toggle") {
+            case .failure(let error): return .failure(error)
+            case .success(let value): queryToggle = value
+            }
+            if pathToggle && queryToggle == false {
+                return .failure(RaptoCommandError("Conflicting toggle values in rapto://pause URL."))
+            }
+            if pathToggle || queryToggle == true {
                 return .success(.pause(.toggle))
             }
             return .success(.pause(.pause))
 
         case "resume":
+            if let error = validateNoArgumentURL(query: query, pathSegments: pathSegments, action: action) {
+                return .failure(error)
+            }
             return .success(.pause(.resume))
 
         default:
@@ -784,12 +967,130 @@ nonisolated enum RaptoCommandParser {
         }
     }
 
-    private static func parseOptionalBool(_ raw: String?) -> Bool? {
-        guard let raw else { return nil }
+    private static func validateAllowedQueryKeys(
+        _ query: [String: String],
+        allowed: Set<String>,
+        action: String
+    ) -> RaptoCommandError? {
+        if let unknown = query.keys.filter({ !allowed.contains($0) }).sorted().first {
+            return RaptoCommandError("Unknown parameter '\(unknown)' for rapto://\(action).")
+        }
+        return nil
+    }
+
+    private static func validateNoArgumentURL(
+        query: [String: String],
+        pathSegments: [String],
+        action: String
+    ) -> RaptoCommandError? {
+        if let error = validateAllowedQueryKeys(query, allowed: [], action: action) {
+            return error
+        }
+        if !pathSegments.isEmpty {
+            return RaptoCommandError("Unexpected path in rapto://\(action) URL.")
+        }
+        return nil
+    }
+
+    private static func validateToggleOnlyURL(
+        query: [String: String],
+        pathSegments: [String],
+        action: String
+    ) -> RaptoCommandError? {
+        if let error = validateAllowedQueryKeys(query, allowed: [], action: action) {
+            return error
+        }
+        if pathSegments.isEmpty || (pathSegments.count == 1 && pathSegments[0].lowercased() == "toggle") {
+            return nil
+        }
+        return RaptoCommandError("Unexpected path in rapto://\(action) URL.")
+    }
+
+    private static func singleURLValue(
+        from query: [String: String],
+        keys: [String],
+        pathValue: String?,
+        label: String
+    ) -> Result<String?, RaptoCommandError> {
+        var values: [String] = []
+        for key in keys {
+            if let value = query[key] {
+                values.append(value)
+            }
+        }
+        if let pathValue {
+            values.append(pathValue)
+        }
+        if values.count > 1 {
+            return .failure(RaptoCommandError("Specify only one \(label)."))
+        }
+        return .success(values.first)
+    }
+
+    private static func parseOptionalURLApp(from query: [String: String]) -> Result<String?, RaptoCommandError> {
+        guard let raw = query["app"] else { return .success(nil) }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(RaptoCommandError("App name cannot be empty."))
+        }
+        return .success(trimmed)
+    }
+
+    private static func parseOptionalURLWindowID(
+        from query: [String: String],
+        keys: [String] = ["window"]
+    ) -> Result<UInt32?, RaptoCommandError> {
+        let present = keys.compactMap { key in query[key].map { (key, $0) } }
+        guard present.count <= 1 else {
+            return .failure(RaptoCommandError("Specify only one window ID parameter."))
+        }
+        guard let (_, raw) = present.first else {
+            return .success(nil)
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = UInt32(trimmed) else {
+            return .failure(RaptoCommandError("Invalid window ID '\(raw)'. Expected a numeric window ID."))
+        }
+        return .success(parsed)
+    }
+
+    private static func parseOptionalURLTarget(
+        from query: [String: String]
+    ) -> Result<(app: String?, windowID: UInt32?), RaptoCommandError> {
+        let app: String?
+        switch parseOptionalURLApp(from: query) {
+        case .failure(let error): return .failure(error)
+        case .success(let value): app = value
+        }
+        let windowID: UInt32?
+        switch parseOptionalURLWindowID(from: query) {
+        case .failure(let error): return .failure(error)
+        case .success(let value): windowID = value
+        }
+        if app != nil && windowID != nil {
+            return .failure(RaptoCommandError("Specify either app or window, not both."))
+        }
+        return .success((app, windowID))
+    }
+
+    private static func parseSlotNumber(_ raw: String) -> Result<Int, RaptoCommandError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let slot = Int(trimmed), (1...9).contains(slot) else {
+            return .failure(RaptoCommandError("Slot number must be between 1 and 9."))
+        }
+        return .success(slot)
+    }
+
+    private static func parseOptionalStrictBool(
+        from query: [String: String],
+        key: String
+    ) -> Result<Bool?, RaptoCommandError> {
+        guard let raw = query[key] else { return .success(nil) }
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "1", "true", "yes", "on": return true
-        case "0", "false", "no", "off": return false
-        default: return nil
+        case "1", "true", "yes", "on": return .success(true)
+        case "0", "false", "no", "off": return .success(false)
+        default:
+            return .failure(RaptoCommandError("Invalid boolean value '\(raw)' for '\(key)'. Expected true or false."))
         }
     }
 }

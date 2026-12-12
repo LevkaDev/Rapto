@@ -12,6 +12,7 @@
 		0FD1A0042F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md in Resources */ = {isa = PBXBuildFile; fileRef = 0FD1A0032F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md */; };
 		0FD1A0062F1B000000A1B2C3 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 0FD1A0052F1B000000A1B2C3 /* LICENSE */; };
 		0FC110012F99000000A1B2C3 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110022F99000000A1B2C3 /* main.swift */; };
+		0FC1100E2F99000000A1B2C3 /* RaptoControlClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC1100F2F99000000A1B2C3 /* RaptoControlClient.swift */; };
 		0FC110032F99000000A1B2C3 /* rapto in Embed CLI */ = {isa = PBXBuildFile; fileRef = 0FC110042F99000000A1B2C3 /* rapto */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -55,6 +56,7 @@
 
 /* Begin PBXFileReference section */
 		0FC110022F99000000A1B2C3 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/main.swift; sourceTree = "<group>"; };
+		0FC1100F2F99000000A1B2C3 /* RaptoControlClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/Services/RaptoControlClient.swift; sourceTree = "<group>"; };
 		0FC110042F99000000A1B2C3 /* rapto */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = rapto; sourceTree = BUILT_PRODUCTS_DIR; };
 		0FD1A0012F1B000000A1B2C3 /* RELEASE_NOTES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = RELEASE_NOTES.md; sourceTree = "<group>"; };
 		0FD1A0032F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
@@ -360,6 +362,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0FC110012F99000000A1B2C3 /* main.swift in Sources */,
+				0FC1100E2F99000000A1B2C3 /* RaptoControlClient.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
