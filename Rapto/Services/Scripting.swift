@@ -30,8 +30,16 @@ enum Scripting {
         let display: String?
     }
 
-    static func windowsJSON() -> String {
-        let entries = appState?.spaceBarController.switcherWindows() ?? []
+    static func listWindows(in state: AppState) async -> [WindowSwitcherEntry] {
+        await state.automationWindowTitles.resolve(state.spaceBarController.switcherWindows())
+    }
+
+    static func windowsJSON(in appState: AppState?) async -> String {
+        guard let appState else { return "[]" }
+        return windowsJSON(from: await listWindows(in: appState))
+    }
+
+    static func windowsJSON(from entries: [WindowSwitcherEntry]) -> String {
         return json(entries.map { entry in
             WindowItem(
                 id: entry.window.windowID,
@@ -207,7 +215,11 @@ enum Scripting {
 @objc(RaptoListWindowsCommand)
 final class ListWindowsCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        MainActor.assumeIsolated { Scripting.windowsJSON() }
+        suspendExecution()
+        Task { @MainActor in
+            self.resumeExecution(withResult: await Scripting.windowsJSON(in: Scripting.appState))
+        }
+        return nil
     }
 }
 
