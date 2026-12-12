@@ -115,6 +115,7 @@ extension AppState {
         if isPaused {
             pauseGeneration &+= 1
             didRunGlobalResumeSetupForCurrentCycle = false
+            pendingSlotCycles.removeAll()
             // Capture connected screens at Pause so displays unplugged while paused (even Auto Tiling
             // or Drag to Snap screens whose active state is cleared on Pause) are marked lost on Resume.
             let connectedAtPause = Set(

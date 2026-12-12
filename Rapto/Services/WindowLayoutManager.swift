@@ -689,37 +689,53 @@ class WindowLayoutManager: ObservableObject {
         return removed
     }
     
-    func cycleWindowsSkippingMinimized(in slotIndex: Int, direction: CycleDirection, visibleWindowIDs: Set<CGWindowID>, forScreenID screenID: String) {
+    @discardableResult
+    func cycleWindowsSkippingMinimized(
+        in slotIndex: Int,
+        direction: CycleDirection,
+        visibleWindowIDs: Set<CGWindowID>,
+        forScreenID screenID: String,
+        currentWindowID: CGWindowID? = nil
+    ) -> WindowInfo? {
         var screenState = state(forScreenID: screenID)
         
         guard slotIndex >= 0 && slotIndex < screenState.slots.count else {
             logger.warning("Invalid slot index: \(slotIndex) on screen \(screenID)")
-            return
+            return nil
         }
         
         let slot = screenState.slots[slotIndex]
         
         let visibleWindows = slot.windows.filter { visibleWindowIDs.contains($0.windowID) }
+        let minimizedWindows = slot.windows.filter { !visibleWindowIDs.contains($0.windowID) }
         
         guard visibleWindows.count > 1 else {
             logger.debug("Slot \(slotIndex) on screen \(screenID) has \(visibleWindows.count) visible windows, no cycling needed")
-            return
+            return nil
         }
         
-        guard let currentActive = slot.primaryWindow,
-              let currentVisibleIndex = visibleWindows.firstIndex(where: { $0.windowID == currentActive.windowID }) else {
-            // Current active is minimized, just pick first visible
-            if let firstVisible = visibleWindows.first {
-                screenState.slots[slotIndex].setActiveWindow(firstVisible.windowID)
-                screenStates[screenID] = screenState
-                if screenID == activeScreenID {
-                    state = screenState
-                }
-                logger.info("Slot \(slotIndex) on screen \(screenID): active was minimized, switching to '\(firstVisible.title)'")
-                groupCycled.send((slotIndex, firstVisible))
-                slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
+        let anchorIndex: Int?
+        if let currentWindowID,
+           let matchedIndex = visibleWindows.firstIndex(where: { $0.windowID == currentWindowID }) {
+            anchorIndex = matchedIndex
+        } else if let currentActive = slot.primaryWindow {
+            anchorIndex = visibleWindows.firstIndex(where: { $0.windowID == currentActive.windowID })
+        } else {
+            anchorIndex = nil
+        }
+
+        guard let currentVisibleIndex = anchorIndex else {
+            // Current active is minimized (and no visible anchor was supplied): promote first visible
+            let firstVisible = visibleWindows[0]
+            screenState.slots[slotIndex].windows = visibleWindows + minimizedWindows
+            screenStates[screenID] = screenState
+            if screenID == activeScreenID {
+                state = screenState
             }
-            return
+            logger.info("Slot \(slotIndex) on screen \(screenID): active was minimized, switching to '\(firstVisible.title)'")
+            groupCycled.send((slotIndex, firstVisible))
+            slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
+            return firstVisible
         }
         
         let nextVisibleIndex: Int
@@ -730,9 +746,11 @@ class WindowLayoutManager: ObservableObject {
             nextVisibleIndex = (currentVisibleIndex - 1 + visibleWindows.count) % visibleWindows.count
         }
         
-        let nextWindow = visibleWindows[nextVisibleIndex]
-        
-        screenState.slots[slotIndex].setActiveWindow(nextWindow.windowID)
+        // True circular rotation over visible windows so 3+ windows advance cleanly in both directions
+        // and opposite directions are exact inverses, while keeping minimized windows attached.
+        let rotatedVisible = Array(visibleWindows[nextVisibleIndex...]) + Array(visibleWindows[..<nextVisibleIndex])
+        let nextWindow = rotatedVisible[0]
+        screenState.slots[slotIndex].windows = rotatedVisible + minimizedWindows
         
         screenStates[screenID] = screenState
         
@@ -743,6 +761,7 @@ class WindowLayoutManager: ObservableObject {
         logger.info("Cycled slot \(slotIndex) on screen \(screenID) \(direction) (skipping minimized): new active = '\(nextWindow.title)'")
         groupCycled.send((slotIndex, nextWindow))
         slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
+        return nextWindow
     }
     
     func setActiveWindow(_ windowID: CGWindowID, in slotIndex: Int, forScreenID screenID: String) {

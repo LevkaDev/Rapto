@@ -9,6 +9,26 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+nonisolated enum RaptoActionResult: Equatable, Sendable {
+    case performed(String = "")
+    case failed(String)
+
+    var isPerformed: Bool {
+        if case .performed = self { return true }
+        return false
+    }
+
+    var controlResponse: RaptoControlResponse {
+        switch self {
+        case .performed(let message):
+            let output = message.isEmpty ? "" : (message.hasSuffix("\n") ? message : "\(message)\n")
+            return .success(output)
+        case .failed(let message):
+            return .failure(message)
+        }
+    }
+}
+
 @MainActor
 enum RaptoCommandExecutor {
 
@@ -72,62 +92,49 @@ enum RaptoCommandExecutor {
             return executeApplyLayout(query: query, appState: appState)
 
         case .restoreLayout:
-            appState.restoreLayoutToOriginal()
-            return .success("Restored layout\n")
+            return appState.restoreLayoutToOriginal().controlResponse
 
         case .openWorkspace(let query):
             return executeOpenWorkspace(query: query, appState: appState)
 
         case .focusWindow(let windowID):
-            guard Scripting.focusWindow(id: windowID) else {
-                return .failure("Window \(windowID) was not found.")
-            }
-            return .success("Focused window \(windowID)\n")
+            return executeFocusWindow(windowID: windowID, appState: appState)
 
         case .focusApp(let query):
             return executeFocusApp(query: query, appState: appState)
 
         case .focusDirection(let direction):
-            appState.focusWindowInDirection(direction.hotkeyDirection)
-            return .success("")
+            return appState.focusWindowInDirection(direction.hotkeyDirection).controlResponse
 
         case .focusSlot(let slotNumber):
-            appState.focusWindowInSlot(slotNumber - 1)
-            return .success("")
+            return appState.focusWindowInSlot(slotNumber - 1).controlResponse
 
         case .swap(let direction):
-            appState.swapWithAdjacentSlot(direction: direction.hotkeyDirection)
-            return .success("")
+            return appState.swapWithAdjacentSlot(direction: direction.hotkeyDirection).controlResponse
 
         case .swapSlot(let slot, let otherSlot, let app, let windowID):
             return executeSwapSlot(slotNumber: slot, otherSlotNumber: otherSlot, app: app, windowID: windowID, appState: appState)
 
         case .move(let direction):
-            appState.moveToAdjacentSlot(direction: direction.hotkeyDirection)
-            return .success("")
+            return appState.moveToAdjacentSlot(direction: direction.hotkeyDirection).controlResponse
 
         case .moveToSlot(let slot, let app, let windowID):
             return executeMoveToSlot(slotNumber: slot, app: app, windowID: windowID, appState: appState)
 
         case .cycleGroup(let next):
-            appState.cycleActiveWindowGroup(direction: next ? .forward : .backward)
-            return .success("")
+            return appState.cycleActiveWindowGroup(direction: next ? .forward : .backward).controlResponse
 
         case .toggleFloat:
-            appState.toggleFloatingWindow()
-            return .success("")
+            return appState.toggleFloatingWindow().controlResponse
 
         case .toggleFocusMode:
-            appState.toggleFullscreen()
-            return .success("")
+            return appState.toggleFullscreen().controlResponse
 
         case .toggleOverlay:
-            appState.toggleOverlay()
-            return .success("")
+            return appState.toggleOverlay().controlResponse
 
         case .openWindowFlow:
-            appState.windowFlow.toggle()
-            return .success("")
+            return appState.windowFlow.toggle().controlResponse
 
         case .toggleGroupIndicators:
             appState.toggleGroupIndicatorsVisibility()
@@ -137,29 +144,34 @@ enum RaptoCommandExecutor {
         case .switchSpace(let target):
             let screen = appState.screenManager.activeScreen()
             let displayID = appState.screenManager.displayIdentifier(for: screen)
-            guard appState.spaceBarController.switchDesktop(to: target.spaceBarTarget, onDisplayID: displayID) else {
-                return .failure("No matching desktop on the active display.")
+            switch appState.spaceBarController.switchDesktopResult(to: target.spaceBarTarget, onDisplayID: displayID) {
+            case .success(let message):
+                return .success("\(message)\n")
+            case .failure(let error):
+                return .failure(error.message, exitCode: error.exitCode)
             }
-            return .success("")
 
         case .moveWindowToSpace(let target, let app, let windowID, let follow):
+            let moveResult: Result<String, RaptoCommandError>
             if app != nil || windowID != nil {
-                switch appState.spaceBarController.moveWindow(
+                moveResult = appState.spaceBarController.moveWindow(
                     matchingApp: app,
                     windowID: windowID.map { CGWindowID($0) },
                     to: target.spaceBarTarget,
                     followOverride: follow
-                ) {
-                case .success(let message):
-                    return .success("\(message)\n")
-                case .failure(let error):
-                    return .failure(error.message, exitCode: error.exitCode)
-                }
+                )
+            } else {
+                moveResult = appState.spaceBarController.moveFrontWindowResult(
+                    to: target.spaceBarTarget,
+                    followOverride: follow
+                )
             }
-            guard appState.spaceBarController.moveFrontWindow(to: target.spaceBarTarget, followOverride: follow) else {
-                return .failure("Could not move the frontmost window to the requested desktop.")
+            switch moveResult {
+            case .success(let message):
+                return .success("\(message)\n")
+            case .failure(let error):
+                return .failure(error.message, exitCode: error.exitCode)
             }
-            return .success("")
 
         case .pause(let action):
             switch action {
@@ -530,6 +542,24 @@ enum RaptoCommandExecutor {
 
     // MARK: - Action Commands
 
+    private static func executeFocusWindow(windowID: UInt32, appState: AppState) -> RaptoControlResponse {
+        let entries = appState.spaceBarController.switcherWindows()
+        guard let entry = entries.first(where: { $0.window.windowID == CGWindowID(windowID) }) else {
+            return .failure("Window \(windowID) was not found.")
+        }
+        switch appState.spaceBarController.focusWindowResult(
+            entry.window,
+            on: entry.spaceID,
+            displayID: entry.displayID,
+            isOnCurrentDesktop: entry.isOnCurrentDesktop
+        ) {
+        case .success:
+            return .success("Focused window \(windowID)\n")
+        case .failure(let error):
+            return .failure(error.message, exitCode: error.exitCode)
+        }
+    }
+
     private static func executeFocusApp(query: String, appState: AppState) -> RaptoControlResponse {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let entries = appState.spaceBarController.switcherWindows()
@@ -547,8 +577,17 @@ enum RaptoCommandExecutor {
         guard let match else {
             return .failure("No open window found for app '\(query)'.")
         }
-        appState.spaceBarController.focusWindow(match.window, on: match.spaceID, displayID: match.displayID)
-        return .success("Focused \(match.appName) on Desktop \(match.desktopNumber)\n")
+        switch appState.spaceBarController.focusWindowResult(
+            match.window,
+            on: match.spaceID,
+            displayID: match.displayID,
+            isOnCurrentDesktop: match.isOnCurrentDesktop
+        ) {
+        case .success:
+            return .success("Focused \(match.appName) on Desktop \(match.desktopNumber)\n")
+        case .failure(let error):
+            return .failure(error.message, exitCode: error.exitCode)
+        }
     }
 
     private static func executeMoveToSlot(
@@ -560,7 +599,7 @@ enum RaptoCommandExecutor {
         let slotIndex = slotNumber - 1
         let resolved: (window: WindowInfo, screen: NSScreen)?
         if let windowID {
-            let live = appState.windowManager.enumerateWindows()
+            let live = appState.activeWindowsProvider?() ?? appState.windowManager.enumerateWindows()
             if let win = live.first(where: { $0.windowID == CGWindowID(windowID) }) {
                 resolved = (win, appState.screenManager.screen(for: win))
             } else {
@@ -584,12 +623,13 @@ enum RaptoCommandExecutor {
 
         let screen = target.screen
         let screenID = appState.screenManager.identifier(for: screen)
+        let currentSpaceID = appState.spaceID(for: screen)
         let mode = appState.mode(for: screen)
 
         switch mode {
         case .manualAssignment, .autoTiling:
             let screenState = appState.layoutManager.state(forScreenID: screenID)
-            guard screenState.isActive, !screenState.slots.isEmpty else {
+            guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID), !screenState.slots.isEmpty else {
                 return .failure("No active layout on \(screen.localizedName).")
             }
             guard screenState.slots.indices.contains(slotIndex) else {
@@ -601,9 +641,17 @@ enum RaptoCommandExecutor {
                 // Verify AX positioning succeeds before clearing floating / pending-return state or
                 // committing the slot, so an AX failure never drops saved state or half-tracks the slot.
                 let slotFrame = screenState.slots[slotIndex].frame
-                guard appState.accessibilityService.setWindowFrame(target.window, frame: slotFrame) else {
+                let positioned = appState.actionPositionWindowHandler?(target.window, slotIndex, screenID)
+                    ?? appState.accessibilityService.setWindowFrame(target.window, frame: slotFrame)
+                guard positioned else {
                     return .failure("Could not move \(target.window.ownerName) to Slot \(slotNumber).")
                 }
+            } else if let positionHandler = appState.actionPositionWindowHandler {
+                guard positionHandler(target.window, slotIndex, screenID) else {
+                    return .failure("Could not move \(target.window.ownerName) to Slot \(slotNumber).")
+                }
+            } else if !AXIsProcessTrusted() {
+                return .failure(AppState.accessibilityOffMessage)
             }
 
             // Clear floating state and any pending Dock/fullscreen return so delayed returnPendingWindows()
@@ -612,10 +660,14 @@ enum RaptoCommandExecutor {
 
             if screenState.slots[slotIndex].windows.contains(where: { $0.windowID == target.window.windowID }) {
                 appState.layoutManager.setActiveWindow(target.window.windowID, in: slotIndex, forScreenID: screenID)
-                if !wasFloatingOrPending {
+                if !wasFloatingOrPending && appState.actionPositionWindowHandler == nil {
                     appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
                 }
-                appState.accessibilityService.raiseWindow(target.window)
+                if let raiseHandler = appState.actionRaiseWindowHandler {
+                    _ = raiseHandler(target.window, false)
+                } else {
+                    appState.accessibilityService.raiseWindow(target.window)
+                }
                 if mode == .autoTiling {
                     appState.autoTilingService?.markWindowKnown(target.window.windowID, onScreenID: screenID)
                 }
@@ -625,11 +677,15 @@ enum RaptoCommandExecutor {
 
             appState.layoutManager.addWindowToSlot(target.window, slotIndex: slotIndex, forScreenID: screenID)
             appState.layoutManager.setActiveWindow(target.window.windowID, in: slotIndex, forScreenID: screenID)
-            if !wasFloatingOrPending {
+            if !wasFloatingOrPending && appState.actionPositionWindowHandler == nil {
                 appState.positionWindowInZone(target.window, zoneIndex: slotIndex, forScreenID: screenID)
             }
-            appState.accessibilityService.raiseWindow(target.window)
-            appState.layoutManager.saveLayoutInfo(forSpaceID: appState.spaceID(for: screen), screenID: screenID)
+            if let raiseHandler = appState.actionRaiseWindowHandler {
+                _ = raiseHandler(target.window, false)
+            } else {
+                appState.accessibilityService.raiseWindow(target.window)
+            }
+            appState.layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
             if mode == .autoTiling {
                 appState.autoTilingService?.markWindowKnown(target.window.windowID, onScreenID: screenID)
             }
@@ -667,12 +723,13 @@ enum RaptoCommandExecutor {
         if let otherSlotNumber {
             let screen = appState.screenManager.activeScreen()
             let screenID = appState.screenManager.identifier(for: screen)
+            let currentSpaceID = appState.spaceID(for: screen)
             let mode = appState.mode(for: screen)
             guard mode == .manualAssignment || mode == .autoTiling else {
                 return .failure("Swap by slot requires Manual or Auto Tiling mode (use 'rapto move slot \(slotNumber)' in Drag to Snap).")
             }
             let screenState = appState.layoutManager.state(forScreenID: screenID)
-            guard screenState.isActive, !screenState.slots.isEmpty else {
+            guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID), !screenState.slots.isEmpty else {
                 return .failure("No active layout on \(screen.localizedName).")
             }
             let otherIndex = otherSlotNumber - 1
@@ -683,8 +740,7 @@ enum RaptoCommandExecutor {
             if targetSlotIndex == otherIndex {
                 return .success("Slot \(slotNumber) is already in place\n")
             }
-            appState.swapSlots(targetSlotIndex, otherIndex, on: screen)
-            return .success("Swapped Slot \(slotNumber) and Slot \(otherSlotNumber)\n")
+            return appState.swapSlots(targetSlotIndex, otherIndex, on: screen).controlResponse
         }
 
         let sourceMatch: (screen: NSScreen, screenID: String, slotIndex: Int, window: WindowInfo)?
@@ -699,20 +755,23 @@ enum RaptoCommandExecutor {
                 return .failure("No window for app '\(app)' is in a layout slot on the current desktop.")
             }
         } else {
-            guard let focusedApp = NSWorkspace.shared.frontmostApplication,
-                  let focusedPos = appState.accessibilityService.getFocusedWindowPosition(for: focusedApp.processIdentifier) else {
+            guard let focusedPID = appState.frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  let focusedPos = appState.focusedWindowPositionProvider?(focusedPID)
+                    ?? appState.accessibilityService.getFocusedWindowPosition(for: focusedPID) else {
                 return .failure("No active window found to swap.")
             }
             let screen = appState.screenManager.screen(at: focusedPos) ?? appState.screenManager.activeScreen()
             let screenID = appState.screenManager.identifier(for: screen)
+            let currentSpaceID = appState.spaceID(for: screen)
             let mode = appState.mode(for: screen)
             guard mode == .manualAssignment || mode == .autoTiling else {
                 return .failure("Swap by slot requires Manual or Auto Tiling mode (use 'rapto move slot \(slotNumber)' in Drag to Snap).")
             }
             let screenState = appState.layoutManager.state(forScreenID: screenID)
             guard screenState.isActive,
-                  let sourceIndex = screenState.findSlotIndex(forPID: focusedApp.processIdentifier, windowOrigin: focusedPos),
-                  let window = screenState.slots[sourceIndex].windows.first(where: { $0.ownerPID == focusedApp.processIdentifier }) else {
+                  screenState.belongsTo(spaceID: currentSpaceID),
+                  let sourceIndex = screenState.findSlotIndex(forPID: focusedPID, windowOrigin: focusedPos),
+                  let window = screenState.slots[sourceIndex].windows.first(where: { $0.ownerPID == focusedPID }) else {
                 return .failure("The active window is not in a layout slot.")
             }
             sourceMatch = (screen, screenID, sourceIndex, window)
@@ -726,25 +785,33 @@ enum RaptoCommandExecutor {
         guard mode == .manualAssignment || mode == .autoTiling else {
             return .failure("Swap by slot requires Manual or Auto Tiling mode (use 'rapto move slot \(slotNumber)' in Drag to Snap).")
         }
+        let currentSpaceID = appState.spaceID(for: source.screen)
         let screenState = appState.layoutManager.state(forScreenID: source.screenID)
-        guard screenState.isActive, screenState.slots.indices.contains(targetSlotIndex) else {
+        guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID), screenState.slots.indices.contains(targetSlotIndex) else {
             return .failure("Slot \(slotNumber) does not exist on this desktop (available: 1–\(screenState.slots.count)).")
         }
         if source.slotIndex == targetSlotIndex {
             return .success("\(source.window.ownerName) is already in Slot \(slotNumber)\n")
         }
 
-        if screenState.slots[source.slotIndex].primaryWindow?.windowID != source.window.windowID {
+        let previousPrimaryID = screenState.slots[source.slotIndex].primaryWindow?.windowID
+        if previousPrimaryID != source.window.windowID {
             appState.layoutManager.setActiveWindow(source.window.windowID, in: source.slotIndex, forScreenID: source.screenID)
         }
-        appState.swapSlots(source.slotIndex, targetSlotIndex, on: source.screen)
+        let swapResult = appState.swapSlots(source.slotIndex, targetSlotIndex, on: source.screen)
+        guard swapResult.isPerformed else {
+            if let previousPrimaryID, previousPrimaryID != source.window.windowID {
+                appState.layoutManager.setActiveWindow(previousPrimaryID, in: source.slotIndex, forScreenID: source.screenID)
+            }
+            return swapResult.controlResponse
+        }
         return .success("Swapped \(source.window.ownerName) (Slot \(source.slotIndex + 1)) with Slot \(slotNumber)\n")
     }
 
     private static func resolveVisibleWindow(matchingApp query: String, appState: AppState) -> WindowInfo? {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let activeScreenID = appState.screenManager.identifier(for: appState.screenManager.activeScreen())
-        let windows = appState.windowManager.enumerateWindows()
+        let windows = appState.activeWindowsProvider?() ?? appState.windowManager.enumerateWindows()
 
         let matches: (WindowInfo, Bool) -> Bool = { win, exact in
             let ownerLower = win.ownerName.lowercased()
@@ -764,15 +831,16 @@ enum RaptoCommandExecutor {
     }
 
     private static func resolveFocusedVisibleWindow(appState: AppState) -> (window: WindowInfo, screen: NSScreen)? {
-        let windows = appState.windowManager.enumerateWindows()
+        let windows = appState.activeWindowsProvider?() ?? appState.windowManager.enumerateWindows()
         if let frontID = appState.spaceBarController.frontmostWindowID(),
            let win = windows.first(where: { $0.windowID == frontID }) {
             return (win, appState.screenManager.screen(for: win))
         }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else { return nil }
-        if let focusedPos = appState.accessibilityService.getFocusedWindowPosition(for: focusedApp.processIdentifier) {
+        guard let focusedPID = appState.frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        if let focusedPos = appState.focusedWindowPositionProvider?(focusedPID)
+            ?? appState.accessibilityService.getFocusedWindowPosition(for: focusedPID) {
             let screen = appState.screenManager.screen(at: focusedPos) ?? appState.screenManager.activeScreen()
-            let samePID = windows.filter { $0.ownerPID == focusedApp.processIdentifier }
+            let samePID = windows.filter { $0.ownerPID == focusedPID }
             if let closest = samePID.min(by: {
                 hypot($0.frame.origin.x - focusedPos.x, $0.frame.origin.y - focusedPos.y)
                     < hypot($1.frame.origin.x - focusedPos.x, $1.frame.origin.y - focusedPos.y)
@@ -780,7 +848,7 @@ enum RaptoCommandExecutor {
                 return (closest, screen)
             }
         }
-        if let win = windows.first(where: { $0.ownerPID == focusedApp.processIdentifier }) {
+        if let win = windows.first(where: { $0.ownerPID == focusedPID }) {
             return (win, appState.screenManager.screen(for: win))
         }
         return nil
@@ -793,7 +861,7 @@ enum RaptoCommandExecutor {
         for screen in orderedScreensActiveFirst(appState: appState) {
             let screenID = appState.screenManager.identifier(for: screen)
             let state = appState.layoutManager.state(forScreenID: screenID)
-            guard state.isActive else { continue }
+            guard state.isActive, state.belongsTo(spaceID: appState.spaceID(for: screen)) else { continue }
             for (slotIndex, slot) in state.slots.enumerated() {
                 if let win = slot.windows.first(where: { $0.windowID == windowID }) {
                     return (screen, screenID, slotIndex, win)
@@ -813,7 +881,7 @@ enum RaptoCommandExecutor {
             for screen in screens {
                 let screenID = appState.screenManager.identifier(for: screen)
                 let state = appState.layoutManager.state(forScreenID: screenID)
-                guard state.isActive else { continue }
+                guard state.isActive, state.belongsTo(spaceID: appState.spaceID(for: screen)) else { continue }
                 for (slotIndex, slot) in state.slots.enumerated() {
                     for win in slot.windows {
                         let ownerLower = win.ownerName.lowercased()
@@ -860,6 +928,9 @@ enum RaptoCommandExecutor {
         guard let template = resolveLayout(query: query, appState: appState) else {
             return .failure("Layout '\(query)' was not found. Run 'rapto layouts' to see available layouts.")
         }
+        guard template.hasValidZones else {
+            return .failure("Layout '\(template.name)' has no valid zones.")
+        }
         let screen = appState.screenManager.activeScreen()
         switch appState.mode(for: screen) {
         case .manualAssignment:
@@ -876,6 +947,9 @@ enum RaptoCommandExecutor {
     private static func executeOpenWorkspace(query: String, appState: AppState) -> RaptoControlResponse {
         guard let workspace = resolveWorkspace(query: query, appState: appState) else {
             return .failure("Workspace '\(query)' was not found. Run 'rapto workspaces' to list saved workspaces.")
+        }
+        guard !workspace.screens.isEmpty else {
+            return .failure("Workspace '\(workspace.name)' has no saved screens.")
         }
         DispatchQueue.main.async {
             appState.requestOpenWorkspace(workspace)

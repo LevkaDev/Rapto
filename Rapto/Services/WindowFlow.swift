@@ -496,25 +496,39 @@ final class WindowFlowController {
         }
     }
 
-    func toggle(onDisplayID preferredDisplayID: String? = nil) {
+    @discardableResult
+    func toggle(onDisplayID preferredDisplayID: String? = nil) -> RaptoActionResult {
         if let stripView {
             stripView.cancel()
-            return
+            return .performed("Closed Window Flow")
         }
-        guard !spaceBar.isPaused else { return }
-        guard !isOpening else { return }
+        guard !spaceBar.isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        guard !isOpening else {
+            return .failed("Window Flow is already opening.")
+        }
+        let rawEntries = spaceBar.switcherWindows()
+        guard !rawEntries.isEmpty else {
+            return .failed("No open windows to show in Window Flow.")
+        }
+        if let preferredDisplayID, !preferredDisplayID.isEmpty,
+           !rawEntries.contains(where: { $0.displayID == preferredDisplayID }) {
+            return .failed("No open windows on the selected display.")
+        }
         isOpening = true
         openGeneration &+= 1
         let generation = openGeneration
         openingTask?.cancel()
         openingTask = Task { [weak self] in
             guard let self else { return }
-            await self.open(preferredDisplayID: preferredDisplayID, generation: generation)
+            await self.open(preferredDisplayID: preferredDisplayID, generation: generation, prefetchedEntries: rawEntries)
             if self.openGeneration == generation {
                 self.isOpening = false
                 self.openingTask = nil
             }
         }
+        return .performed("Opened Window Flow")
     }
 
     func dismissIfOpen() {
@@ -527,10 +541,14 @@ final class WindowFlowController {
         }
     }
 
-    private func open(preferredDisplayID: String? = nil, generation: UInt64) async {
+    private func open(
+        preferredDisplayID: String? = nil,
+        generation: UInt64,
+        prefetchedEntries: [WindowSwitcherEntry]? = nil
+    ) async {
         guard !Task.isCancelled, !spaceBar.isPaused, openGeneration == generation else { return }
         let started = Date()
-        let rawEntries = spaceBar.switcherWindows()
+        let rawEntries = prefetchedEntries ?? spaceBar.switcherWindows()
         guard !rawEntries.isEmpty else { return }
         let bounds = Self.windowBounds()
         let entries = rawEntries.filter { entry in
