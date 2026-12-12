@@ -13,9 +13,23 @@ import os.log
 private let logger = Logger(subsystem: "app.rapto.mac", category: "AccessibilityService")
 
 class AccessibilityService {
-    
-    init(configureSystemTimeout: Bool = true) {
-        guard configureSystemTimeout else { return }
+
+    /// Blocks live Accessibility window mutations while running under XCTest so unit tests
+    /// can never move, resize, raise, minimize, or close windows on the user's desktop.
+    nonisolated static func allowsWindowControl(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        environment["XCTestConfigurationFilePath"] == nil
+    }
+
+    let allowsWindowControl: Bool
+
+    init(
+        configureSystemTimeout: Bool = true,
+        allowsWindowControl: Bool = AccessibilityService.allowsWindowControl()
+    ) {
+        self.allowsWindowControl = allowsWindowControl
+        guard configureSystemTimeout, allowsWindowControl else { return }
         // AX calls run on the main thread; the system default of 6 s per call lets one hung app freeze Rapto.
         // One second still leaves room for apps that are busy for a moment
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(AppResponsiveness.messagingTimeout))
@@ -61,6 +75,7 @@ class AccessibilityService {
     /// Request accessibility permissions by prompting the user
     /// This will open System Preferences if permissions are not granted
     func requestPermission() {
+        guard allowsWindowControl else { return }
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
     }
@@ -451,6 +466,7 @@ class AccessibilityService {
     
     @discardableResult
     func setWindowPosition(_ window: WindowInfo, position: CGPoint, file: String = #file, line: Int = #line, function: String = #function) -> Bool {
+        guard allowsWindowControl else { return false }
         let caller = "\((file as NSString).lastPathComponent):\(line) \(function)"
         debugLog("AccessibilityService", " setWindowPosition '\(window.title)' to (\(position.x), \(position.y)) [caller: \(caller)]")
         
@@ -472,6 +488,7 @@ class AccessibilityService {
     
     @discardableResult
     func setWindowSize(_ window: WindowInfo, size: CGSize) -> Bool {
+        guard allowsWindowControl else { return false }
         logger.info("Setting size for '\(window.title, privacy: .public)' to (\(size.width) x \(size.height))")
         
         guard let axWindow = getAXWindow(for: window) else {
@@ -493,6 +510,7 @@ class AccessibilityService {
     /// Set both position and size of a window atomically (single AXWindow lookup)
     /// This avoids race conditions where position change invalidates the lookup for size.
     func setWindowPositionAndSize(_ window: WindowInfo, position: CGPoint, size: CGSize) -> (position: Bool, size: Bool) {
+        guard allowsWindowControl else { return (false, false) }
         if TourSandboxWindows.contains(window.windowID) {
             let ok = MainActor.assumeIsolated {
                 TourSandboxWindows.shared.setCGFrame(CGRect(origin: position, size: size), for: window.windowID)
@@ -614,6 +632,7 @@ class AccessibilityService {
         _ targets: [BatchFrameTarget],
         onWillMove: (() -> Void)? = nil
     ) -> [CGWindowID: Bool] {
+        guard allowsWindowControl else { return [:] }
         guard !targets.isEmpty else { return [:] }
 
         var results: [CGWindowID: Bool] = [:]
@@ -749,6 +768,7 @@ class AccessibilityService {
     ///   - windowID: Optional CGWindowID for precise verification (critical for same-title windows)
     @discardableResult
     func setWindowFrame(axWindow: AXUIElement, frame: CGRect, windowTitle: String = "", windowID: CGWindowID? = nil) -> Bool {
+        guard allowsWindowControl else { return false }
         let expected = windowID.map { expectedFrame(frame, windowID: $0) } ?? frame
         // Setting a frame the window already has still makes some apps redraw, which shows as a flicker
         if let current = axFrame(of: axWindow),
@@ -855,6 +875,7 @@ class AccessibilityService {
     
     @discardableResult
     func raiseWindow(axWindow: AXUIElement) -> Bool {
+        guard allowsWindowControl else { return false }
         let result = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
         let success = result == .success
         if success {
@@ -869,6 +890,7 @@ class AccessibilityService {
     /// to save changes first.
     @discardableResult
     func closeWindow(_ window: WindowInfo) -> Bool {
+        guard allowsWindowControl else { return false }
         guard let axWindow = getAXWindow(for: window) else { return false }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axWindow, kAXCloseButtonAttribute as CFString, &value) == .success,
@@ -880,6 +902,7 @@ class AccessibilityService {
     /// Moves and resizes a window, looking its AXWindow up once for both
     @discardableResult
     func setWindowFrame(_ window: WindowInfo, frame: CGRect) -> Bool {
+        guard allowsWindowControl else { return false }
         if TourSandboxWindows.contains(window.windowID) {
             return MainActor.assumeIsolated {
                 TourSandboxWindows.shared.setCGFrame(frame, for: window.windowID)
@@ -1041,6 +1064,7 @@ class AccessibilityService {
     
     @discardableResult
     func minimizeWindow(_ window: WindowInfo) -> Bool {
+        guard allowsWindowControl else { return false }
         logger.info("Minimizing window '\(window.title, privacy: .public)'")
         
         guard let axWindow = getAXWindow(for: window) else {
@@ -1103,6 +1127,7 @@ class AccessibilityService {
     /// Raise a window to the front and activate its application
     @discardableResult
     func raiseWindow(_ window: WindowInfo) -> Bool {
+        guard allowsWindowControl else { return false }
         if TourSandboxWindows.contains(window.windowID) {
             return MainActor.assumeIsolated {
                 TourSandboxWindows.shared.raise(windowID: window.windowID)
@@ -1141,6 +1166,7 @@ class AccessibilityService {
     ///   - skipCount: Number of matching windows to skip (0 = first match, 1 = second match, etc.)
     @discardableResult
     func raiseNonFrontmostWindowAtPosition(_ window: WindowInfo, skipCount: Int = 1) -> Bool {
+        guard allowsWindowControl else { return false }
         debugLog("AccessibilityService", "raiseNonFrontmostWindowAtPosition: target windowID=\(window.windowID), title='\(window.title)', skipCount=\(skipCount)")
         
         guard AppResponsiveness.isResponding(window.ownerPID) else { return false }
@@ -1244,6 +1270,7 @@ class AccessibilityService {
     /// This method finds the target window's position in z-order and uses the correct skipCount
     @discardableResult
     func raiseWindowByZOrder(_ window: WindowInfo) -> Bool {
+        guard allowsWindowControl else { return false }
         if TourSandboxWindows.contains(window.windowID) {
             return MainActor.assumeIsolated {
                 TourSandboxWindows.shared.raise(windowID: window.windowID)
