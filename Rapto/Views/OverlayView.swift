@@ -12,7 +12,8 @@ struct OverlayView: View {
     @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     
-    @State private var customTemplateName: String = ""
+    @State private var zoneEditor = ZoneEditorState()
+    @State private var layoutSaveFailed = false
     @FocusState private var isLayoutNameFocused: Bool
     @State private var highlightMissingLayoutName: Bool = false
     @State private var isShowingCustomDraft: Bool = true
@@ -211,6 +212,7 @@ struct OverlayView: View {
                     screenSize: CGSize(width: visibleFrame.width, height: visibleFrame.height),
                     zones: $appState.tempZones,
                     isShowingDraft: $isShowingCustomDraft,
+                    editor: $zoneEditor,
                     allowsSplitting: true,
                     onZoneCreated: { zone in
                         appState.addTempZone(zone)
@@ -232,10 +234,18 @@ struct OverlayView: View {
                 )
                 
                 VStack {
-                    customGridToolbar
+                    customGridToolbar(editorSize: visibleFrame.size)
                         .padding(.horizontal, 40)
                         .padding(.top, offsetY + 20)
-                    
+
+                    if layoutSaveFailed {
+                        Label("Couldn’t save the layout. Your changes are still here. Try saving again.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                    }
+
                     Spacer()
                     
                     customGridInstructions
@@ -243,6 +253,7 @@ struct OverlayView: View {
                 }
             }
         }
+        .onDisappear { layoutSaveFailed = false }
     }
     
     private var customGridInstructions: some View {
@@ -329,7 +340,7 @@ struct OverlayView: View {
     private var customGridSaveRequirement: CustomLayoutSaveRequirement {
         CustomLayoutSaveRequirement.evaluate(
             zoneCount: appState.tempZones.count,
-            layoutName: customTemplateName
+            layoutName: appState.customTemplateName
         )
     }
 
@@ -341,7 +352,7 @@ struct OverlayView: View {
         isLayoutNameFocused = true
     }
 
-    private var customGridToolbar: some View {
+    private func customGridToolbar(editorSize: CGSize) -> some View {
         let saveReq = customGridSaveRequirement
         let isSaveReady: Bool = {
             if case .ready = saveReq { return true }
@@ -354,12 +365,12 @@ struct OverlayView: View {
                     .font(.system(size: 18, weight: .medium))
                     .foregroundColor(Color(hue: 0.58, saturation: 0.7, brightness: 0.95))
                 
-                TextField("Layout name...", text: $customTemplateName)
+                TextField("Layout name...", text: $appState.customTemplateName)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15, weight: .medium))
                     .foregroundColor(.white)
                     .focused($isLayoutNameFocused)
-                    .onChange(of: customTemplateName) { _, newValue in
+                    .onChange(of: appState.customTemplateName) { _, newValue in
                         if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             highlightMissingLayoutName = false
                         }
@@ -451,8 +462,8 @@ struct OverlayView: View {
                         let count = appState.populateTempZonesFromOpenWindows(on: NSScreen.main)
                         if count > 0 {
                             isShowingCustomDraft = false
-                            if customTemplateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                customTemplateName = appState.newLayoutFromWindowsName()
+                            if appState.customTemplateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                appState.customTemplateName = appState.newLayoutFromWindowsName()
                                 highlightMissingLayoutName = false
                             }
                         }
@@ -542,7 +553,6 @@ struct OverlayView: View {
                 
                 Button(action: {
                     highlightMissingLayoutName = false
-                    customTemplateName = ""
                     isShowingCustomDraft = true
                     appState.cancelCustomGridCreation()
                 }) {
@@ -569,10 +579,13 @@ struct OverlayView: View {
                     case .needsName:
                         focusLayoutNameField()
                     case .ready(let trimmedName):
+                        let edited = zoneEditor.editedZone(in: appState.tempZones, size: editorSize)
+                        guard appState.saveCustomTemplate(name: trimmedName, editedZone: edited) else {
+                            layoutSaveFailed = true
+                            return
+                        }
                         highlightMissingLayoutName = false
                         isShowingCustomDraft = true
-                        appState.saveCustomTemplate(name: trimmedName)
-                        customTemplateName = ""
                     }
                 }) {
                     HStack(spacing: 6) {
@@ -780,6 +793,7 @@ struct OverlayView: View {
                     screenSize: CGSize(width: visibleFrame.width, height: visibleFrame.height),
                     zones: $appState.tempZones,
                     isShowingDraft: $isShowingFocusDraft,
+                    editor: $zoneEditor,
                     allowsSplitting: false,
                     onZoneCreated: { zone in
                         // Only allow one zone for focus mode
@@ -803,7 +817,7 @@ struct OverlayView: View {
                 )
                 
                 VStack {
-                    focusZoneToolbar
+                    focusZoneToolbar(editorSize: visibleFrame.size)
                         .padding(.horizontal, 40)
                         .padding(.top, offsetY + 20)
                     
@@ -884,7 +898,7 @@ struct OverlayView: View {
         )
     }
     
-    private var focusZoneToolbar: some View {
+    private func focusZoneToolbar(editorSize: CGSize) -> some View {
         HStack(spacing: 20) {
             HStack(spacing: 12) {
                 Image(systemName: "eye.fill")
@@ -951,7 +965,8 @@ struct OverlayView: View {
                 .buttonStyle(.plain)
                 
                 Button(action: {
-                    appState.saveFocusZoneFromTemp()
+                    let edited = zoneEditor.editedZone(in: appState.tempZones, size: editorSize)
+                    appState.saveFocusZoneFromTemp(editedZone: edited)
                 }) {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark")

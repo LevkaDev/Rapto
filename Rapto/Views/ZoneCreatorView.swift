@@ -376,6 +376,22 @@ nonisolated enum ZoneEditorGeometry {
     }
 }
 
+/// Shared by the canvas and its toolbar so Save sees the frame before the checkmark is clicked.
+struct ZoneEditorState {
+    var editingZoneID: UUID?
+    var frame = CGRect(x: 100, y: 100, width: 300, height: 200)
+
+    func editedZone(in zones: [Zone], size: CGSize) -> Zone? {
+        guard let editingZoneID, let zone = zones.first(where: { $0.id == editingZoneID }),
+              size.width > 0, size.height > 0 else { return nil }
+        return Zone(
+            id: zone.id,
+            relativeFrame: ZoneCreatorView.relativeFrame(from: frame, in: size),
+            fillOrder: zone.fillOrder
+        )
+    }
+}
+
 struct ZoneCreatorView: View {
     /// Screen size (width x height) to calculate relative frames
     /// This should be the visible screen area size, NOT including origin
@@ -386,6 +402,7 @@ struct ZoneCreatorView: View {
 
     /// Whether a new draft zone is currently active on the canvas
     @Binding var isShowingDraft: Bool
+    @Binding var editor: ZoneEditorState
 
     /// False in single-zone editors (such as Focus Mode zone selection)
     var allowsSplitting: Bool = true
@@ -398,11 +415,6 @@ struct ZoneCreatorView: View {
 
     var onZoneSplit: ((Zone, Zone, Zone) -> Void)? = nil
     
-    @State private var currentZoneFrame: CGRect = CGRect(x: 100, y: 100, width: 300, height: 200)
-
-    /// Zone being resized again. Nil while drawing a new zone or idle.
-    @State private var editingZoneID: UUID?
-
     /// Frame of the draft zone, kept while an earlier zone is being edited
     @State private var draftFrame: CGRect?
 
@@ -437,11 +449,11 @@ struct ZoneCreatorView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture(coordinateSpace: .local) { location in
-                        if editingZoneID != nil {
+                        if editor.editingZoneID != nil {
                             finishEditing(in: normalizationSize)
                         } else if !isShowingDraft && (allowsSplitting || zones.isEmpty) {
                             withAnimation(editAnimation) {
-                                currentZoneFrame = ZoneEditorGeometry.draftFrame(
+                                editor.frame = ZoneEditorGeometry.draftFrame(
                                     centeredAt: location,
                                     in: normalizationSize
                                 )
@@ -453,7 +465,7 @@ struct ZoneCreatorView: View {
                 
                 // Display existing zones. The one being resized is the live window below.
                 ForEach(Array(zones.enumerated()), id: \.element.id) { index, zone in
-                    if zone.id != editingZoneID {
+                    if zone.id != editor.editingZoneID {
                         let absoluteFrame = absoluteFrame(for: zone.relativeFrame, in: normalizationSize)
                         ExistingZoneView(frame: absoluteFrame, index: index, totalZones: zones.count)
                             .onTapGesture(count: 2) {
@@ -469,26 +481,26 @@ struct ZoneCreatorView: View {
                     }
                 }
                 
-                if editingZoneID != nil || isShowingDraft {
+                if editor.editingZoneID != nil || isShowingDraft {
                     let otherFrames = zones
-                        .filter { $0.id != editingZoneID }
+                        .filter { $0.id != editor.editingZoneID }
                         .map { absoluteFrame(for: $0.relativeFrame, in: normalizationSize) }
 
                     ResizableZoneWindow(
-                        frame: $currentZoneFrame,
+                        frame: $editor.frame,
                         minSize: minSize,
                         containerSize: normalizationSize,
                         otherZoneFrames: otherFrames,
                         activeGuides: $activeSnapGuides,
-                        isEditing: editingZoneID != nil,
+                        isEditing: editor.editingZoneID != nil,
                         zoneNumber: editingZoneNumber,
                         showsFirstZonePrompt: zones.isEmpty,
                         onConfirm: {
-                            if editingZoneID != nil {
+                            if editor.editingZoneID != nil {
                                 finishEditing(in: normalizationSize)
                             } else {
                                 withAnimation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.4, dampingFraction: 0.75)) {
-                                    createZone(from: currentZoneFrame, in: normalizationSize)
+                                    createZone(from: editor.frame, in: normalizationSize)
                                     isShowingDraft = false
                                 }
                             }
@@ -498,10 +510,10 @@ struct ZoneCreatorView: View {
                                 splitCurrentZone(along: axis, in: normalizationSize)
                             }
                         } : nil,
-                        onDelete: editingZoneID == nil ? nil : {
+                        onDelete: editor.editingZoneID == nil ? nil : {
                             deleteEditingZone()
                         },
-                        onDismissDraft: (editingZoneID == nil && !zones.isEmpty) ? {
+                        onDismissDraft: (editor.editingZoneID == nil && !zones.isEmpty) ? {
                             withAnimation(editAnimation) {
                                 isShowingDraft = false
                             }
@@ -515,17 +527,27 @@ struct ZoneCreatorView: View {
                 }
             }
             .onAppear {
-                currentZoneFrame = ZoneEditorGeometry.defaultDraftFrame(
+                editor.frame = ZoneEditorGeometry.defaultDraftFrame(
                     in: normalizationSize,
                     existingFrames: existingFrames
                 )
                 isShowingDraft = zones.isEmpty
             }
-            .onChange(of: zones.isEmpty) { _, isEmpty in
-                if isEmpty {
-                    editingZoneID = nil
+            .onDisappear {
+                pendingEdit?.cancel()
+                pendingEdit = nil
+                // A Space change can hide the overlay without cancelling its in-memory draft.
+                commitEditing(in: normalizationSize)
+                editor.editingZoneID = nil
+            }
+            .onChange(of: zones.map(\.id)) { _, ids in
+                if let id = editor.editingZoneID, !ids.contains(id) {
+                    editor.editingZoneID = nil
                     draftFrame = nil
-                    currentZoneFrame = ZoneEditorGeometry.defaultDraftFrame(
+                }
+                if ids.isEmpty {
+                    draftFrame = nil
+                    editor.frame = ZoneEditorGeometry.defaultDraftFrame(
                         in: normalizationSize,
                         existingFrames: []
                     )
@@ -538,13 +560,13 @@ struct ZoneCreatorView: View {
                     didPositionDraftFromTap = false
                     return
                 }
-                if editingZoneID != nil {
+                if editor.editingZoneID != nil {
                     commitEditing(in: normalizationSize)
-                    editingZoneID = nil
+                    editor.editingZoneID = nil
                     draftFrame = nil
                 }
                 let latestFrames = zones.map { absoluteFrame(for: $0.relativeFrame, in: normalizationSize) }
-                currentZoneFrame = ZoneEditorGeometry.defaultDraftFrame(
+                editor.frame = ZoneEditorGeometry.defaultDraftFrame(
                     in: normalizationSize,
                     existingFrames: latestFrames
                 )
@@ -556,7 +578,7 @@ struct ZoneCreatorView: View {
     
     /// Number of the zone being resized, matching the badge on placed zones
     private var editingZoneNumber: Int? {
-        guard let id = editingZoneID,
+        guard let id = editor.editingZoneID,
               let index = zones.firstIndex(where: { $0.id == id }) else { return nil }
         return index + 1
     }
@@ -575,28 +597,23 @@ struct ZoneCreatorView: View {
     /// Any open draft zone is remembered and comes back on confirm.
     private func beginEditing(_ zone: Zone, in size: CGSize) {
         guard zones.contains(where: { $0.id == zone.id }) else { return }
-        guard zone.id != editingZoneID else { return }
-        if editingZoneID != nil {
+        guard zone.id != editor.editingZoneID else { return }
+        if editor.editingZoneID != nil {
             commitEditing(in: size)
         } else {
-            draftFrame = isShowingDraft ? currentZoneFrame : nil
+            draftFrame = isShowingDraft ? editor.frame : nil
         }
         withAnimation(editAnimation) {
-            editingZoneID = zone.id
-            currentZoneFrame = absoluteFrame(for: zone.relativeFrame, in: size)
+            editor.editingZoneID = zone.id
+            editor.frame = absoluteFrame(for: zone.relativeFrame, in: size)
         }
     }
 
     /// Write the live frame back onto the zone being resized
     private func commitEditing(in size: CGSize) {
-        guard let id = editingZoneID,
-              let zone = zones.first(where: { $0.id == id }) else { return }
-        let updated = Zone(
-            id: zone.id,
-            relativeFrame: relativeFrame(from: currentZoneFrame, in: size),
-            fillOrder: zone.fillOrder
-        )
-        onZoneUpdated(updated)
+        if let edited = editor.editedZone(in: zones, size: size) {
+            onZoneUpdated(edited)
+        }
     }
 
     /// Keep the resized zone and restore any draft that was open before editing
@@ -604,9 +621,9 @@ struct ZoneCreatorView: View {
         commitEditing(in: size)
         let savedDraft = draftFrame
         withAnimation(editAnimation) {
-            editingZoneID = nil
+            editor.editingZoneID = nil
             if let savedDraft {
-                currentZoneFrame = savedDraft
+                editor.frame = savedDraft
             } else {
                 isShowingDraft = false
             }
@@ -616,13 +633,13 @@ struct ZoneCreatorView: View {
 
     /// Remove the zone being resized and restore any draft that was open before editing
     private func deleteEditingZone() {
-        guard let id = editingZoneID,
+        guard let id = editor.editingZoneID,
               let zone = zones.first(where: { $0.id == id }) else { return }
         let savedDraft = draftFrame
         withAnimation(editAnimation) {
-            editingZoneID = nil
+            editor.editingZoneID = nil
             if let savedDraft {
-                currentZoneFrame = savedDraft
+                editor.frame = savedDraft
             } else {
                 isShowingDraft = false
             }
@@ -643,9 +660,9 @@ struct ZoneCreatorView: View {
     /// Splits either the zone being edited into two placed halves, or the draft zone into a placed
     /// first half and a live draft occupying the second half.
     private func splitCurrentZone(along axis: ZoneSplitAxis, in size: CGSize) {
-        if let id = editingZoneID,
+        if let id = editor.editingZoneID,
            let zone = zones.first(where: { $0.id == id }) {
-            guard let split = ZoneEditorGeometry.split(currentZoneFrame, axis: axis, minSize: minSize) else { return }
+            guard let split = ZoneEditorGeometry.split(editor.frame, axis: axis, minSize: minSize) else { return }
             let first = Zone(
                 id: zone.id,
                 relativeFrame: relativeFrame(from: split.first, in: size),
@@ -662,16 +679,16 @@ struct ZoneCreatorView: View {
                 onZoneCreated(second)
             }
             let savedDraft = draftFrame
-            editingZoneID = nil
+            editor.editingZoneID = nil
             if let savedDraft {
-                currentZoneFrame = savedDraft
+                editor.frame = savedDraft
             } else {
                 isShowingDraft = false
             }
             draftFrame = nil
         } else {
             guard let split = ZoneEditorGeometry.splitDraft(
-                currentFrame: currentZoneFrame,
+                currentFrame: editor.frame,
                 axis: axis,
                 minSize: minSize
             ) else { return }
@@ -680,7 +697,7 @@ struct ZoneCreatorView: View {
                 fillOrder: zones.count
             )
             onZoneCreated(first)
-            currentZoneFrame = split.nextDraft
+            editor.frame = split.nextDraft
         }
     }
 
@@ -1570,6 +1587,7 @@ struct ZoneCreatorView_Previews: PreviewProvider {
     struct PreviewWrapper: View {
         @State private var zones: [Zone] = []
         @State private var isShowingDraft = true
+        @State private var editor = ZoneEditorState()
         
         var body: some View {
             ZStack {
@@ -1586,6 +1604,7 @@ struct ZoneCreatorView_Previews: PreviewProvider {
                     screenSize: CGSize(width: 800, height: 600),
                     zones: $zones,
                     isShowingDraft: $isShowingDraft,
+                    editor: $editor,
                     onZoneCreated: { zone in
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.75)) {
                             zones.append(zone)

@@ -37,6 +37,8 @@
 - Multi-display shortcuts for moving windows between screens now update automatically when you connect or disconnect a display, without having to reapply your shortcut preset.
 - Turning Window Grouping or Auto-group Same App on or off in Settings now takes effect immediately on active Manual layouts without restarting or reapplying the layout.
 - Your single-display Snap Back preference is now saved across restarts, included in settings export and import, and automatically restored when you disconnect an external display.
+- Saving a custom layout or Focus Mode zone now keeps your latest changes, even if you haven’t clicked the checkmark.
+- If Rapto can’t save a custom layout, the editor stays open so you can try again without losing your work.
 
 ---
 

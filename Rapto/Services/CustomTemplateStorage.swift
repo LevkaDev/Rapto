@@ -26,6 +26,10 @@ class CustomTemplateStorage {
         createStorageDirectoryIfNeeded()
     }
     
+    init(storageDirectory: URL) {
+        self.storageDirectory = storageDirectory
+    }
+
     // MARK: - Public Methods
     
     /// Templates that fail to decode are skipped. When any are, or the file can't be read at all,
@@ -57,34 +61,13 @@ class CustomTemplateStorage {
         }
     }
     
-    func saveTemplates(_ templates: [GridTemplate]) {
-        let fileURL = storageDirectory.appendingPathComponent(templatesFileName)
-        
-        do {
-            let data = try JSONEncoder().encode(templates)
-            try data.write(to: fileURL, options: .atomic)
-            logger.info("Saved \(templates.count) custom templates")
-        } catch {
-            logger.error("Failed to save custom templates: \(error.localizedDescription)")
-        }
+    func saveTemplates(_ templates: [GridTemplate]) throws {
+        let data = try JSONEncoder().encode(templates)
+        try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        try data.write(to: storageDirectory.appendingPathComponent(templatesFileName), options: .atomic)
+        logger.info("Saved \(templates.count) custom templates")
     }
-    
-    /// Saves and returns the updated list
-    func addTemplate(_ template: GridTemplate, to existingTemplates: [GridTemplate]) -> [GridTemplate] {
-        var templates = existingTemplates
-        templates.append(template)
-        saveTemplates(templates)
-        return templates
-    }
-    
-    /// Saves and returns the updated list
-    func deleteTemplate(withID templateID: UUID, from existingTemplates: [GridTemplate]) -> [GridTemplate] {
-        var templates = existingTemplates
-        templates.removeAll { $0.id == templateID }
-        saveTemplates(templates)
-        return templates
-    }
-    
+
     // MARK: - Private Methods
     
     /// Templates used to live in a folder named after the app's old name
