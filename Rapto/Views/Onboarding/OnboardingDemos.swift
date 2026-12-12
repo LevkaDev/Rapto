@@ -269,12 +269,21 @@ struct PermissionDemo: View {
 
 /// The Desktop & Dock sections with the user's own switches
 struct MacTilingDemo: View {
+    let options: [MacOSTiling.Option]
     let enabled: [MacOSTiling.Option]
+
+    init(
+        options: [MacOSTiling.Option] = MacOSTiling.Option.allCases,
+        enabled: [MacOSTiling.Option]
+    ) {
+        self.options = options
+        self.enabled = enabled
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ForEach(MacOSTiling.sections(of: MacOSTiling.Option.allCases), id: \.self) { section in
-                group(section, options: MacOSTiling.Option.allCases.filter { $0.section == section })
+            ForEach(MacOSTiling.sections(of: options), id: \.self) { section in
+                group(section, options: options.filter { $0.section == section })
             }
         }
         .frame(maxWidth: 420)

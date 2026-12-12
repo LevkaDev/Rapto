@@ -97,7 +97,16 @@ extension AppState {
 
         if preArrangeWindowFrames.isEmpty {
             preArrangeScreenID = screenID
-            preArrangeScreenMode = self.mode(for: screen)
+            let priorMode = self.mode(for: screen)
+            preArrangeScreenMode = priorMode
+            switch priorMode {
+            case .autoTiling:
+                preArrangeHadActiveService = autoTilingService?.isActive(forScreenID: screenID) == true
+            case .manualAssignment:
+                preArrangeHadActiveService = layoutManager.state(forScreenID: screenID).isActive
+            case .dragSnap, .none:
+                preArrangeHadActiveService = false
+            }
             for window in windows {
                 preArrangeWindowFrames[window.windowID] = window.frame
             }
@@ -144,28 +153,35 @@ extension AppState {
         let saved = preArrangeWindowFrames
         let savedScreenID = preArrangeScreenID
         let savedMode = preArrangeScreenMode
+        let hadActiveService = preArrangeHadActiveService
         clearFirstRunArrangeUndo()
 
         if let savedScreenID, let screen = screenManager.screen(for: savedScreenID) {
             if let savedMode, savedMode != self.mode(for: screen) {
                 setMode(savedMode, for: screen)
             }
-            switch self.mode(for: screen) {
-            case .autoTiling:
-                autoTilingService?.stop(forScreenID: savedScreenID)
-            case .manualAssignment:
-                snapBackService?.stop(forScreenID: savedScreenID)
-                layoutManager.clearLayout(forScreenID: savedScreenID)
-                groupIndicatorManager?.updateIndicators()
-            case .dragSnap, .none:
-                break
+            // Only disarm Auto Tiling / Manual when onboarding activated them temporarily;
+            // keep an already-active user mode/layout intact when re-running onboarding.
+            if !hadActiveService {
+                switch self.mode(for: screen) {
+                case .autoTiling:
+                    autoTilingService?.stop(forScreenID: savedScreenID)
+                case .manualAssignment:
+                    snapBackService?.stop(forScreenID: savedScreenID)
+                    layoutManager.clearLayout(forScreenID: savedScreenID)
+                    groupIndicatorManager?.updateIndicators()
+                case .dragSnap, .none:
+                    break
+                }
             }
         }
 
-        let current = windowManager.enumerateWindows()
-        for (windowID, frame) in saved {
-            guard let window = current.first(where: { $0.windowID == windowID }) else { continue }
-            _ = accessibilityService.setWindowFrame(window, frame: frame)
+        if !hadActiveService || savedMode == .some(.none) || savedMode == .some(.dragSnap) {
+            let current = windowManager.enumerateWindows()
+            for (windowID, frame) in saved {
+                guard let window = current.first(where: { $0.windowID == windowID }) else { continue }
+                _ = accessibilityService.setWindowFrame(window, frame: frame)
+            }
         }
         keepOnboardingInFrontIfVisible()
     }
@@ -174,6 +190,7 @@ extension AppState {
         preArrangeWindowFrames.removeAll()
         preArrangeScreenID = nil
         preArrangeScreenMode = nil
+        preArrangeHadActiveService = false
         hasUndoableFirstArrange = false
     }
 

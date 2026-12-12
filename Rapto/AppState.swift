@@ -645,6 +645,7 @@ class AppState: ObservableObject {
     var preArrangeWindowFrames: [CGWindowID: CGRect] = [:]
     var preArrangeScreenID: String?
     var preArrangeScreenMode: TilingMode?
+    var preArrangeHadActiveService: Bool = false
     @Published var hasUndoableFirstArrange: Bool = false
     
     var hasCompletedOnboarding: Bool {
