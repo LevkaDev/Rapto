@@ -32,6 +32,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Restore the imported Manual layout per desktop and display. Reuse local window positions only for matching layout IDs, including legacy snapshots, and keep named arrangements for explicit layout switches.
 - Isolate custom layouts and pre-import backups by build, use temporary storage for tests, and reserve migration from GridSnap for the release build.
 - Use window IDs in macOS unified logs and omit lists of Accessibility window titles. Optional file logging is unchanged.
+- Correct the AppleScript `apply layout` description for Drag to Snap. Holding Option while dragging lets a window move freely.
 
 ## [6.9] - 2026-12-11
 
