@@ -90,18 +90,18 @@ struct PauseEnforcementTests {
     // MARK: - 2. CLI, URL & GUI Import Enforcement
 
     @Test("CLI and rapto:// URLs block mutations while paused and allow inspection and resume")
-    func cliAndURLCommandsBlockedWhilePausedAndInspectResumeAllowed() {
+    func cliAndURLCommandsBlockedWhilePausedAndInspectResumeAllowed() async {
         let appState = AppState(startServices: false)
         appState.spaceBarController.switcherWindowsProvider = { [] }
         appState.isPaused = true
 
-        let statusResp = RaptoCommandExecutor.handleCLI(arguments: ["status", "--json"], appState: appState)
+        let statusResp = await RaptoCommandExecutor.handleCLI(arguments: ["status", "--json"], appState: appState)
         #expect(statusResp.ok)
         #expect(statusResp.exitCode == 0)
         #expect(statusResp.stdout.contains("\"paused\" : true"))
 
         for readOnlyArgs in [["version"], ["help"], ["layouts"], ["workspaces"], ["windows"], ["slots"]] {
-            let response = RaptoCommandExecutor.handleCLI(arguments: readOnlyArgs, appState: appState)
+            let response = await RaptoCommandExecutor.handleCLI(arguments: readOnlyArgs, appState: appState)
             #expect(response.ok, "Expected '\(readOnlyArgs.joined(separator: " "))' to succeed while paused")
         }
 
@@ -125,7 +125,7 @@ struct PauseEnforcementTests {
             ["config", "import", "/tmp/does-not-exist.json"]
         ]
         for args in blockedCLI {
-            let response = RaptoCommandExecutor.handleCLI(arguments: args, appState: appState)
+            let response = await RaptoCommandExecutor.handleCLI(arguments: args, appState: appState)
             #expect(!response.ok, "Expected '\(args.joined(separator: " "))' to fail while paused")
             #expect(response.exitCode == 1)
             #expect(response.stderr.contains(RaptoCommandExecutor.pausedErrorMessage))
@@ -148,11 +148,11 @@ struct PauseEnforcementTests {
         #expect(RaptoCommandExecutor.handleURL(URL(string: "rapto://resume")!, appState: appState))
         #expect(!appState.isPaused)
 
-        let pauseResp = RaptoCommandExecutor.handleCLI(arguments: ["pause"], appState: appState)
+        let pauseResp = await RaptoCommandExecutor.handleCLI(arguments: ["pause"], appState: appState)
         #expect(pauseResp.ok)
         #expect(appState.isPaused)
 
-        let toggleResp = RaptoCommandExecutor.handleCLI(arguments: ["pause", "--toggle"], appState: appState)
+        let toggleResp = await RaptoCommandExecutor.handleCLI(arguments: ["pause", "--toggle"], appState: appState)
         #expect(toggleResp.ok)
         #expect(!appState.isPaused)
     }
@@ -166,7 +166,7 @@ struct PauseEnforcementTests {
     // MARK: - 3. AppleScript Scripting Bridge
 
     @Test("AppleScript bridge allows read-only queries and blocks mutations while paused")
-    func appleScriptBridgeReadOnlyAllowedAndMutationsBlockedWhilePaused() {
+    func appleScriptBridgeReadOnlyAllowedAndMutationsBlockedWhilePaused() async {
         let previousAppState = Scripting.appState
         defer { Scripting.appState = previousAppState }
 
@@ -189,7 +189,8 @@ struct PauseEnforcementTests {
 
         #expect(Scripting.desktopJSON() != "null")
         #expect(Scripting.workspacesJSON().contains("Work"))
-        #expect(Scripting.windowsJSON().hasPrefix("["))
+        let windows = await Scripting.windowsJSON(in: Scripting.appState)
+        #expect(windows.hasPrefix("["))
 
         #expect(!Scripting.setMode(TilingMode.autoTiling.rawValue))
         #expect(appState.mode(for: screen) == .manualAssignment)
@@ -1242,7 +1243,7 @@ struct PauseEnforcementTests {
     // MARK: - 12. P2 #15 & P2 #16: Stale Space Inspection & Isolated Menu/Defaults
 
     @Test("Stale layoutManager from previous desktop does not leak into CLI, AppleScript, or SpaceBar menu while paused")
-    func staleLayoutFromPreviousDesktopDoesNotLeakWhilePaused() {
+    func staleLayoutFromPreviousDesktopDoesNotLeakWhilePaused() async {
         let previousAppState = Scripting.appState
         defer { Scripting.appState = previousAppState }
 
@@ -1290,13 +1291,13 @@ struct PauseEnforcementTests {
         _ = appState.spaceManager.syncSpacesResult()
 
         // CLI `slots --json` must NOT report space-A's OldDesktopApp slot
-        let slotsResp = RaptoCommandExecutor.handleCLI(arguments: ["slots", "--json"], appState: appState)
+        let slotsResp = await RaptoCommandExecutor.handleCLI(arguments: ["slots", "--json"], appState: appState)
         #expect(slotsResp.ok)
         #expect(!slotsResp.stdout.contains("OldDesktopApp"))
         #expect(slotsResp.stdout.contains(PredefinedTemplates.thirdsVertical.name))
 
         // CLI `status --json` must report space-B's template (Thirds), not space-A's (Halves)
-        let statusResp = RaptoCommandExecutor.handleCLI(arguments: ["status", "--json"], appState: appState)
+        let statusResp = await RaptoCommandExecutor.handleCLI(arguments: ["status", "--json"], appState: appState)
         #expect(statusResp.ok)
         #expect(statusResp.stdout.contains(PredefinedTemplates.thirdsVertical.name))
         #expect(!statusResp.stdout.contains(PredefinedTemplates.halvesVertical.name))

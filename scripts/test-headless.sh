@@ -12,7 +12,7 @@ ln -s "$root/Rapto" "$work/Rapto"
 mkdir "$work/RaptoTests" "$work/tmp"
 
 # Only link reviewed test files. Xcode still runs the complete suite.
-for file in TestDefaults AppBundleLookupTests DragHintTests HiddenDesktopWindowsTests \
+for file in TestDefaults AppBundleLookupTests AutomationWindowTitleTests DragHintTests HiddenDesktopWindowsTests \
     OnboardingModeCopyTests ProblemReportTests RaptoCommandTests SettingsBackupTests \
     SlotTests SpaceSyncAndWorkspaceOpenTests StorageIsolationTests WindowLogPrivacyTests \
     WindowSwitcherMatcherTests WorkspaceSessionTests; do

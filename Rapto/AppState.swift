@@ -895,6 +895,7 @@ class AppState: ObservableObject {
 
     /// Menu-bar pill listing macOS desktops and the apps open on each one
     let spaceBarController: SpaceBarController
+    var automationWindowTitles = AutomationWindowTitles()
     /// Detects when macOS itself reorders desktops while "Automatically rearrange Spaces" is enabled.
     let autoRearrangeSpacesDetector = MacOSAutoRearrangeSpacesDetector()
     /// Throttles the multi-display warning when "Displays have separate Spaces" is turned off.
@@ -1580,7 +1581,7 @@ class AppState: ObservableObject {
             guard let self else {
                 return RaptoControlResponse.failure("Rapto is shutting down.")
             }
-            return RaptoCommandExecutor.handleCLI(arguments: request.argv, appState: self)
+            return await RaptoCommandExecutor.handleCLI(arguments: request.argv, appState: self)
         }
         if server.start() {
             controlServer = server

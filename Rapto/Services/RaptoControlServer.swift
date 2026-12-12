@@ -11,7 +11,7 @@ import Foundation
 import Darwin
 
 nonisolated final class RaptoControlServer: @unchecked Sendable {
-    typealias Handler = @MainActor @Sendable (RaptoControlRequest) -> RaptoControlResponse
+    typealias Handler = @MainActor @Sendable (RaptoControlRequest) async -> RaptoControlResponse
 
     let socketPath: String
     let handlerTimeout: TimeInterval
@@ -190,8 +190,8 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
 
         let semaphore = DispatchSemaphore(value: 0)
         let replySlot = ReplySlot()
-        DispatchQueue.main.async {
-            replySlot.store(handler(request))
+        Task { @MainActor in
+            replySlot.store(await handler(request))
             semaphore.signal()
         }
 

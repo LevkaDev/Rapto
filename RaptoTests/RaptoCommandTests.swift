@@ -502,7 +502,7 @@ struct RaptoCommandTests {
         let socketPath = "/tmp/rapto-timeout-\(UUID().uuidString.prefix(8)).sock"
         let handlerDone = DispatchSemaphore(value: 0)
         let server = RaptoControlServer(socketPath: socketPath, handlerTimeout: 0.15) { _ in
-            Thread.sleep(forTimeInterval: 0.35)
+            try? await Task.sleep(for: .milliseconds(350))
             handlerDone.signal()
             return .success("late-reply")
         }

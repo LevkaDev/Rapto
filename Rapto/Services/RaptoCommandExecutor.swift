@@ -32,12 +32,16 @@ nonisolated enum RaptoActionResult: Equatable, Sendable {
 @MainActor
 enum RaptoCommandExecutor {
 
-    static func handleCLI(arguments: [String], appState: AppState) -> RaptoControlResponse {
+    static func handleCLI(arguments: [String], appState: AppState) async -> RaptoControlResponse {
         switch RaptoCommandParser.parse(cliArguments: arguments) {
         case .failure(let error):
             return .failure(error.message, exitCode: error.exitCode)
         case .success(let command):
-            return execute(command, appState: appState)
+            var windows: [WindowSwitcherEntry]?
+            if case .listWindows = command {
+                windows = await Scripting.listWindows(in: appState)
+            }
+            return execute(command, appState: appState, windows: windows)
         }
     }
 
@@ -56,7 +60,9 @@ enum RaptoCommandExecutor {
 
     nonisolated static let pausedErrorMessage = "Rapto is paused. Resume Rapto before running this command."
 
-    static func execute(_ command: RaptoCommand, appState: AppState) -> RaptoControlResponse {
+    static func execute(
+        _ command: RaptoCommand, appState: AppState, windows: [WindowSwitcherEntry]? = nil
+    ) -> RaptoControlResponse {
         if appState.isPaused && !command.isAllowedWhilePaused {
             return .failure(pausedErrorMessage)
         }
@@ -74,7 +80,7 @@ enum RaptoCommandExecutor {
             return executeDoctor(appState: appState, asJSON: asJSON)
 
         case .listWindows(let asJSON):
-            return executeListWindows(appState: appState, asJSON: asJSON)
+            return executeListWindows(windows ?? appState.spaceBarController.switcherWindows(), asJSON: asJSON)
 
         case .listSlots(let asJSON):
             return executeListSlots(appState: appState, asJSON: asJSON)
@@ -392,17 +398,18 @@ enum RaptoCommandExecutor {
         )
     }
 
-    private static func executeListWindows(appState: AppState, asJSON: Bool) -> RaptoControlResponse {
+    private static func executeListWindows(_ entries: [WindowSwitcherEntry], asJSON: Bool) -> RaptoControlResponse {
         if asJSON {
-            return .success(Scripting.windowsJSON() + "\n")
+            return .success(Scripting.windowsJSON(from: entries) + "\n")
         }
-        let entries = appState.spaceBarController.switcherWindows()
         if entries.isEmpty {
             return .success("No open windows\n")
         }
         let lines = entries.map { entry -> String in
             let current = entry.isOnCurrentDesktop ? "*" : " "
-            let titlePart = entry.title.isEmpty ? "" : " — \(entry.title)"
+            // A document title can contain tabs, line breaks or terminal controls.
+            let title = entry.title.components(separatedBy: .controlCharacters).joined(separator: " ")
+            let titlePart = title == entry.appName ? "" : " — \(title)"
             let displayPart = entry.displayName.map { " [\($0)]" } ?? ""
             return "\(current) \(entry.window.windowID)\tDesktop \(entry.desktopNumber)\(displayPart)\t\(entry.appName)\(titlePart)"
         }

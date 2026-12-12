@@ -36,6 +36,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Isolate custom layouts and pre-import backups by build, use temporary storage for tests, and reserve migration from GridSnap for the release build.
 - Use window IDs in macOS unified logs and omit lists of Accessibility window titles. Optional file logging is unchanged.
 - Correct the AppleScript `apply layout` description for Drag to Snap. Holding Option while dragging lets a window move freely.
+- Resolve missing window titles for AppleScript and both `rapto windows` formats with a shared, time-limited Accessibility lookup off the main thread. Keep the existing JSON fields and fall back to the app name.
 
 ## [6.9] - 2026-12-11
 
