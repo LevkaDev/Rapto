@@ -28,6 +28,9 @@
 - Pausing Rapto now stops all window actions—including in-progress window moves and resizes, menus, the Desktops Bar, shortcuts, Window Flow, Focus Mode, floating windows, onboarding arrange buttons, Settings import, the `rapto` command, `rapto://` links, and AppleScript—while keeping Settings, status checks, settings export, and Resume available, and cleanly applies any gap, ignored-app, Focus Mode, or display changes once you resume.
 - Cycling through groups of three or more windows—including multiple windows of the same app and Drag to Snap stacks—now steps cleanly in both forward and backward directions so switching forward and back returns to the window you started on.
 - The `rapto` command and `rapto://` links now report a clear error instead of succeeding when an action cannot run, such as focusing a nonexistent or empty slot, restoring when no layout is active, or moving a window assigned to All Desktops.
+- Dragging an app icon in the Desktops Bar now always moves whichever window of that app is currently in front, without causing the bar icons to jump when switching windows.
+- Dragging a window straight from a Drag to Snap zone on one display into a zone on a second display now snaps to the new display's zone size instead of keeping the first display's zone.
+- Drag to Snap windows on inactive desktops still adjust cleanly after a display resolution change even if Rapto restarts before you switch back to that desktop.
 
 ---
 
