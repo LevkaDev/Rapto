@@ -10,24 +10,20 @@ import os.log
 
 private let logger = Logger(subsystem: "app.rapto.mac", category: "CustomTemplateStorage")
 
-/// Stores custom templates in Application Support/Rapto/custom_templates.json
 class CustomTemplateStorage {
-    
-    private let storageDirectory: URL
-    
-    private let templatesFileName = "custom_templates.json"
-    
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        storageDirectory = appSupport.appendingPathComponent("Rapto", isDirectory: true)
-        
-        moveLegacyDirectoryIfNeeded(from: appSupport.appendingPathComponent("GridSnap", isDirectory: true))
-        
+    private let paths: RaptoStoragePaths
+    private var storageDirectory: URL { paths.directory }
+
+    init(paths: RaptoStoragePaths = .current) {
+        self.paths = paths
+        if let legacyDirectory = paths.legacyDirectory {
+            moveLegacyDirectoryIfNeeded(from: legacyDirectory)
+        }
         createStorageDirectoryIfNeeded()
     }
     
     init(storageDirectory: URL) {
-        self.storageDirectory = storageDirectory
+        paths = RaptoStoragePaths(directory: storageDirectory)
     }
 
     // MARK: - Public Methods
@@ -35,7 +31,7 @@ class CustomTemplateStorage {
     /// Templates that fail to decode are skipped. When any are, or the file can't be read at all,
     /// it is copied to `.backup`, since the next save drops what could not be read.
     func loadTemplates() -> [GridTemplate] {
-        let fileURL = storageDirectory.appendingPathComponent(templatesFileName)
+        let fileURL = paths.templatesFile
         
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             logger.info("No custom templates file found")
@@ -64,7 +60,7 @@ class CustomTemplateStorage {
     func saveTemplates(_ templates: [GridTemplate]) throws {
         let data = try JSONEncoder().encode(templates)
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        try data.write(to: storageDirectory.appendingPathComponent(templatesFileName), options: .atomic)
+        try data.write(to: paths.templatesFile, options: .atomic)
         logger.info("Saved \(templates.count) custom templates")
     }
 
@@ -73,11 +69,23 @@ class CustomTemplateStorage {
     /// Templates used to live in a folder named after the app's old name
     private func moveLegacyDirectoryIfNeeded(from legacyDirectory: URL) {
         let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: legacyDirectory.path),
-              !fileManager.fileExists(atPath: storageDirectory.path) else { return }
+        guard fileManager.fileExists(atPath: legacyDirectory.path) else { return }
         
         do {
-            try fileManager.moveItem(at: legacyDirectory, to: storageDirectory)
+            if fileManager.fileExists(atPath: storageDirectory.path) {
+                // The Debug CLI socket can create this directory before Release runs.
+                // Resume an interrupted move, but never combine conflicting histories.
+                let targets = [paths.templatesFile, paths.templatesFile.appendingPathExtension("backup"), paths.safetyCopiesDirectory]
+                let remaining = targets.filter {
+                    fileManager.fileExists(atPath: legacyDirectory.appendingPathComponent($0.lastPathComponent).path)
+                }
+                guard !remaining.isEmpty, !remaining.contains(where: { fileManager.fileExists(atPath: $0.path) }) else { return }
+                for target in remaining {
+                    try fileManager.moveItem(at: legacyDirectory.appendingPathComponent(target.lastPathComponent), to: target)
+                }
+            } else {
+                try fileManager.moveItem(at: legacyDirectory, to: storageDirectory)
+            }
             logger.info("Moved custom templates to \(self.storageDirectory.path)")
         } catch {
             logger.error("Failed to move custom templates: \(error.localizedDescription)")
