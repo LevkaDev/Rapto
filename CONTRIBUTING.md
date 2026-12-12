@@ -33,7 +33,8 @@ solution. Rapto aims to stay small and predictable, so not every idea will be ac
   project builds without new warnings and the `RaptoTests` target passes.
 - Before your first commit, run `git config core.hooksPath .githooks`. The hooks run
   `scripts/check-repo.sh`, which keeps build output, local configuration and personal data
-  out of the repository; CI runs the same check and builds the project.
+  out of the repository. CI runs the same check, builds the project, compiles the full
+  suite and runs the independent tests with `scripts/test-headless.sh`.
 - A new file or folder at the top level of the repository needs the maintainer's agreement
   (the check lists the allowed ones). Do not add notes, plans or other documents.
 - Test by hand in the modes your change touches, with more than one desktop and, if you

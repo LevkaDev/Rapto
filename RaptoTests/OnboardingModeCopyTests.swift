@@ -129,6 +129,7 @@ struct OnboardingModeCopyTests {
         #expect(tourSwitch.tourLaunchPlan() == (.keepActiveScreenAsUndone, false))
     }
 
+    #if !RAPTO_HEADLESS_TESTS
     @Test("Undo first-run arrange preserves an already-active Manual layout and clears a temporary one")
     @MainActor
     func undoFirstRunArrangePreservesRestoredManualLayout() throws {
@@ -164,4 +165,5 @@ struct OnboardingModeCopyTests {
 
         #expect(appState.layoutManager.state(forScreenID: screenID).isActive == false)
     }
+    #endif
 }

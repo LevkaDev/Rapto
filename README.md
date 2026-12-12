@@ -124,8 +124,10 @@ the released app in `~/Library/Application Support/Rapto/`.
   Developer ID certificate; without one, build it unsigned by adding
   `CODE_SIGNING_ALLOWED=NO` to the `xcodebuild` command.
 - **Dependencies.** Sparkle is fetched by Swift Package Manager on the first build.
-- **Tests.** Run the `RaptoTests` target (`⌘U`). The tests start a second copy of the
-  app, so quit Rapto Debug first.
+- **Tests.** Run `scripts/test-headless.sh` for the same independent tests that GitHub
+  Actions runs on each pull request. They use a temporary Swift package and do not
+  launch Rapto or need a logged-in desktop. For the full suite, quit Rapto Debug
+  first, then run the `RaptoTests` target (`⌘U`) in Xcode.
 - **Logs.** `~/Library/Logs/Rapto/debug.log` when file logging is turned on in Settings, or
   `log stream --predicate 'subsystem == "app.rapto.mac"'`.
 

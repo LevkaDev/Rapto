@@ -264,6 +264,7 @@ struct SettingsBackupTests {
         }
     }
 
+    #if !RAPTO_HEADLESS_TESTS
     @Test("Applying a layout with zero zones is refused cleanly with grouping on and off")
     @MainActor
     func applyEmptyZoneTemplateDoesNotCrash() {
@@ -282,4 +283,5 @@ struct SettingsBackupTests {
             appState.placeWindows([], in: emptyTemplate, on: screen, slotFrames: [])
         }
     }
+    #endif
 }
