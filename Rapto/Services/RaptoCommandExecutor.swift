@@ -327,9 +327,16 @@ enum RaptoCommandExecutor {
         ))
 
         let cliStatus = CLIInstaller.status()
+        let cliDoctorStatus: String
+        switch cliStatus {
+        case .conflict, .binaryMissing:
+            cliDoctorStatus = "warn"
+        case .installed, .pointsElsewhere, .notInstalled:
+            cliDoctorStatus = "ok"
+        }
         checks.append(DoctorCheck(
             id: "cli",
-            status: "ok",
+            status: cliDoctorStatus,
             message: cliStatus.summary
         ))
 
