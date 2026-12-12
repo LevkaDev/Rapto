@@ -287,9 +287,9 @@ extension AppState {
         }
         logger.info("Desktops bar: '\(window.ownerName, privacy: .public)' leaves slot \(slotIndex + 1) of '\(spaceKey, privacy: .public)'")
         spaceBarSlotMemory[windowID, default: [:]][spaceKey] = slotIndex
-        var saved = UserDefaults.standard.dictionary(forKey: Self.spaceBarSlotMemoryKey) as? [String: Int] ?? [:]
+        var saved = layoutManager.storageDefaults.dictionary(forKey: Self.spaceBarSlotMemoryKey) as? [String: Int] ?? [:]
         saved[Self.spaceBarSlotKey(for: window, spaceKey: spaceKey, screenID: screenID)] = slotIndex
-        UserDefaults.standard.set(saved, forKey: Self.spaceBarSlotMemoryKey)
+        layoutManager.storageDefaults.set(saved, forKey: Self.spaceBarSlotMemoryKey)
     }
 
     /// The slot of a saved layout that held a window of this app: by process first, then by app.
@@ -315,7 +315,7 @@ extension AppState {
         if let slot = spaceBarSlotMemory[window.windowID]?[spaceKey] {
             return (slot, true)
         }
-        let saved = UserDefaults.standard.dictionary(forKey: Self.spaceBarSlotMemoryKey) as? [String: Int]
+        let saved = layoutManager.storageDefaults.dictionary(forKey: Self.spaceBarSlotMemoryKey) as? [String: Int]
         return saved?[Self.spaceBarSlotKey(for: window, spaceKey: spaceKey, screenID: screenID)].map { ($0, false) }
     }
 

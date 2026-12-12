@@ -51,7 +51,7 @@ struct FloatingWindowsStabilityTests {
         on appState: AppState
     ) {
         let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
-        var cfg = appState.screenConfigurations[key] ?? .userDefault
+        var cfg = appState.configuration(forSpaceID: spaceID, screenID: screenID)
         cfg.mode = mode
         appState.screenConfigurations[key] = cfg
     }

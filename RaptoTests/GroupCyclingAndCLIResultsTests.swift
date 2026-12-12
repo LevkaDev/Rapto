@@ -284,7 +284,7 @@ struct GroupCyclingAndCLIResultsTests {
             observeMouseEvents: false
         )
         appState.dragSnapService = dragSnap
-        appState.setMode(.dragSnap, for: ctx.screen)
+        appState.setConfiguration(ScreenConfiguration(mode: .dragSnap), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
         dragSnap.start(forScreenID: ctx.screenID)
 
         let w1 = makeWindow(id: 401, pid: 800, title: "Doc 1", owner: "TextEdit", frame: zoneFrame)
@@ -499,7 +499,7 @@ struct GroupCyclingAndCLIResultsTests {
         let manager = try #require(appState.layoutManager)
         let left = CGRect(x: 8, y: 34, width: 1342, height: 753)
         let right = CGRect(x: 1374, y: 34, width: 2461, height: 1544)
-        appState.setMode(.manualAssignment, for: ctx.screen)
+        appState.setConfiguration(ScreenConfiguration(mode: .manualAssignment), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
         manager.setLayout(template: PredefinedTemplates.halvesVertical, windows: [],
                           forScreenID: ctx.screenID, spaceID: ctx.spaceID)
         manager.updateSlotFrame(0, frame: left, forScreenID: ctx.screenID)
@@ -534,7 +534,7 @@ struct GroupCyclingAndCLIResultsTests {
         let leftFrame = CGRect(x: ctx.cgVisibleFrame.minX, y: ctx.cgVisibleFrame.minY, width: ctx.cgVisibleFrame.width / 2, height: ctx.cgVisibleFrame.height)
         let rightFrame = CGRect(x: ctx.cgVisibleFrame.midX, y: ctx.cgVisibleFrame.minY, width: ctx.cgVisibleFrame.width / 2, height: ctx.cgVisibleFrame.height)
 
-        appState.setMode(.manualAssignment, for: ctx.screen)
+        appState.setConfiguration(ScreenConfiguration(mode: .manualAssignment), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
         appState.layoutManager.setLayout(template: PredefinedTemplates.halvesVertical, windows: [], forScreenID: ctx.screenID, spaceID: ctx.spaceID)
         appState.layoutManager.updateSlotFrame(0, frame: leftFrame, forScreenID: ctx.screenID)
         appState.layoutManager.updateSlotFrame(1, frame: rightFrame, forScreenID: ctx.screenID)
@@ -623,7 +623,7 @@ struct GroupCyclingAndCLIResultsTests {
         let ctx = activeScreenFrame(for: appState)
 
         // Overlay blocked on Auto Tiling desktop
-        appState.setMode(.autoTiling, for: ctx.screen)
+        appState.setConfiguration(ScreenConfiguration(mode: .autoTiling), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
         let overlayBlocked = RaptoCommandExecutor.execute(.toggleOverlay, appState: appState)
         #expect(!overlayBlocked.ok)
         #expect(overlayBlocked.exitCode != 0)
@@ -631,7 +631,7 @@ struct GroupCyclingAndCLIResultsTests {
         #expect(overlayBlocked.stderr.contains("Auto-tiling"))
 
         // Overlay succeeds on Manual desktop
-        appState.setMode(.manualAssignment, for: ctx.screen)
+        appState.setConfiguration(ScreenConfiguration(mode: .manualAssignment), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
         let overlayOpened = RaptoCommandExecutor.execute(.toggleOverlay, appState: appState)
         #expect(overlayOpened.ok && overlayOpened.exitCode == 0 && appState.isOverlayVisible)
         let overlayClosed = RaptoCommandExecutor.execute(.toggleOverlay, appState: appState)

@@ -65,7 +65,7 @@ extension AppState {
     func setDragSnapTemplate(_ template: GridTemplate?, forSpaceKey spaceKey: String, screenID: String) {
         var config = configuration(forSpaceID: spaceKey, screenID: screenID)
         config.dragSnapTemplateID = template?.id
-        ScreenConfigurationStorage.setConfiguration(config, forSpaceID: spaceKey, screenID: screenID, in: &screenConfigurations)
+        setConfiguration(config, forSpaceID: spaceKey, screenID: screenID)
     }
 
     func setDragSnapTemplate(_ template: GridTemplate?, for screen: NSScreen) {

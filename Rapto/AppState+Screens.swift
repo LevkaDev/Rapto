@@ -37,12 +37,7 @@ extension AppState {
             
             for screen in screenManager.allScreens() {
                 let screenID = screenManager.identifier(for: screen)
-                ScreenConfigurationStorage.setConfiguration(
-                    screenConfig,
-                    forSpaceID: spaceID,
-                    screenID: screenID,
-                    in: &screenConfigurations
-                )
+                setConfiguration(screenConfig, forSpaceID: spaceID, screenID: screenID)
             }
         }
         
@@ -382,11 +377,7 @@ extension AppState {
         let targetDisplayID = screenManager.displayIdentifier(for: targetScreen)
         let targetSpaceID = spaceManager.currentSpaceID(forDisplayID: targetDisplayID) ?? spaceManager.currentSpaceID
         
-        let targetScreenConfig = ScreenConfigurationStorage.configuration(
-            forSpaceID: targetSpaceID,
-            screenID: targetScreenID,
-            in: screenConfigurations
-        )
+        let targetScreenConfig = configuration(forSpaceID: targetSpaceID, screenID: targetScreenID)
         let hasSavedManualConfig = targetScreenConfig.mode == .manualAssignment && targetScreenConfig.templateID != nil
         
         debugLog("AppState", " moveWindowToScreen: targetScreenID=\(targetScreenID), targetDisplayID=\(targetDisplayID), targetSpaceID=\(targetSpaceID)")

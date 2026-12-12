@@ -281,12 +281,7 @@ extension AppState {
                 self?.spaceManager.authoritativeSpaceID(forDisplayID: displayID)
             },
             modeForScreen: { [weak self] entry, spaceID in
-                guard let self else { return .none }
-                let key = ConfigurationKey.make(spaceID: spaceID, screenID: entry.screenID)
-                if let config = self.screenConfigurations[key] {
-                    return config.mode
-                }
-                return self.startsServices ? ScreenConfiguration.userDefault.mode : self.defaultModeForNewSpaces
+                self?.configuration(forSpaceID: spaceID, screenID: entry.screenID).mode ?? .none
             },
             applyModeForScreen: { [weak self] entry, _, mode in
                 guard let self, let screen = entry.screen else { return }
@@ -1138,10 +1133,7 @@ extension AppState {
         config.templateID = template.id
         let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
         guard screenConfigurations[key] != config else { return }
-        screenConfigurations[key] = config
-        if startsServices || layoutManager.storageDefaults !== UserDefaults.standard {
-            ScreenConfigurationStorage.save(screenConfigurations, to: layoutManager.storageDefaults)
-        }
+        setConfiguration(config, forSpaceID: spaceID, screenID: screenID)
     }
 
     func handleModeChange(to mode: TilingMode, for screen: NSScreen, inheritAutoTilingLayout: Bool = true) {
@@ -1183,7 +1175,7 @@ extension AppState {
             let allScreenModes = NSScreen.screens.map { screen -> TilingMode in
                 let sid = screenManager.identifier(for: screen)
                 let screenSpaceID = self.spaceID(for: screen)
-                return ScreenConfigurationStorage.configuration(forSpaceID: screenSpaceID, screenID: sid, in: screenConfigurations).mode
+                return configuration(forSpaceID: screenSpaceID, screenID: sid).mode
             }
             let anyActiveMode = allScreenModes.contains { $0 != .none }
             if !anyActiveMode {

@@ -285,13 +285,35 @@ class WindowLayoutManager: ObservableObject {
     // MARK: - Dependencies
     
     private let screenManager: ScreenManager
+
+    /// Layout snapshots and desktop settings must follow the same store, including when a
+    /// test injects one after creating AppState.
+    var storageDefaults: UserDefaults
+    private let temporaryDomain: String?
     
     // MARK: - Initialization
     
-    init(screenManager: ScreenManager) {
+    init(screenManager: ScreenManager, useAppPreferences: Bool = true) {
         self.screenManager = screenManager
+        if useAppPreferences && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            storageDefaults = .standard
+            temporaryDomain = nil
+        } else {
+            // Hosted tests share the running build's bundle ID. Give each manager a private
+            // domain in the temporary directory, even when the test supplies no fixture.
+            let domain = FileManager.default.temporaryDirectory
+                .appendingPathComponent("rapto.layouts.\(UUID().uuidString)").path
+            temporaryDomain = domain
+            storageDefaults = UserDefaults(suiteName: domain)!
+        }
         self.activeScreenID = ScreenIdentifier.mainScreenID
         logger.info("WindowLayoutManager initialized with Slot-based architecture and multi-screen support")
+    }
+
+    deinit {
+        guard let temporaryDomain else { return }
+        UserDefaults.standard.removePersistentDomain(forName: temporaryDomain)
+        try? FileManager.default.removeItem(atPath: temporaryDomain + ".plist")
     }
     
     // MARK: - Per-Screen State Access
@@ -1406,9 +1428,6 @@ class WindowLayoutManager: ObservableObject {
     
     private static let savedLayoutKeyPrefix = "savedLayoutInfo_v4_"  // Per-Space-Screen key prefix
     private static let legacyV3KeyPrefix = "savedLayoutInfo_v3_"     // Legacy per-Space key
-    
-    /// Backing defaults store for persisted layout snapshots (injectable in tests to stay isolated).
-    var storageDefaults: UserDefaults = .standard
 
     /// Only an import overrides local history. A desktop that is hidden or empty
     /// can go through several launches before it saves its next arrangement.

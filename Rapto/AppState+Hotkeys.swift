@@ -858,24 +858,15 @@ extension AppState {
         
         layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
         
-        var screenConfig = ScreenConfigurationStorage.configuration(
-            forSpaceID: currentSpaceID,
-            screenID: screenID,
-            in: screenConfigurations
-        )
+        var screenConfig = configuration(forSpaceID: currentSpaceID, screenID: screenID)
         screenConfig.templateID = template.id
-        ScreenConfigurationStorage.setConfiguration(
-            screenConfig,
-            forSpaceID: currentSpaceID,
-            screenID: screenID,
-            in: &screenConfigurations
-        )
+        setConfiguration(screenConfig, forSpaceID: currentSpaceID, screenID: screenID)
         
         // Also update legacy SpaceConfiguration for backward compatibility
         var legacyConfig = spaceConfigurations[currentSpaceID] ?? .default
         legacyConfig.templateID = template.id
         spaceConfigurations[currentSpaceID] = legacyConfig
-        SpaceConfigurationStorage.save(spaceConfigurations)
+        SpaceConfigurationStorage.save(spaceConfigurations, to: layoutManager.storageDefaults)
         
         windowIDsAtLayoutApply = Set(allFreshWindows.map { $0.windowID })
         

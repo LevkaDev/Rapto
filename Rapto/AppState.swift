@@ -85,14 +85,7 @@ class AppState: ObservableObject {
     func mode(for screen: NSScreen) -> TilingMode {
         let screenID = screenManager.identifier(for: screen)
         let screenSpaceID = spaceID(for: screen)
-        let key = ConfigurationKey.make(spaceID: screenSpaceID, screenID: screenID)
-        if let config = screenConfigurations[key] {
-            return config.mode
-        }
-        guard startsServices else {
-            return defaultModeForNewSpaces
-        }
-        return ScreenConfiguration.userDefault.mode
+        return configuration(forSpaceID: screenSpaceID, screenID: screenID).mode
     }
 
     /// Auto Tiling keeps its own slots in sync, so Manual mode handlers must leave these screens alone
@@ -106,11 +99,7 @@ class AppState: ObservableObject {
     func setMode(_ mode: TilingMode, for screen: NSScreen, restoreManualLayout: Bool = true) {
         let screenID = screenManager.identifier(for: screen)
         let screenSpaceID = spaceID(for: screen)
-        var config = ScreenConfigurationStorage.configuration(
-            forSpaceID: screenSpaceID,
-            screenID: screenID,
-            in: screenConfigurations
-        )
+        var config = configuration(forSpaceID: screenSpaceID, screenID: screenID)
         let previousMode = config.mode
         let hadChosenManualTemplate = config.templateID != nil
             || spaceConfigurations[screenSpaceID]?.templateID != nil
@@ -122,12 +111,7 @@ class AppState: ObservableObject {
             layoutManager.removeManualLayout(forSpaceID: screenSpaceID, screenID: screenID)
         }
         config.mode = mode
-        ScreenConfigurationStorage.setConfiguration(
-            config,
-            forSpaceID: screenSpaceID,
-            screenID: screenID,
-            in: &screenConfigurations
-        )
+        setConfiguration(config, forSpaceID: screenSpaceID, screenID: screenID)
         if !isApplyingWorkspaceOpenMode,
            let pending = pendingWorkspaceOpen,
            WorkspaceOpenGuard.shouldCancel(pending: pending, onModeChangeForScreenID: screenID, newMode: mode) {
@@ -216,11 +200,14 @@ class AppState: ObservableObject {
     }
     
     func configuration(forSpaceID spaceID: String, screenID: String) -> ScreenConfiguration {
-        return ScreenConfigurationStorage.configuration(
-            forSpaceID: spaceID,
-            screenID: screenID,
-            in: screenConfigurations
-        )
+        let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
+        return screenConfigurations[key] ?? ScreenConfiguration.userDefault(from: layoutManager.storageDefaults)
+    }
+
+    func setConfiguration(_ config: ScreenConfiguration, forSpaceID spaceID: String, screenID: String) {
+        let key = ConfigurationKey.make(spaceID: spaceID, screenID: screenID)
+        screenConfigurations[key] = config
+        ScreenConfigurationStorage.save(screenConfigurations, to: layoutManager.storageDefaults)
     }
     
     // MARK: - Per-Screen Auto Tiling Depth
@@ -228,19 +215,11 @@ class AppState: ObservableObject {
     /// Returns nil if using global setting, or the per-screen override
     func autoTilingMaxWindows(forScreenID screenID: String) -> Int? {
         guard let screen = screenManager.screen(for: screenID) else {
-            let config = ScreenConfigurationStorage.configuration(
-                forSpaceID: spaceManager.currentSpaceID,
-                screenID: screenID,
-                in: screenConfigurations
-            )
+            let config = configuration(forSpaceID: spaceManager.currentSpaceID, screenID: screenID)
             return config.autoTilingMaxWindows
         }
         let screenSpaceID = spaceID(for: screen)
-        let config = ScreenConfigurationStorage.configuration(
-            forSpaceID: screenSpaceID,
-            screenID: screenID,
-            in: screenConfigurations
-        )
+        let config = configuration(forSpaceID: screenSpaceID, screenID: screenID)
         return config.autoTilingMaxWindows
     }
     
@@ -256,18 +235,9 @@ class AppState: ObservableObject {
             return
         }
         let screenSpaceID = spaceID(for: screen)
-        var config = ScreenConfigurationStorage.configuration(
-            forSpaceID: screenSpaceID,
-            screenID: screenID,
-            in: screenConfigurations
-        )
+        var config = configuration(forSpaceID: screenSpaceID, screenID: screenID)
         config.autoTilingMaxWindows = maxWindows
-        ScreenConfigurationStorage.setConfiguration(
-            config,
-            forSpaceID: screenSpaceID,
-            screenID: screenID,
-            in: &screenConfigurations
-        )
+        setConfiguration(config, forSpaceID: screenSpaceID, screenID: screenID)
 
         if !isPaused && config.mode == .autoTiling {
             autoTilingService?.redistributeNow(forScreenID: screenID)
@@ -585,20 +555,17 @@ class AppState: ObservableObject {
     
     @Published var defaultModeForNewSpaces: TilingMode = .none {
         didSet {
-            if startsServices {
-                UserDefaults.standard.set(defaultModeForNewSpaces.rawValue, forKey: "defaultModeForNewSpaces")
-            }
+            layoutManager.storageDefaults.set(defaultModeForNewSpaces.rawValue, forKey: "defaultModeForNewSpaces")
         }
     }
     
     /// Default template ID for new Spaces in Manual mode
     @Published var defaultTemplateForNewSpaces: UUID? = nil {
         didSet {
-            guard startsServices else { return }
             if let uuid = defaultTemplateForNewSpaces {
-                UserDefaults.standard.set(uuid.uuidString, forKey: "defaultTemplateForNewSpaces")
+                layoutManager.storageDefaults.set(uuid.uuidString, forKey: "defaultTemplateForNewSpaces")
             } else {
-                UserDefaults.standard.removeObject(forKey: "defaultTemplateForNewSpaces")
+                layoutManager.storageDefaults.removeObject(forKey: "defaultTemplateForNewSpaces")
             }
         }
     }
@@ -1300,7 +1267,7 @@ class AppState: ObservableObject {
         self.spaceManager = SpaceManager(startMonitoring: startServices)
         
         // Initialize unified layout manager (must be before services that depend on it)
-        self.layoutManager = WindowLayoutManager(screenManager: screenManager)
+        self.layoutManager = WindowLayoutManager(screenManager: screenManager, useAppPreferences: startServices)
         self.spaceManager.onAuthoritativeSpaceSync = { [weak self] in
             self?.completePendingResumeIfPossible()
         }
@@ -1751,7 +1718,7 @@ class AppState: ObservableObject {
         }
         spaceBarController.style = spaceBarStyle
 
-        spaceConfigurations = SpaceConfigurationStorage.load()
+        spaceConfigurations = SpaceConfigurationStorage.load(from: layoutManager.storageDefaults)
         logger.info("Loaded \(self.spaceConfigurations.count) legacy space configurations")
         
         loadScreenConfigurations()
