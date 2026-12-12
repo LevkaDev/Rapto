@@ -837,7 +837,7 @@ class AppState: ObservableObject {
     
     let hotkeyManager: HotkeyManager
     
-    let customTemplateStorage: CustomTemplateStorage
+    let customTemplateStorage: CustomTemplateStorage?
     
     let templateHotkeyStorage: TemplateHotkeyStorage
     
@@ -1257,7 +1257,10 @@ class AppState: ObservableObject {
     /// `startServices` defaults to `false` under `XCTest` so tests calling `AppState()` work
     /// against in-memory state without registering global hotkeys, attaching observers,
     /// touching real windows, or mutating the user's preferences.
-    init(startServices: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil) {
+    init(
+        startServices: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+        customTemplateStorage: CustomTemplateStorage? = nil
+    ) {
         self.startsServices = startServices
         if startServices {
             ScreenIDMigration.run()
@@ -1291,7 +1294,7 @@ class AppState: ObservableObject {
         self.screenManager.windowGap = Self.defaultGap
         self.screenManager.screenEdgeGap = Self.defaultGap
         self.hotkeyManager = HotkeyManager()
-        self.customTemplateStorage = CustomTemplateStorage()
+        self.customTemplateStorage = customTemplateStorage ?? (startServices ? CustomTemplateStorage() : nil)
         self.templateHotkeyStorage = TemplateHotkeyStorage()
         self.spaceManager = SpaceManager(startMonitoring: startServices)
         
@@ -1305,7 +1308,7 @@ class AppState: ObservableObject {
             return
         }
 
-        self.customTemplates = customTemplateStorage.loadTemplates()
+        self.customTemplates = self.customTemplateStorage?.loadTemplates() ?? []
         
         self.dragSnapService = DragSnapService(
             accessibilityService: accessibilityService,

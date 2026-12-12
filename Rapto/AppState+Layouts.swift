@@ -977,12 +977,26 @@ extension AppState {
         logger.info("Cleared all temp zones")
     }
     
-    func saveCustomTemplate(name: String) {
+    /// Publish the new list only after the write succeeds. Tests without storage stay in memory.
+    private func persistCustomTemplates(_ updated: [GridTemplate]) -> Bool {
+        do {
+            try customTemplateStorage?.saveTemplates(updated)
+            customTemplates = updated
+            return true
+        } catch {
+            logger.error("Failed to save custom templates: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    @discardableResult
+    func saveCustomTemplate(name: String, editedZone: Zone? = nil) -> Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !tempZones.isEmpty, !trimmedName.isEmpty else {
             logger.warning("Cannot save empty or unnamed template")
-            return
+            return false
         }
+        if let editedZone { updateTempZone(editedZone) }
         
         let template = GridTemplate(
             name: trimmedName,
@@ -990,20 +1004,16 @@ extension AppState {
             zones: tempZones
         )
         
-        customTemplates = customTemplateStorage.addTemplate(template, to: customTemplates)
+        guard persistCustomTemplates(customTemplates + [template]) else { return false }
         logger.info("Saved custom template '\(trimmedName)' with \(self.tempZones.count) zones")
         
-        isCreatingCustomGrid = false
-        tempZones = []
-        customTemplateName = ""
+        cancelCustomGridCreation()
+        return true
     }
-    
-    func deleteCustomTemplate(_ template: GridTemplate) {
-        if startsServices {
-            customTemplates = customTemplateStorage.deleteTemplate(withID: template.id, from: customTemplates)
-        } else {
-            customTemplates.removeAll { $0.id == template.id }
-        }
+
+    @discardableResult
+    func deleteCustomTemplate(_ template: GridTemplate) -> Bool {
+        guard persistCustomTemplates(customTemplates.filter { $0.id != template.id }) else { return false }
         // Its shortcut would stay taken with no row in Settings to clear it
         if hotkey(for: template) != nil {
             removeHotkey(from: template)
@@ -1027,26 +1037,27 @@ extension AppState {
             }
         }
         logger.info("Deleted custom template '\(template.name)'")
+        return true
     }
-    
-    func renameCustomTemplate(_ template: GridTemplate, newName: String) {
+
+    @discardableResult
+    func renameCustomTemplate(_ template: GridTemplate, newName: String) -> Bool {
         guard let index = customTemplates.firstIndex(where: { $0.id == template.id }) else {
             logger.warning("Template not found for rename")
-            return
+            return false
         }
-        
-        let renamedTemplate = GridTemplate(
-            id: template.id,
-            name: newName,
-            icon: template.icon,
-            zones: template.zones
-        )
-        
-        customTemplates[index] = renamedTemplate
-        customTemplateStorage.saveTemplates(customTemplates)
+
+        var updated = customTemplates
+        let current = updated[index]
+        updated[index] = GridTemplate(id: current.id, name: newName, icon: current.icon, zones: current.zones)
+        guard persistCustomTemplates(updated) else { return false }
+        if selectedTemplate?.id == current.id {
+            selectedTemplate = updated[index]
+        }
         logger.info("Renamed template to '\(newName)'")
+        return true
     }
-    
+
     var allTemplates: [GridTemplate] {
         return PredefinedTemplates.all + customTemplates
     }
@@ -1164,7 +1175,7 @@ extension AppState {
             zones: zones
         )
         
-        customTemplates = customTemplateStorage.addTemplate(template, to: customTemplates)
+        guard persistCustomTemplates(customTemplates + [template]) else { return false }
         logger.info("Created layout '\(name)' from \(zones.count) windows")
         
         return true
@@ -1204,7 +1215,9 @@ extension AppState {
             button: "Create",
             initial: newLayoutFromWindowsName()
         ) else { return }
-        createLayoutFromWindows(name: name, on: screen)
+        if !createLayoutFromWindows(name: name, on: screen) {
+            showInfoAlert(title: "Couldn’t Save Layout", message: "Your windows are unchanged. Try saving again.")
+        }
     }
     
     func canPopulateTempZonesFromWindows(on screen: NSScreen? = nil) -> Bool {

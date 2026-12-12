@@ -79,7 +79,8 @@ extension AppState {
     }
     
     /// Save the first temp zone as focus zone (used in creation mode)
-    func saveFocusZoneFromTemp() {
+    func saveFocusZoneFromTemp(editedZone: Zone? = nil) {
+        if let editedZone { updateTempZone(editedZone) }
         guard let firstZone = tempZones.first else {
             debugLog("AppState", "No temp zone to save as focus zone")
             return

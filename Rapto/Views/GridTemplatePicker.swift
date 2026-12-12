@@ -16,9 +16,9 @@ struct GridTemplatePicker<TrailingContent: View>: View {
     
     var onAddCustom: (() -> Void)? = nil
     
-    var onDeleteCustom: ((GridTemplate) -> Void)? = nil
+    var onDeleteCustom: ((GridTemplate) -> Bool)? = nil
     
-    var onRenameCustom: ((GridTemplate, String) -> Void)? = nil
+    var onRenameCustom: ((GridTemplate, String) -> Bool)? = nil
     
     /// IDs of custom templates (for showing delete option)
     var customTemplateIDs: Set<UUID> = []
@@ -48,6 +48,7 @@ struct GridTemplatePicker<TrailingContent: View>: View {
     var trailingContent: TrailingContent?
     
     @State private var renamingTemplate: GridTemplate? = nil
+    @State private var deleteFailed = false
     
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -106,13 +107,19 @@ struct GridTemplatePicker<TrailingContent: View>: View {
             reduceTransparency: reduceTransparency
         )
         .padding(.horizontal, 40)
+        .alert("Couldn’t Delete Layout", isPresented: $deleteFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Rapto couldn’t save the change. The layout is still available.")
+        }
         .sheet(item: $renamingTemplate) { template in
             RenameTemplateSheet(
                 template: template,
                 initialName: template.name,
                 onSave: { newName in
-                    onRenameCustom?(template, newName)
+                    guard onRenameCustom?(template, newName) == true else { return false }
                     renamingTemplate = nil
+                    return true
                 },
                 onCancel: {
                     renamingTemplate = nil
@@ -178,7 +185,7 @@ struct GridTemplatePicker<TrailingContent: View>: View {
                 
                 if let onDelete = onDeleteCustom {
                     Button(role: .destructive) {
-                        onDelete(template)
+                        deleteFailed = !onDelete(template)
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
@@ -279,11 +286,12 @@ struct GridTemplatePicker<TrailingContent: View>: View {
 struct RenameTemplateSheet: View {
     let template: GridTemplate
     let initialName: String
-    let onSave: (String) -> Void
+    let onSave: (String) -> Bool
     let onCancel: () -> Void
     
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var name: String = ""
+    @State private var renameFailed = false
     @FocusState private var isNameFocused: Bool
     
     var body: some View {
@@ -295,11 +303,12 @@ struct RenameTemplateSheet: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 250)
                 .focused($isNameFocused)
-                .onSubmit {
-                    if !name.isEmpty {
-                        onSave(name)
-                    }
-                }
+                .onSubmit { save() }
+
+            if renameFailed {
+                Text("Couldn’t save the new name. Try again.")
+                    .foregroundStyle(.orange)
+            }
             
             HStack(spacing: 12) {
                 switch themeManager.current.surfaceStyle {
@@ -307,7 +316,7 @@ struct RenameTemplateSheet: View {
                     Button("Cancel") { onCancel() }
                         .buttonStyle(.neu)
                         .keyboardShortcut(.escape)
-                    Button("Save") { onSave(name) }
+                    Button("Save") { save() }
                         .buttonStyle(.neuPrimary)
                         .keyboardShortcut(.return)
                         .disabled(name.isEmpty)
@@ -315,7 +324,7 @@ struct RenameTemplateSheet: View {
                     Button("Cancel") { onCancel() }
                         .buttonStyle(.glass)
                         .keyboardShortcut(.escape)
-                    Button("Save") { onSave(name) }
+                    Button("Save") { save() }
                         .keyboardShortcut(.return)
                         .disabled(name.isEmpty)
                         .buttonStyle(.glassProminent)
@@ -328,6 +337,11 @@ struct RenameTemplateSheet: View {
             isNameFocused = true
         }
     }
+
+    private func save() {
+        guard !name.isEmpty else { return }
+        renameFailed = !onSave(name)
+    }
 }
 
 // MARK: - Convenience Init (no trailing content)
@@ -338,8 +352,8 @@ extension GridTemplatePicker where TrailingContent == EmptyView {
         selectedTemplate: Binding<GridTemplate?>,
         onSelect: @escaping (GridTemplate) -> Void,
         onAddCustom: (() -> Void)? = nil,
-        onDeleteCustom: ((GridTemplate) -> Void)? = nil,
-        onRenameCustom: ((GridTemplate, String) -> Void)? = nil,
+        onDeleteCustom: ((GridTemplate) -> Bool)? = nil,
+        onRenameCustom: ((GridTemplate, String) -> Bool)? = nil,
         customTemplateIDs: Set<UUID> = [],
         onHideStandard: ((GridTemplate) -> Void)? = nil,
         onUnhideStandard: ((GridTemplate) -> Void)? = nil,
