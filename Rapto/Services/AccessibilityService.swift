@@ -12,6 +12,11 @@ import os.log
 
 private let logger = Logger(subsystem: "app.rapto.mac", category: "AccessibilityService")
 
+/// Private ApplicationServices symbol that maps an `AXUIElement` window directly to its `CGWindowID`,
+/// working even for Electron apps that do not answer the `_AXWindowID` attribute.
+@_silgen_name("_AXUIElementGetWindow")
+private nonisolated func AccessibilityAXGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 class AccessibilityService {
 
     /// Blocks live Accessibility window mutations while running under XCTest so unit tests
@@ -261,23 +266,18 @@ class AccessibilityService {
         let windowCount = windows.count
         logger.debug("Found \(windowCount) AX windows for PID \(window.ownerPID)")
         
-        // PRIORITY 1: Try to match by _AXWindowID (most reliable for same-app windows)
-        // This private attribute returns the CGWindowID, allowing precise matching
+        // PRIORITY 1: Try to match by CGWindowID via _AXUIElementGetWindow or _AXWindowID
+        // (most reliable for same-app windows stacked at the same position)
         var axWindowIDsFound: [CGWindowID] = []
         for axWindow in windows {
-            var axWindowIDRef: CFTypeRef?
-            let idResult = AXUIElementCopyAttributeValue(axWindow, "_AXWindowID" as CFString, &axWindowIDRef)
-            
-            if idResult == .success,
-               let axWindowIDNumber = axWindowIDRef as? NSNumber {
-                let axWindowID = CGWindowID(axWindowIDNumber.uint32Value)
+            if let axWindowID = axWindowID(of: axWindow) {
                 axWindowIDsFound.append(axWindowID)
                 if axWindowID == window.windowID {
                     if let exclude = excludeElements, exclude.contains(ObjectIdentifier(axWindow)) {
-                        logger.debug("⚠️ Matched by _AXWindowID but element already used, skipping")
+                        logger.debug("⚠️ Matched by window ID but element already used, skipping")
                         continue
                     }
-                    debugLog("AccessibilityService", "✅ Matched by _AXWindowID: \(window.windowID)")
+                    debugLog("AccessibilityService", "✅ Matched by window ID: \(window.windowID)")
                     axElementCache[window.windowID] = axWindow
                     return axWindow
                 }
@@ -1273,15 +1273,55 @@ class AccessibilityService {
         return raiseResult == .success || activateResult == .success
     }
     
+    /// Reads the `CGWindowID` of an `AXUIElement` via `_AXUIElementGetWindow` (works for Electron apps)
+    /// with fallback to the `_AXWindowID` attribute.
+    private func axWindowID(of axWindow: AXUIElement) -> CGWindowID? {
+        var wid: CGWindowID = 0
+        if AccessibilityAXGetWindow(axWindow, &wid) == .success, wid != 0 {
+            return wid
+        }
+        var axWindowIDRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axWindow, "_AXWindowID" as CFString, &axWindowIDRef) == .success,
+           let num = axWindowIDRef as? NSNumber {
+            let id = CGWindowID(num.uint32Value)
+            if id != 0 {
+                return id
+            }
+        }
+        return nil
+    }
+
     /// Front-to-back place of a window among the windows (in z-order) whose origin is near `origin`.
     /// Windows elsewhere on the screen don't count: AX windows are matched by position too.
     nonisolated static func zIndex(of windowID: CGWindowID, among windows: [(id: CGWindowID, origin: CGPoint)], near origin: CGPoint, tolerance: CGFloat) -> Int? {
         let colocated = windows.filter { abs($0.origin.x - origin.x) < tolerance && abs($0.origin.y - origin.y) < tolerance }
         return colocated.firstIndex { $0.id == windowID }
     }
+
+    /// Selects the index inside `axWindowIDs` corresponding to `targetWindowID`:
+    /// prefers an exact `_AXUIElementGetWindow`/`_AXWindowID` match, and otherwise maps
+    /// `targetWindowID`'s front-to-back z-order among colocated CG windows onto `colocatedAXIndices`.
+    nonisolated static func selectAXWindowIndexForZOrder(
+        targetWindowID: CGWindowID,
+        axWindowIDs: [CGWindowID?],
+        cgWindows: [(id: CGWindowID, origin: CGPoint)],
+        targetOrigin: CGPoint,
+        tolerance: CGFloat,
+        colocatedAXIndices: [Int]
+    ) -> Int? {
+        if let exactIndex = axWindowIDs.firstIndex(where: { $0 == targetWindowID }) {
+            return exactIndex
+        }
+        guard !colocatedAXIndices.isEmpty,
+              let targetZIndex = zIndex(of: targetWindowID, among: cgWindows, near: targetOrigin, tolerance: tolerance) else {
+            return nil
+        }
+        let clamped = min(targetZIndex, colocatedAXIndices.count - 1)
+        return colocatedAXIndices[clamped]
+    }
     
-    /// Raise a specific window by its CGWindowID using z-order matching
-    /// This method finds the target window's position in z-order and uses the correct skipCount
+    /// Raise a specific window by its CGWindowID using exact ID matching (`_AXUIElementGetWindow` /
+    /// `_AXWindowID`) with a minimized-safe z-order fallback for apps that omit window IDs.
     @discardableResult
     func raiseWindowByZOrder(_ window: WindowInfo) -> Bool {
         guard allowsWindowControl else { return false }
@@ -1306,6 +1346,15 @@ class AccessibilityService {
             return false
         }
         
+        let axWindowIDs = axWindows.map { axWindowID(of: $0) }
+        if let exactIndex = axWindowIDs.firstIndex(where: { $0 == window.windowID }) {
+            let targetAXWindow = axWindows[exactIndex]
+            let raiseResult = AXUIElementPerformAction(targetAXWindow, kAXRaiseAction as CFString)
+            AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            debugLog("AccessibilityService", "Raised window \(window.windowID) by window ID: \(raiseResult == .success)")
+            return raiseResult == .success
+        }
+
         let cgWindowList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let appCGWindows = cgWindowList.filter { dict in
             guard let pid = dict[kCGWindowOwnerPID as String] as? Int32,
@@ -1316,18 +1365,6 @@ class AccessibilityService {
         
         debugLog("AccessibilityService", "Found \(axWindows.count) AX windows, \(appCGWindows.count) CG windows for PID \(window.ownerPID)")
         
-        for axWindow in axWindows {
-            var axWindowIDRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(axWindow, "_AXWindowID" as CFString, &axWindowIDRef) == .success,
-               let axWindowID = axWindowIDRef as? NSNumber,
-               CGWindowID(axWindowID.uint32Value) == window.windowID {
-                let raiseResult = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
-                AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-                debugLog("AccessibilityService", "Raised window \(window.windowID) by _AXWindowID: \(raiseResult == .success)")
-                return raiseResult == .success
-            }
-        }
-        
         let cgWindows: [(id: CGWindowID, origin: CGPoint)] = appCGWindows.compactMap { dict in
             guard let windowID = dict[kCGWindowNumber as String] as? CGWindowID,
                   let boundsDict = dict[kCGWindowBounds as String] as? NSDictionary,
@@ -1337,48 +1374,45 @@ class AccessibilityService {
         let targetOrigin = cgWindows.first { $0.id == window.windowID }?.origin ?? window.frame.origin
         let tolerance: CGFloat = 50
         
-        guard let targetZIndex = Self.zIndex(of: window.windowID, among: cgWindows, near: targetOrigin, tolerance: tolerance) else {
-            debugLog("AccessibilityService", "⚠️ Window not in CG list, using standard raise")
-            return raiseWindow(window)
-        }
-        
-        debugLog("AccessibilityService", "Target window \(window.windowID) z-index at its position: \(targetZIndex)")
-        
-        var matchingAXWindows: [AXUIElement] = []
-        
-        for axWindow in axWindows {
+        var colocatedAXIndices: [Int] = []
+        for (index, axWindow) in axWindows.enumerated() {
+            // Skip minimized AX windows so indices align with `.optionOnScreenOnly` CG z-order.
+            var minimizedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axWindow, kAXMinimizedAttribute as CFString, &minimizedRef) == .success,
+               let minimized = minimizedRef as? Bool,
+               minimized {
+                continue
+            }
             var positionRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &positionRef) == .success,
                   let posValue = positionRef else {
                 continue
             }
-            
             var position = CGPoint.zero
             guard AXValueGetValue(posValue as! AXValue, .cgPoint, &position) else {
                 continue
             }
-            
-            let positionMatches = abs(position.x - targetOrigin.x) < tolerance &&
-                                 abs(position.y - targetOrigin.y) < tolerance
-            
-            if positionMatches {
-                matchingAXWindows.append(axWindow)
+            if abs(position.x - targetOrigin.x) < tolerance && abs(position.y - targetOrigin.y) < tolerance {
+                colocatedAXIndices.append(index)
             }
         }
         
-        debugLog("AccessibilityService", "Found \(matchingAXWindows.count) AX windows at position")
+        debugLog("AccessibilityService", "Found \(colocatedAXIndices.count) non-minimized AX windows at position")
         
-        // Use targetZIndex as skipCount (AX windows list should be in same z-order)
-        let skipCount = min(targetZIndex, matchingAXWindows.count - 1)
-        
-        guard skipCount >= 0 && skipCount < matchingAXWindows.count else {
-            debugLog("AccessibilityService", "⚠️ Invalid skipCount \(skipCount), using standard raise")
+        guard let selectedIndex = Self.selectAXWindowIndexForZOrder(
+            targetWindowID: window.windowID,
+            axWindowIDs: axWindowIDs,
+            cgWindows: cgWindows,
+            targetOrigin: targetOrigin,
+            tolerance: tolerance,
+            colocatedAXIndices: colocatedAXIndices
+        ) else {
+            debugLog("AccessibilityService", "⚠️ Could not match window \(window.windowID) by z-order, using standard raise")
             return raiseWindow(window)
         }
         
-        let targetAXWindow = matchingAXWindows[skipCount]
-        
-        debugLog("AccessibilityService", "Raising window at z-index \(skipCount)")
+        let targetAXWindow = axWindows[selectedIndex]
+        debugLog("AccessibilityService", "Raising AX window[\(selectedIndex)] for target \(window.windowID)")
         
         let raiseResult = AXUIElementPerformAction(targetAXWindow, kAXRaiseAction as CFString)
         AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)

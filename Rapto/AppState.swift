@@ -994,6 +994,17 @@ class AppState: ObservableObject {
     var pauseSnapshotWindowsProvider: (() -> [WindowInfo])? = nil
     var pauseSnapshotShownAtRealFrame: ((WindowInfo) -> Bool)? = nil
 
+    /// Tracks recent slot cycles so rapid consecutive presses step cleanly before macOS updates frontmost state.
+    var pendingSlotCycles: [String: (fromWindowID: CGWindowID, toWindowID: CGWindowID, date: Date)] = [:]
+
+    /// Optional test seams for deterministic window action / CLI command unit tests without live CG/AX calls.
+    var activeWindowsProvider: (() -> [WindowInfo])? = nil
+    var frontmostAppPIDProvider: (() -> pid_t?)? = nil
+    var focusedWindowPositionProvider: ((pid_t) -> CGPoint?)? = nil
+    var actionRaiseWindowHandler: ((WindowInfo, Bool) -> Bool)? = nil
+    var actionSetWindowFramesHandler: (([AccessibilityService.BatchFrameTarget]) -> [CGWindowID: Bool])? = nil
+    var actionPositionWindowHandler: ((WindowInfo, Int, String) -> Bool)? = nil
+
     /// New installs show the menu bar icon by default so Rapto stays reachable on notched MacBooks
     /// where the Desktops Bar hides under the notch. Existing installs set up before this default keep it off.
     nonisolated static func menuBarIconForInstallWithoutSavedPreference(hasCompletedOnboarding: Bool) -> Bool {

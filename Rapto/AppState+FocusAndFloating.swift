@@ -358,26 +358,45 @@ extension AppState {
         SettingsWindowDetector.shared.start()
     }
     
-    func toggleFloatingWindow() {
-        guard !isPaused else { return }
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
+    @discardableResult
+    func toggleFloatingWindow() -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        guard floatingWindowService != nil else {
+            return .failed("Floating window service is unavailable.")
+        }
+        guard let frontPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
             debugLog("AppState"," No frontmost application")
-            return
+            return .failed("No active window found to float.")
         }
         
-        let windows = windowManager.enumerateWindows()
-        guard let frontWindow = windows.first(where: { $0.ownerPID == frontApp.processIdentifier }) else {
-            debugLog("AppState"," No window found for frontmost app")
-            return
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        let frontWindow: WindowInfo?
+        if let frontID = spaceBarController.frontmostWindowID(),
+           let exact = windows.first(where: { $0.windowID == frontID && $0.ownerPID == frontPID }) {
+            frontWindow = exact
+        } else {
+            frontWindow = windows.first(where: { $0.ownerPID == frontPID })
         }
-        toggleFloating(frontWindow)
+        guard let frontWindow else {
+            debugLog("AppState"," No window found for frontmost app")
+            return .failed("No active window found to float.")
+        }
+        return toggleFloating(frontWindow)
     }
     
-    func toggleFloating(_ frontWindow: WindowInfo) {
-        guard !isPaused else { return }
-        if floatingWindowService?.isFloating(windowID: frontWindow.windowID) == true {
-            floatingWindowService?.unfloat(window: frontWindow)
-            return
+    @discardableResult
+    func toggleFloating(_ frontWindow: WindowInfo) -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        guard let floatingWindowService else {
+            return .failed("Floating window service is unavailable.")
+        }
+        if floatingWindowService.isFloating(windowID: frontWindow.windowID) {
+            floatingWindowService.unfloat(window: frontWindow)
+            return .performed("Unfloated \(frontWindow.ownerName)")
         }
         
         let windowScreen = screenManager.screen(for: frontWindow)
@@ -413,7 +432,7 @@ extension AppState {
             groupIndicatorManager?.updateIndicators()
         }
         
-        floatingWindowService?.float(
+        floatingWindowService.float(
             window: frontWindow,
             slotIndex: slotIndex,
             wasGrouped: wasGrouped,
@@ -426,6 +445,7 @@ extension AppState {
         } else {
             autoTilingService?.forgetWindow(frontWindow.windowID)
         }
+        return .performed("Floated \(frontWindow.ownerName)")
     }
     
     /// Safely restores an unfloated window (or one returning from Dock/fullscreen) based on live

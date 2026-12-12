@@ -265,41 +265,37 @@ extension AppState {
     /// This recalculates zone frames from the template and repositions all windows,
     /// undoing any manual moves or resizes the user has made
     /// Only affects the screen where the focused window is located
-    func restoreLayoutToOriginal() {
+    @discardableResult
+    func restoreLayoutToOriginal() -> RaptoActionResult {
         guard !isPaused else {
             debugLog("AppState", " restoreLayoutToOriginal ignored while paused")
-            return
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
-            logger.warning("No frontmost application for restore")
-            return
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        let focusedPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let screen: NSScreen
+        if let focusedPID,
+           let focusedWindow = windows.first(where: { $0.ownerPID == focusedPID }) {
+            screen = screenManager.screen(for: focusedWindow)
+        } else {
+            screen = screenManager.activeScreen()
         }
-        
-        let windows = windowManager.enumerateWindows()
-        guard let focusedWindow = windows.first(where: { $0.ownerPID == focusedApp.processIdentifier }) else {
-            logger.warning("No window found for frontmost app")
-            return
-        }
-        
-        let screen = screenManager.screen(for: focusedWindow)
         let screenID = screenManager.identifier(for: screen)
-        
+        let screenSpaceID = spaceID(for: screen)
         let screenState = layoutManager.state(forScreenID: screenID)
-        guard screenState.isActive else {
+        guard screenState.isActive, screenState.belongsTo(spaceID: screenSpaceID) else {
             logger.warning("No active layout on screen \(screenID) to restore")
             debugLog("AppState", " restoreLayoutToOriginal: No active layout on screen \(screenID)")
-            return
+            return .failed("No active layout on \(screen.localizedName) to restore.")
         }
         
         guard let template = screenState.template else {
             logger.warning("No template in active layout on screen \(screenID)")
             debugLog("AppState", " restoreLayoutToOriginal: No template on screen \(screenID)")
-            return
+            return .failed("No active layout on \(screen.localizedName) to restore.")
         }
         
-        let screenSpaceID = spaceID(for: screen)
-        let currentWindows = windowManager.enumerateWindows()
-        let windowsOnScreen = excludingFloatingWindows(filterWindowsOnScreen(currentWindows, screen: screen))
+        let windowsOnScreen = excludingFloatingWindows(filterWindowsOnScreen(windows, screen: screen))
         var layoutStateToRestore = screenState
         
         if let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID) {
@@ -339,7 +335,13 @@ extension AppState {
         let allWindowsToRestore = layoutStateToRestore.slots.enumerated().flatMap { slotIndex, slot in
             slotIndex < originalFrames.count ? excludingFloatingWindows(slot.windows) : []
         }
-        let axCache = accessibilityService.batchGetAXWindows(for: allWindowsToRestore)
+        guard !allWindowsToRestore.isEmpty else {
+            return .failed("No windows to restore in '\(template.name)' on \(screen.localizedName).")
+        }
+
+        let axCache: [CGWindowID: AXUIElement] = actionSetWindowFramesHandler == nil
+            ? accessibilityService.batchGetAXWindows(for: allWindowsToRestore)
+            : [:]
         var batchTargets: [AccessibilityService.BatchFrameTarget] = []
         batchTargets.reserveCapacity(allWindowsToRestore.count)
 
@@ -360,11 +362,20 @@ extension AppState {
             }
         }
 
+        guard !batchTargets.isEmpty else {
+            return .failed("No windows to restore in '\(template.name)' on \(screen.localizedName).")
+        }
+
         var startedTransition = false
-        let results = accessibilityService.batchSetWindowFrames(batchTargets) { [weak self] in
-            startedTransition = true
-            self?.windowHighlightService?.beginLayoutTransition()
-            self?.groupIndicatorManager?.hideAll()
+        let results: [CGWindowID: Bool]
+        if let actionSetWindowFramesHandler {
+            results = actionSetWindowFramesHandler(batchTargets)
+        } else {
+            results = accessibilityService.batchSetWindowFrames(batchTargets) { [weak self] in
+                startedTransition = true
+                self?.windowHighlightService?.beginLayoutTransition()
+                self?.groupIndicatorManager?.hideAll()
+            }
         }
         for slot in layoutStateToRestore.slots where slot.windows.count >= 2 {
             if let primary = slot.primaryWindow,
@@ -380,9 +391,13 @@ extension AppState {
             windowHighlightService?.endLayoutTransition()
         }
         
+        guard restoredCount > 0 else {
+            return .failed("Could not restore any windows in '\(template.name)' on \(screen.localizedName).")
+        }
+
         let updatedScreenState = layoutManager.state(forScreenID: screenID)
         let managedIDs = updatedScreenState.managedWindowIDs
-        let freshWindows = windowManager.enumerateWindows()
+        let freshWindows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
         let managedWindows = freshWindows.filter { managedIDs.contains($0.windowID) }
         windowResizeService?.setManagedLayout(windows: managedWindows)
         
@@ -390,6 +405,7 @@ extension AppState {
         
         logger.info("Restored \(restoredCount) windows on screen \(screenID) to original template positions")
         debugLog("AppState", " restoreLayoutToOriginal: Restored \(restoredCount) windows on screen \(screenID)")
+        return .performed("Restored layout '\(template.name)'")
     }
 
     // MARK: - Permission Methods
@@ -496,14 +512,15 @@ extension AppState {
         windowsOnOtherDisplays = all.filter { !isHere($0) }
     }
     
-    func toggleOverlay() {
+    @discardableResult
+    func toggleOverlay() -> RaptoActionResult {
         if isOverlayVisible {
             dismissOverlay()
-            return
+            return .performed("Closed layout overlay")
         }
         guard !isPaused else {
             debugLog("AppState", " Not opening the overlay while paused")
-            return
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
         refreshAccessibilityPermission()
         let screen = screenManager.activeScreen()
@@ -511,8 +528,10 @@ extension AppState {
         case .showAutoTilingNotice(let message):
             debugLog("AppState", " Not opening the overlay: Auto-tiling picks the layout on this screen")
             spaceBarController.showNotice(message, on: screen)
+            return .failed(message)
         case .toggleVisibility:
             isOverlayVisible.toggle()
+            return .performed("Opened layout overlay")
         }
     }
     

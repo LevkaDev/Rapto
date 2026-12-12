@@ -57,8 +57,18 @@ enum Scripting {
             return false
         }
         debugLog("Scripting", "focus window: '\(entry.appName)' window \(id) on desktop \(entry.desktopNumber)")
-        spaceBar.focusWindow(entry.window, on: entry.spaceID, displayID: entry.displayID)
-        return true
+        switch spaceBar.focusWindowResult(
+            entry.window,
+            on: entry.spaceID,
+            displayID: entry.displayID,
+            isOnCurrentDesktop: entry.isOnCurrentDesktop
+        ) {
+        case .success:
+            return true
+        case .failure(let error):
+            debugLog("Scripting", "focus window \(id) failed: \(error.message)")
+            return false
+        }
     }
 
     // MARK: - Desktop: mode and layout

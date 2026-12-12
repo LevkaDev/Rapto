@@ -156,6 +156,11 @@ class DragSnapService: ObservableObject {
     /// Snapped windows on inactive desktops whose zoneFrame was rescaled during a display resolution change
     /// and that must be moved once the user switches back to their desktop.
     private var pendingRescaleWindowIDs = Set<CGWindowID>()
+    /// Stable ring order per Drag to Snap group key so forward and backward cycling walk all 3+ windows
+    /// deterministically and opposite directions are exact inverses even though raising only moves a window to z-index 0.
+    private var groupCycleOrders: [String: [CGWindowID]] = [:]
+    private var pendingGroupCycles: [String: (fromWindowID: CGWindowID, toWindowID: CGWindowID, date: Date)] = [:]
+    nonisolated static let pendingCycleLifetime: TimeInterval = 0.35
     
     private var isResizingWindow = false
     private let observeMouseEvents: Bool
@@ -259,6 +264,8 @@ class DragSnapService: ObservableObject {
         layoutPicker.hide()
         resetDragState()
         activeScreens.removeAll()
+        groupCycleOrders.removeAll()
+        pendingGroupCycles.removeAll()
         isActive = false
     }
     
@@ -291,6 +298,53 @@ class DragSnapService: ObservableObject {
             guard members.count >= 2, let first = members.first?.value else { return nil }
             return SnapGroup(key: key, screenID: first.screenID, frame: first.zoneFrame, windowIDs: Set(members.map(\.key)))
         }
+    }
+
+    /// Selects the next window in a Drag to Snap group in `direction` using a stable ring order,
+    /// handling 3+ windows cleanly in both directions and rapid consecutive presses before CG z-order updates.
+    func nextWindowInSnapGroup(
+        groupKey: String,
+        memberIDsInZOrder: [CGWindowID],
+        currentWindowID: CGWindowID,
+        direction: CycleDirection,
+        now: Date = Date()
+    ) -> CGWindowID? {
+        guard memberIDsInZOrder.count > 1 else {
+            groupCycleOrders.removeValue(forKey: groupKey)
+            pendingGroupCycles.removeValue(forKey: groupKey)
+            return nil
+        }
+
+        let liveSet = Set(memberIDsInZOrder)
+        var order = (groupCycleOrders[groupKey] ?? []).filter { liveSet.contains($0) }
+        let existing = Set(order)
+        order.append(contentsOf: memberIDsInZOrder.filter { !existing.contains($0) })
+        groupCycleOrders[groupKey] = order
+
+        var anchorID = currentWindowID
+        if let pending = pendingGroupCycles[groupKey],
+           now.timeIntervalSince(pending.date) < Self.pendingCycleLifetime,
+           liveSet.contains(pending.toWindowID),
+           currentWindowID == pending.fromWindowID {
+            anchorID = pending.toWindowID
+        }
+
+        let currentIndex = order.firstIndex(of: anchorID) ?? 0
+        let nextIndex: Int
+        switch direction {
+        case .forward:
+            nextIndex = (currentIndex + 1) % order.count
+        case .backward:
+            nextIndex = (currentIndex - 1 + order.count) % order.count
+        }
+        let nextID = order[nextIndex]
+        pendingGroupCycles[groupKey] = (fromWindowID: currentWindowID, toWindowID: nextID, date: now)
+        return nextID
+    }
+
+    func pruneSnapGroupCycleOrders(activeKeys: Set<String>) {
+        groupCycleOrders = groupCycleOrders.filter { activeKeys.contains($0.key) }
+        pendingGroupCycles = pendingGroupCycles.filter { activeKeys.contains($0.key) }
     }
     
     private func groupKey(of snapped: SnappedWindow) -> String {

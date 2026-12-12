@@ -633,6 +633,37 @@ final class SpaceBarController: ObservableObject {
     private var spaceBecameCurrent: [String: (id: UInt64, at: Date)] = [:]
     private var isMovingWindow = false
 
+    /// Optional test seams for deterministic CLI / URL desktop action testing without live CG/AX calls.
+    var snapshotProvider: (() -> [SpaceBarDisplay])?
+    var accessibilityTrustedProvider: (() -> Bool)?
+    var isOnAllDesktopsProvider: ((CGWindowID) -> Bool)?
+    var frontmostPIDProvider: (() -> pid_t?)?
+    var focusedWindowIDProvider: ((pid_t) -> CGWindowID?)?
+    var liveWindowResolver: ((SpaceBarWindowRef?, pid_t, UInt64, String) -> SpaceBarWindowRef?)?
+    var moveInitiator: ((SpaceBarWindowRef, UInt64, String, UInt64?) -> Void)?
+    var switchInitiator: ((UInt64, String) -> Void)?
+    var focusInitiator: ((SpaceBarWindowRef, UInt64, String) -> Void)?
+
+    private static var isRunningUnderXCTest: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    }
+
+    private func beepIfInteractive() {
+        guard !Self.isRunningUnderXCTest else { return }
+        NSSound.beep()
+    }
+
+    private func isAccessibilityTrusted() -> Bool {
+        accessibilityTrustedProvider?() ?? AXIsProcessTrusted()
+    }
+
+    private func readSnapshot(rememberOrder: Bool) -> [SpaceBarDisplay] {
+        if let snapshotProvider {
+            return snapshotProvider()
+        }
+        return makeSnapshot(rememberOrder: rememberOrder)
+    }
+
     // MARK: - Workaround: Rapto's own drag watchers react to the mouse events of a move
     // Cause: A move presses, drags and releases the mouse by itself, sometimes several times.
     //        To the services that watch the user's drags these look like the user's own: a
@@ -824,7 +855,7 @@ final class SpaceBarController: ObservableObject {
     /// Current desktop number (1-based) and regular desktop count for a display,
     /// reading live Spaces state even when the Desktops Bar is turned off.
     func desktopSummary(forDisplayID displayID: String) -> (currentNumber: Int, totalCount: Int)? {
-        guard let display = makeSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
+        guard let display = readSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
             return nil
         }
         let desktops = display.spaces.filter { !$0.isFullScreen }
@@ -838,9 +869,23 @@ final class SpaceBarController: ObservableObject {
     /// Works even when the Desktops Bar is hidden.
     @discardableResult
     func switchDesktop(to target: SpaceBarMoveTarget, onDisplayID displayID: String) -> Bool {
-        guard !isPaused else { return false }
-        guard let display = makeSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
-            return false
+        if case .success = switchDesktopResult(to: target, onDisplayID: displayID) {
+            return true
+        }
+        return false
+    }
+
+    /// Switch to a numbered, next, or previous regular desktop on `displayID`, returning an explicit
+    /// error when paused, missing Accessibility permission, or targeting a nonexistent desktop.
+    func switchDesktopResult(
+        to target: SpaceBarMoveTarget,
+        onDisplayID displayID: String
+    ) -> Result<String, RaptoCommandError> {
+        guard !isPaused else {
+            return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
+        }
+        guard let display = readSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
+            return .failure(RaptoCommandError("No matching desktop on the active display.", exitCode: 1))
         }
         let desktops = display.spaces.filter { !$0.isFullScreen }
         let destination: SpaceBarSpace?
@@ -854,11 +899,22 @@ final class SpaceBarController: ObservableObject {
                 .map { $0 + step }
                 .flatMap { desktops.indices.contains($0) ? desktops[$0] : nil }
         }
-        guard let destination else { return false }
-        if !destination.isCurrent {
+        guard let destination else {
+            return .failure(RaptoCommandError("No matching desktop on the active display.", exitCode: 1))
+        }
+        if destination.isCurrent {
+            return .success("Already on Desktop \(destination.number)")
+        }
+        guard isAccessibilityTrusted() else {
+            askForSwitchPermissionIfNeeded()
+            return .failure(RaptoCommandError("Cannot switch desktops: Accessibility permission is turned off.", exitCode: 1))
+        }
+        if let switchInitiator {
+            switchInitiator(destination.id, displayID)
+        } else {
             switchTo(spaceID: destination.id, displayID: displayID)
         }
-        return true
+        return .success("Switched to Desktop \(destination.number)")
     }
 
     /// Toggles Window Flow for the display owning this bar.
@@ -947,26 +1003,43 @@ final class SpaceBarController: ObservableObject {
     /// Move the app's front window on one desktop to another desktop. With `follow`,
     /// the user ends up on the target desktop. Otherwise they stay where they were.
     func move(_ glyph: SpaceBarGlyph, from sourceID: UInt64, to targetID: UInt64, displayID: String, follow: Bool) {
-        guard !isPaused else { return }
+        guard !isPaused, sourceID != targetID else { return }
         onUserUsedDesktopsBar?()
         let spaces = displays.first { $0.id == displayID }?.spaces ?? []
-        move(glyph, from: sourceID, to: targetID, displayID: displayID, follow: follow, spaces: spaces)
+        _ = move(glyph, from: sourceID, to: targetID, displayID: displayID, follow: follow, spaces: spaces)
     }
 
     /// Move the front window to another desktop of its display, the way a drag on the pill does.
     /// Works with the pill turned off too, so it reads the desktops itself.
     func moveFrontWindow(to target: SpaceBarMoveTarget) {
-        _ = moveFrontWindow(to: target, followOverride: nil)
+        _ = moveFrontWindowResult(to: target, followOverride: nil)
     }
 
     @discardableResult
     func moveFrontWindow(to target: SpaceBarMoveTarget, followOverride: Bool?) -> Bool {
-        guard !isPaused, !isMovingWindow,
-              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+        if case .success = moveFrontWindowResult(to: target, followOverride: followOverride) {
+            return true
+        }
+        return false
+    }
+
+    func moveFrontWindowResult(
+        to target: SpaceBarMoveTarget,
+        followOverride: Bool?
+    ) -> Result<String, RaptoCommandError> {
+        guard !isPaused else {
+            return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
+        }
+        guard !isMovingWindow else {
+            return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
+        }
+        guard let pid = frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            return .failure(RaptoCommandError("No frontmost window found to move.", exitCode: 1))
+        }
         let focusedID = focusedWindowID(pid: pid)
         // Windows come front to back, so without a focused window the app's first one is the front one
         var found: (display: SpaceBarDisplay, source: SpaceBarSpace, glyph: SpaceBarGlyph, window: SpaceBarWindowRef)?
-        for display in makeSnapshot(rememberOrder: false) {
+        for display in readSnapshot(rememberOrder: false) {
             for space in display.spaces where space.isCurrent {
                 guard let glyph = space.glyphs.first(where: { $0.pid == pid }),
                       let window = glyph.windows.first(where: { focusedID == nil || $0.windowID == focusedID }) else { continue }
@@ -975,10 +1048,15 @@ final class SpaceBarController: ObservableObject {
             }
             if found != nil { break }
         }
-        guard let found, !found.source.isFullScreen else {
+        guard let found else {
             logger.notice("Move by shortcut: no front window on a desktop")
-            NSSound.beep()
-            return false
+            beepIfInteractive()
+            return .failure(RaptoCommandError("No frontmost window found on a desktop to move.", exitCode: 1))
+        }
+        guard !found.source.isFullScreen else {
+            logger.notice("Move by shortcut: front window is in full screen")
+            beepIfInteractive()
+            return .failure(RaptoCommandError("\(found.glyph.appName) is in full screen and cannot be moved to a desktop.", exitCode: 1))
         }
         let desktops = found.display.spaces.filter { !$0.isFullScreen }
         let destination: SpaceBarSpace?
@@ -992,13 +1070,18 @@ final class SpaceBarController: ObservableObject {
         }
         guard let destination else {
             logger.notice("Move by shortcut: no such desktop on this display")
-            NSSound.beep()
-            return false
+            beepIfInteractive()
+            return .failure(RaptoCommandError("No matching desktop on \(found.glyph.appName)'s display.", exitCode: 1))
         }
         let glyph = SpaceBarGlyph(pid: pid, appName: found.glyph.appName, icon: found.glyph.icon, windows: [found.window])
-        move(glyph, from: found.source.id, to: destination.id, displayID: found.display.id,
-             follow: followOverride ?? movesFollowWindow, spaces: found.display.spaces)
-        return true
+        return move(
+            glyph,
+            from: found.source.id,
+            to: destination.id,
+            displayID: found.display.id,
+            follow: followOverride ?? movesFollowWindow,
+            spaces: found.display.spaces
+        )
     }
 
     /// Move a specific app (by name or bundle identifier) or window ID to another desktop on its display,
@@ -1016,7 +1099,7 @@ final class SpaceBarController: ObservableObject {
             return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
         }
 
-        let snapshot = makeSnapshot(rememberOrder: false)
+        let snapshot = readSnapshot(rememberOrder: false)
         typealias Match = (display: SpaceBarDisplay, source: SpaceBarSpace, glyph: SpaceBarGlyph, window: SpaceBarWindowRef)
 
         var match: Match?
@@ -1094,10 +1177,6 @@ final class SpaceBarController: ObservableObject {
             return .failure(RaptoCommandError("No matching desktop on \(found.glyph.appName)'s display.", exitCode: 1))
         }
 
-        if destination.id == found.source.id {
-            return .success("\(found.glyph.appName) is already on Desktop \(destination.number)")
-        }
-
         let singleGlyph = SpaceBarGlyph(
             pid: found.glyph.pid,
             bundleIdentifier: found.glyph.bundleIdentifier,
@@ -1105,7 +1184,7 @@ final class SpaceBarController: ObservableObject {
             icon: found.glyph.icon,
             windows: [found.window]
         )
-        move(
+        return move(
             singleGlyph,
             from: found.source.id,
             to: destination.id,
@@ -1113,7 +1192,6 @@ final class SpaceBarController: ObservableObject {
             follow: followOverride ?? movesFollowWindow,
             spaces: found.display.spaces
         )
-        return .success("Moving \(found.glyph.appName) to Desktop \(destination.number)")
     }
 
     /// Whether that desktop is the one shown on its display right now.
@@ -1123,11 +1201,14 @@ final class SpaceBarController: ObservableObject {
 
     /// The window that has the keyboard, read from the app in front.
     func frontmostWindowID() -> CGWindowID? {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
+        guard let pid = frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
         return focusedWindowID(pid: pid)
     }
 
     private func focusedWindowID(pid: pid_t) -> CGWindowID? {
+        if let focusedWindowIDProvider {
+            return focusedWindowIDProvider(pid)
+        }
         guard AppResponsiveness.isResponding(pid) else { return nil }
         let application = AXUIElementCreateApplication(pid)
         var value: CFTypeRef?
@@ -1153,10 +1234,13 @@ final class SpaceBarController: ObservableObject {
     private func resolveLiveWindow(
         _ preferred: SpaceBarWindowRef?, pid: pid_t, on spaceID: UInt64, displayID: String
     ) -> SpaceBarWindowRef? {
+        if let liveWindowResolver {
+            return liveWindowResolver(preferred, pid, spaceID, displayID)
+        }
         if let preferred, isOrderedIn(preferred.windowID), self.window(preferred.windowID, isOn: spaceID) {
             return preferred
         }
-        let liveWindows = makeSnapshot(rememberOrder: false)
+        let liveWindows = readSnapshot(rememberOrder: false)
             .first { $0.id == displayID }?
             .spaces.first { $0.id == spaceID }?
             .glyphs.first { $0.pid == pid }?
@@ -1170,22 +1254,43 @@ final class SpaceBarController: ObservableObject {
         return resolved
     }
 
+    @discardableResult
     private func move(
         _ glyph: SpaceBarGlyph, from sourceID: UInt64, to targetID: UInt64, displayID: String, follow: Bool,
         spaces: [SpaceBarSpace]
-    ) {
-        guard sourceID != targetID, !isMovingWindow,
-              let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID) else { return }
-        guard AXIsProcessTrusted() else {
+    ) -> Result<String, RaptoCommandError> {
+        guard !isPaused else {
+            return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
+        }
+        guard !isMovingWindow else {
+            return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
+        }
+        guard let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID) else {
+            return .failure(RaptoCommandError("\(glyph.appName) is no longer open on that desktop.", exitCode: 1))
+        }
+        // A window assigned to All Desktops in the Dock is on every desktop already and cannot be moved to one
+        if refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) {
+            return .failure(RaptoCommandError("\(glyph.appName) is assigned to All Desktops and cannot be moved to a single desktop.", exitCode: 1))
+        }
+        let targetDesktopNumber = spaces.first { $0.id == targetID }?.number
+        if sourceID == targetID {
+            let label = targetDesktopNumber.map { "Desktop \($0)" } ?? "that desktop"
+            return .success("\(glyph.appName) is already on \(label)")
+        }
+        guard isAccessibilityTrusted() else {
             logger.notice("Move: not trusted for accessibility")
             askForSwitchPermissionIfNeeded()
-            return
+            return .failure(RaptoCommandError("Cannot move windows between desktops: Accessibility permission is turned off.", exitCode: 1))
         }
         logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) from \(sourceID) to \(targetID), follow \(follow)")
-        // A window assigned to All Desktops in the Dock is on both already and cannot be moved
-        if refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) { return }
-        let current = desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
+        let current = spaces.first(where: \.isCurrent)?.id
+            ?? desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
         let home = follow ? targetID : current
+        let destinationLabel = targetDesktopNumber.map { "Desktop \($0)" } ?? "the requested desktop"
+        if let moveInitiator {
+            moveInitiator(window, targetID, displayID, home)
+            return .success("Moving \(glyph.appName) to \(destinationLabel)")
+        }
         let keys = (
             source: spaces.first { $0.id == sourceID }?.key,
             target: spaces.first { $0.id == targetID }?.key
@@ -1193,7 +1298,7 @@ final class SpaceBarController: ObservableObject {
         if current == sourceID, self.window(window.windowID, isOn: sourceID) {
             clearPendingAction(notify: .cancelled)
             beginMove(window, to: targetID, displayID: displayID, home: home, keys: keys)
-            return
+            return .success("Moving \(glyph.appName) to \(destinationLabel)")
         }
         // Pull an App-Napped app on the background desktop awake while macOS runs the desktop switch
         preWakeApp(pid: window.pid)
@@ -1206,6 +1311,7 @@ final class SpaceBarController: ObservableObject {
             self.beginMove(live, to: targetID, displayID: displayID, home: home, keys: keys)
             return true
         }
+        return .success("Moving \(glyph.appName) to \(destinationLabel)")
     }
 
     private let hint = SpaceBarHint()
@@ -1225,13 +1331,16 @@ final class SpaceBarController: ObservableObject {
 
     /// Assigned to All Desktops in the Dock: one window with one frame on every desktop.
     func isOnAllDesktops(_ windowID: CGWindowID) -> Bool {
-        spaceIDs(for: windowID, connection: SpaceBarMainConnectionID()).count > 1
+        if let isOnAllDesktopsProvider {
+            return isOnAllDesktopsProvider(windowID)
+        }
+        return spaceIDs(for: windowID, connection: SpaceBarMainConnectionID()).count > 1
     }
 
     /// A window assigned to All Desktops in the Dock is on every desktop and cannot be moved to one.
     /// Says so instead of acting out a move that changes nothing.
     private func refuseIfOnAllDesktops(window: SpaceBarWindowRef, appName: String, displayID: String) -> Bool {
-        guard spaceIDs(for: window.windowID, connection: SpaceBarMainConnectionID()).count > 1 else { return false }
+        guard isOnAllDesktops(window.windowID) else { return false }
         logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) is on all desktops")
         showOnAllDesktopsHint(appName: appName, displayID: displayID)
         return true
@@ -1253,6 +1362,7 @@ final class SpaceBarController: ObservableObject {
     /// A message from Rapto that belongs to no single control: under the bar when this display
     /// shows one, else at the top of the screen.
     func showNotice(_ text: String, on screen: NSScreen) {
+        guard !Self.isRunningUnderXCTest else { return }
         hint.show(text, below: barAnchor(on: screen), on: screen, look: lookForHint(on: screen))
     }
 
@@ -1388,7 +1498,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func showOnAllDesktopsHint(appName: String, displayID: String) {
-        NSSound.beep()
+        beepIfInteractive()
         guard let panel = panels[displayID], let screen = screen(forDisplayID: displayID) else { return }
         hint.show(
             "\(appName) is shown on all desktops, so it cannot be moved to one. "
@@ -3191,7 +3301,7 @@ final class SpaceBarController: ObservableObject {
 
     /// macOS drops the desktop swipe unless this app is allowed to control the computer.
     private func askForSwitchPermissionIfNeeded() {
-        guard !AXIsProcessTrusted(), !didAskForSwitchPermission else { return }
+        guard !Self.isRunningUnderXCTest, !AXIsProcessTrusted(), !didAskForSwitchPermission else { return }
         didAskForSwitchPermission = true
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
@@ -4900,6 +5010,33 @@ final class SpaceBarController: ObservableObject {
             ))
         }
         return entries
+    }
+
+    /// Bring one window to the front, switching to its desktop first if that desktop is hidden.
+    /// Returns an explicit error when paused or when switching desktops without Accessibility permission.
+    func focusWindowResult(
+        _ window: SpaceBarWindowRef,
+        on spaceID: UInt64,
+        displayID: String,
+        isOnCurrentDesktop: Bool? = nil,
+        fastSettle: Bool = false,
+        completion: (() -> Void)? = nil
+    ) -> Result<Void, RaptoCommandError> {
+        guard !isPaused else {
+            return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
+        }
+        let onCurrent = isOnCurrentDesktop ?? spaceIsCurrent(spaceID, on: displayID)
+        if !onCurrent && !isAccessibilityTrusted() {
+            askForSwitchPermissionIfNeeded()
+            return .failure(RaptoCommandError("Cannot switch desktops to focus \(window.ownerName): Accessibility permission is turned off.", exitCode: 1))
+        }
+        if let focusInitiator {
+            focusInitiator(window, spaceID, displayID)
+            completion?()
+            return .success(())
+        }
+        focusWindow(window, on: spaceID, displayID: displayID, fastSettle: fastSettle, completion: completion)
+        return .success(())
     }
 
     /// Bring one window to the front, switching to its desktop first if that desktop is hidden.

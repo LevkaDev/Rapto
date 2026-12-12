@@ -26,6 +26,8 @@
 - Floating windows stay floating when you switch layouts, restore layouts, change modes, or open Workspaces automatically; picking a floating window yourself in the Manual layout overlay cleanly unfloats it and places it into the chosen zone.
 - Floating windows no longer steal keyboard focus from the app you just switched to when Rapto raises them in the background.
 - Pausing Rapto now stops all window actions—including in-progress window moves and resizes, menus, the Desktops Bar, shortcuts, Window Flow, Focus Mode, floating windows, onboarding arrange buttons, Settings import, the `rapto` command, `rapto://` links, and AppleScript—while keeping Settings, status checks, settings export, and Resume available, and cleanly applies any gap, ignored-app, Focus Mode, or display changes once you resume.
+- Cycling through groups of three or more windows—including multiple windows of the same app and Drag to Snap stacks—now steps cleanly in both forward and backward directions so switching forward and back returns to the window you started on.
+- The `rapto` command and `rapto://` links now report a clear error instead of succeeding when an action cannot run, such as focusing a nonexistent or empty slot, restoring when no layout is active, or moving a window assigned to All Desktops.
 
 ---
 

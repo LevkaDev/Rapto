@@ -85,6 +85,7 @@ class FocusModeService: ObservableObject {
 
     /// Optional test/dependency seams (default to live system services when nil).
     var enumerateWindowsProvider: (() -> [WindowInfo])?
+    var frontmostAppPIDProvider: (() -> pid_t?)?
     var windowExistsChecker: ((CGWindowID) -> Bool)?
     var setFrameHandler: ((WindowInfo, CGRect) -> Bool)?
     var raiseWindowHandler: ((WindowInfo) -> Void)?
@@ -195,23 +196,35 @@ class FocusModeService: ObservableObject {
     }
     
     /// Toggle focus mode on the frontmost window's desktop: return its focused window, or focus the frontmost one
-    func toggleFocusMode() {
-        guard isActive, !isPaused else { return }
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            logger.warning("No frontmost application")
-            return
+    @discardableResult
+    func toggleFocusMode() -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
-        guard let frontWindow = windowManager.enumerateWindows().first(where: { $0.ownerPID == frontApp.processIdentifier }) else {
+        guard isActive else {
+            return .failed("Focus Mode is turned off in Settings.")
+        }
+        guard let frontPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            logger.warning("No frontmost application")
+            return .failed("No active window found for Focus Mode.")
+        }
+        let visibleWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
+        guard let frontWindow = visibleWindows.first(where: { $0.ownerPID == frontPID }) else {
             logger.warning("No window found for frontmost app")
-            return
+            return .failed("No active window found for Focus Mode.")
         }
         let screen = screenManager.screen(for: frontWindow)
         if let focused = focusedWindow(on: screen) {
             restoreWindow(focused)
+            return .performed("Exited Focus Mode for \(focused.window.ownerName)")
         } else if isWindowFloating?(frontWindow.windowID) == true {
             debugLog("FocusModeService", "Window \(frontWindow.windowID) is floating, not putting it in focus mode")
+            return .failed("Cannot enter Focus Mode for a floating window.")
         } else {
-            expand(frontWindow, on: screen)
+            if expand(frontWindow, on: screen) {
+                return .performed("Entered Focus Mode for \(frontWindow.ownerName)")
+            }
+            return .failed("Could not expand \(frontWindow.ownerName) into Focus Mode.")
         }
     }
 
@@ -248,7 +261,8 @@ class FocusModeService: ObservableObject {
         Set(focusedWindows.values.filter(isOnCurrentDesktop).map(\.screenID))
     }
 
-    func expand(_ window: WindowInfo, on screen: NSScreen) {
+    @discardableResult
+    func expand(_ window: WindowInfo, on screen: NSScreen) -> Bool {
         pendingReturns.removeValue(forKey: window.windowID)
         
         let screenFrame = screenManager.visibleFrame(for: screen)
@@ -286,6 +300,7 @@ class FocusModeService: ObservableObject {
         } else {
             logger.error("Failed to expand window to focus mode")
         }
+        return expanded
     }
 
     /// Updates the saved slot frame a focused or pending-return window will restore to (e.g. after gap edits).

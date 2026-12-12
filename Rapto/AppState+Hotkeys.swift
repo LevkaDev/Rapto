@@ -37,7 +37,7 @@ extension AppState {
         ) { [weak self] in
             Task { @MainActor in
                 debugLog("AppState"," Control+Tab pressed - cycling windows")
-                self?.cycleActiveWindowGroup(direction: .backward)
+                self?.cycleActiveWindowGroup(direction: .forward)
             }
         }
     }
@@ -98,37 +98,66 @@ extension AppState {
         debugLog("AppState", "Group indicators \(groupIndicatorsHidden ? "hidden" : "visible")")
     }
     
-    func cycleActiveWindowGroup(direction: CycleDirection) {
-        guard !isPaused else { return }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
-            logger.warning("Cannot cycle - no focused window")
-            return
+    private func directionLabel(_ direction: HotkeyManager.SwapDirection) -> String {
+        switch direction {
+        case .left: return "left"
+        case .right: return "right"
+        case .up: return "above"
+        case .down: return "below"
         }
-        
-        let focusedPID = focusedApp.processIdentifier
-        
-        let windows = windowManager.enumerateWindows()
-        guard let focusedWindow = windows.first(where: { $0.ownerPID == focusedPID }) else {
+    }
+
+    private func raiseWindowForAction(_ window: WindowInfo, useZOrder: Bool) -> Bool {
+        if let actionRaiseWindowHandler {
+            return actionRaiseWindowHandler(window, useZOrder)
+        }
+        return useZOrder
+            ? accessibilityService.raiseWindowByZOrder(window)
+            : accessibilityService.raiseWindow(window)
+    }
+
+    private func resolveFocusedWindowForAction(in windows: [WindowInfo]) -> WindowInfo? {
+        guard let focusedPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+            return nil
+        }
+        if let frontID = spaceBarController.frontmostWindowID(),
+           let exact = windows.first(where: { $0.windowID == frontID && $0.ownerPID == focusedPID }) {
+            return exact
+        }
+        return windows.first(where: { $0.ownerPID == focusedPID })
+    }
+
+    @discardableResult
+    func cycleActiveWindowGroup(direction: CycleDirection) -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        guard let focusedWindow = resolveFocusedWindowForAction(in: windows) else {
             logger.warning("Cannot cycle - no window found for frontmost app")
-            return
+            return .failed("No active window found to cycle.")
         }
         
         let windowScreen = screenManager.screen(for: focusedWindow)
         let screenID = screenManager.identifier(for: windowScreen)
-        
+        let currentSpaceID = spaceID(for: windowScreen)
         let screenState = layoutManager.state(forScreenID: screenID)
         
-        guard let slotIndex = screenState.slotIndex(for: focusedWindow.windowID) else {
-            if !cycleSnapGroup(of: focusedWindow, windows: windows) {
-                logger.debug("No slot found for focused window on screen \(screenID)")
+        guard mode(for: windowScreen) != .dragSnap,
+              screenState.isActive,
+              screenState.belongsTo(spaceID: currentSpaceID),
+              let slotIndex = screenState.slotIndex(for: focusedWindow.windowID) else {
+            let snapResult = cycleSnapGroup(of: focusedWindow, windows: windows, direction: direction)
+            if !snapResult.isPerformed {
+                logger.debug("No slot or snap group found for focused window on screen \(screenID)")
             }
-            return
+            return snapResult
         }
         
         let slot = screenState.slots[slotIndex]
         guard slot.hasGroup else {
             logger.debug("Slot has no group to cycle")
-            return
+            return .failed("The active window is not in a group.")
         }
         
         let visibleWindowIDs = Set(windows.map { $0.windowID })
@@ -136,60 +165,97 @@ extension AppState {
         let visibleInSlot = slot.windows.filter { visibleWindowIDs.contains($0.windowID) }
         guard visibleInSlot.count > 1 else {
             debugLog("AppState", " Only \(visibleInSlot.count) visible window(s) in slot, cannot cycle")
-            return
+            return .failed("Only one visible window is in this group.")
+        }
+
+        let now = Date()
+        let cycleKey = "\(screenID)|\(slotIndex)"
+        let anchorWindowID: CGWindowID
+        if let pending = pendingSlotCycles[cycleKey],
+           now.timeIntervalSince(pending.date) < DragSnapService.pendingCycleLifetime,
+           visibleWindowIDs.contains(pending.toWindowID),
+           focusedWindow.windowID == pending.fromWindowID {
+            anchorWindowID = pending.toWindowID
+        } else {
+            anchorWindowID = focusedWindow.windowID
         }
         
-        // Cycle windows in the slot on THIS screen (only among visible ones)
-        // Always use BACKWARD - it works reliably with skipCount: 1
-        layoutManager.cycleWindowsSkippingMinimized(in: slotIndex, direction: .backward, visibleWindowIDs: visibleWindowIDs, forScreenID: screenID)
-        
+        guard let newActiveWindow = layoutManager.cycleWindowsSkippingMinimized(
+            in: slotIndex,
+            direction: direction,
+            visibleWindowIDs: visibleWindowIDs,
+            forScreenID: screenID,
+            currentWindowID: anchorWindowID
+        ) else {
+            return .failed("Could not cycle windows in this group.")
+        }
+
+        pendingSlotCycles[cycleKey] = (fromWindowID: focusedWindow.windowID, toWindowID: newActiveWindow.windowID, date: now)
+
         let updatedScreenState = layoutManager.state(forScreenID: screenID)
-        if let newActiveWindow = updatedScreenState.slots[slotIndex].primaryWindow {
-            let windowToRaise = windowManager.refreshWindowInfo(for: newActiveWindow.windowID) ?? newActiveWindow
-            
-            // Check if there are OTHER windows in the slot from the SAME app
-            // If so, getAXWindow can't distinguish them by position, need to use z-order
-            let allSlotWindows = updatedScreenState.slots[slotIndex].windows
-            let sameAppWindowsInSlot = allSlotWindows.filter { $0.ownerPID == newActiveWindow.ownerPID }
-            let hasSameAppSiblings = sameAppWindowsInSlot.count > 1
-            
-            debugLog("AppState", " Raising window \(windowToRaise.windowID) (\(windowToRaise.ownerName)), hasSameAppSiblings=\(hasSameAppSiblings)")
-            
-            if hasSameAppSiblings {
-                // Same-app siblings: always use skipCount: 1 (backward logic works)
-                accessibilityService.raiseNonFrontmostWindowAtPosition(windowToRaise, skipCount: 1)
-            } else {
-                accessibilityService.raiseWindow(windowToRaise)
-            }
-        }
+        let windowToRaise = activeWindowsProvider == nil
+            ? (windowManager.refreshWindowInfo(for: newActiveWindow.windowID) ?? newActiveWindow)
+            : newActiveWindow
+
+        // Check if there are OTHER windows in the slot from the SAME app.
+        // If so, raiseWindowByZOrder matches by _AXUIElementGetWindow / _AXWindowID or z-order
+        // instead of position alone.
+        let allSlotWindows = updatedScreenState.slots[slotIndex].windows
+        let sameAppWindowsInSlot = allSlotWindows.filter { $0.ownerPID == newActiveWindow.ownerPID }
+        let hasSameAppSiblings = sameAppWindowsInSlot.count > 1
+
+        debugLog("AppState", " Raising window \(windowToRaise.windowID) (\(windowToRaise.ownerName)), direction=\(direction), hasSameAppSiblings=\(hasSameAppSiblings)")
         
+        let raised = raiseWindowForAction(windowToRaise, useZOrder: hasSameAppSiblings)
         groupIndicatorManager?.updateIndicators()
+        guard raised else {
+            return .failed("Could not raise \(windowToRaise.ownerName).")
+        }
+        return .performed("Switched to \(windowToRaise.ownerName)")
     }
     
-    /// Brings the backmost window of a Drag to Snap group to the front, so repeated presses go through all of them.
+    /// Cycles through windows stacked in a Drag to Snap group in `direction` using a stable ring order.
     /// - Parameter windows: visible windows, front to back
-    private func cycleSnapGroup(of focusedWindow: WindowInfo, windows: [WindowInfo]) -> Bool {
+    private func cycleSnapGroup(
+        of focusedWindow: WindowInfo,
+        windows: [WindowInfo],
+        direction: CycleDirection
+    ) -> RaptoActionResult {
+        guard let dragSnapService else {
+            return .failed("The active window is not in a group.")
+        }
         let frames = Dictionary(windows.map { ($0.windowID, $0.frame) }, uniquingKeysWith: { first, _ in first })
-        guard let group = dragSnapService?.snapGroups(windowFrames: frames).first(where: { $0.windowIDs.contains(focusedWindow.windowID) }) else {
-            return false
+        let activeGroups = dragSnapService.snapGroups(windowFrames: frames)
+        dragSnapService.pruneSnapGroupCycleOrders(activeKeys: Set(activeGroups.map(\.key)))
+        guard let group = activeGroups.first(where: { $0.windowIDs.contains(focusedWindow.windowID) }) else {
+            return .failed("The active window is not in a group.")
         }
         let members = windows.filter { group.windowIDs.contains($0.windowID) }
-        guard members.count > 1, let next = members.last else { return true }
+        guard members.count > 1 else {
+            return .failed("Only one visible window is in this group.")
+        }
+        guard let nextID = dragSnapService.nextWindowInSnapGroup(
+            groupKey: group.key,
+            memberIDsInZOrder: members.map(\.windowID),
+            currentWindowID: focusedWindow.windowID,
+            direction: direction
+        ), let next = members.first(where: { $0.windowID == nextID }) else {
+            return .failed("Could not cycle windows in this group.")
+        }
         
         let hasSameAppSiblings = members.contains { $0.windowID != next.windowID && $0.ownerPID == next.ownerPID }
-        debugLog("AppState", " Cycling snap group \(group.key): raising \(next.windowID) (\(next.ownerName)), hasSameAppSiblings=\(hasSameAppSiblings)")
-        if hasSameAppSiblings {
-            accessibilityService.raiseWindowByZOrder(next)
-        } else {
-            accessibilityService.raiseWindow(next)
-        }
+        debugLog("AppState", " Cycling snap group \(group.key) (\(direction)): raising \(next.windowID) (\(next.ownerName)), hasSameAppSiblings=\(hasSameAppSiblings)")
+        let raised = raiseWindowForAction(next, useZOrder: hasSameAppSiblings)
         groupIndicatorManager?.updateIndicators()
         let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
             self.groupIndicatorManager?.updateIndicators()
         }
-        return true
+        guard raised else {
+            return .failed("Could not raise \(next.ownerName).")
+        }
+        return .performed("Switched to \(next.ownerName)")
     }
     
     /// Setup swap and move-to-slot hotkeys using the current preset
@@ -217,29 +283,35 @@ extension AppState {
         registerMoveHotkeys(from: preset)
     }
     
-    func swapWithAdjacentSlot(direction: HotkeyManager.SwapDirection) {
-        guard !isPaused else { return }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
+    @discardableResult
+    func swapWithAdjacentSlot(direction: HotkeyManager.SwapDirection) -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        guard let focusedPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
             debugLog("AppState"," Swap ignored - no frontmost application")
-            return
+            return .failed("No active window found to swap.")
         }
         
         // Use AX API to get the REAL focused window position
         // CGWindowList data may be stale after a swap, but AX API always returns current position
-        guard let focusedPos = accessibilityService.getFocusedWindowPosition(for: focusedApp.processIdentifier) else {
+        let focusedPos = focusedWindowPositionProvider?(focusedPID)
+            ?? accessibilityService.getFocusedWindowPosition(for: focusedPID)
+        guard let focusedPos else {
             debugLog("AppState"," Swap ignored - could not get focused window position from AX")
-            return
+            return .failed("Could not determine the active window's position.")
         }
         
         debugLog("AppState"," Focused window AX position: \(focusedPos)")
         
         let focusedScreen = screenManager.screen(at: focusedPos) ?? screenManager.activeScreen()
         let screenID = screenManager.identifier(for: focusedScreen)
+        let currentSpaceID = spaceID(for: focusedScreen)
         
         let screenState = layoutManager.state(forScreenID: screenID)
-        guard screenState.isActive else {
+        guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID) else {
             debugLog("AppState"," Swap ignored - no active layout on screen \(screenID)")
-            return
+            return .failed("No active layout on \(focusedScreen.localizedName).")
         }
         
         debugLog("AppState"," 📊 BEFORE swap - slots on \(screenID):")
@@ -253,52 +325,65 @@ extension AppState {
         // This uses layoutManager.screenStates which is always up-to-date after swaps,
         // unlike CGWindowList which may have stale frame data
         // The nearest slot, so that two windows of one app side by side are told apart
-        let sourceSlotIndex = screenState.findSlotIndex(forPID: focusedApp.processIdentifier, windowOrigin: focusedPos)
+        let sourceSlotIndex = screenState.findSlotIndex(forPID: focusedPID, windowOrigin: focusedPos)
         let focusedWindow = sourceSlotIndex.flatMap { index in
-            screenState.slots[index].windows.first { $0.ownerPID == focusedApp.processIdentifier }
+            screenState.slots[index].windows.first { $0.ownerPID == focusedPID }
         }
         
         guard let sourceSlotIndex = sourceSlotIndex, focusedWindow != nil else {
             debugLog("AppState"," Swap ignored - focused window not found in any slot on screen \(screenID)")
-            return
+            return .failed("The active window is not in a layout slot.")
         }
         
         guard let targetSlotIndex = findAdjacentSlotOnScreen(from: sourceSlotIndex, direction: direction, screenID: screenID) else {
             debugLog("AppState"," Swap ignored - no adjacent slot found in direction \(direction)")
-            return
+            return .failed("No adjacent slot \(directionLabel(direction)) of Slot \(sourceSlotIndex + 1).")
         }
         
         debugLog("AppState"," Swapping active window from slot \(sourceSlotIndex) with slot \(targetSlotIndex) on screen \(screenID) (direction: \(direction))")
-        swapSlots(sourceSlotIndex, targetSlotIndex, on: focusedScreen)
+        return swapSlots(sourceSlotIndex, targetSlotIndex, on: focusedScreen)
     }
 
     /// Swaps the active (primary) windows of two slots on `screen` in one parallel frame batch.
-    func swapSlots(_ sourceSlotIndex: Int, _ targetSlotIndex: Int, on screen: NSScreen) {
-        guard !isPaused else { return }
+    @discardableResult
+    func swapSlots(_ sourceSlotIndex: Int, _ targetSlotIndex: Int, on screen: NSScreen) -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
         let screenID = screenManager.identifier(for: screen)
+        let currentSpaceID = spaceID(for: screen)
         let preSwapState = layoutManager.state(forScreenID: screenID)
-        guard preSwapState.isActive,
-              sourceSlotIndex != targetSlotIndex,
-              preSwapState.slots.indices.contains(sourceSlotIndex),
+        guard preSwapState.isActive, preSwapState.belongsTo(spaceID: currentSpaceID) else {
+            return .failed("No active layout on \(screen.localizedName).")
+        }
+        guard preSwapState.slots.indices.contains(sourceSlotIndex),
               preSwapState.slots.indices.contains(targetSlotIndex) else {
-            return
+            return .failed("Slot number out of range (available: 1–\(preSwapState.slots.count)).")
+        }
+        guard sourceSlotIndex != targetSlotIndex else {
+            return .performed("Slot \(sourceSlotIndex + 1) is already in place")
         }
 
         let window1 = preSwapState.slots[sourceSlotIndex].primaryWindow
         let window2 = preSwapState.slots[targetSlotIndex].primaryWindow
+        guard window1 != nil || window2 != nil else {
+            return .failed("Both Slot \(sourceSlotIndex + 1) and Slot \(targetSlotIndex + 1) are empty.")
+        }
 
         // Cache AXUIElement for BOTH windows BEFORE any operations
         // This prevents position-based matching failures when both windows belong to the same app.
         // After moving window1, its new position would be where
         // window2 was, causing getAXWindow(for: window2) to return window1 instead.
-        let w1AXElement = window1.flatMap { accessibilityService.getAXWindow(for: $0) }
-        let w2AXElement = window2.flatMap { accessibilityService.getAXWindow(for: $0) }
+        let w1AXElement = actionSetWindowFramesHandler == nil ? window1.flatMap { accessibilityService.getAXWindow(for: $0) } : nil
+        let w2AXElement = actionSetWindowFramesHandler == nil ? window2.flatMap { accessibilityService.getAXWindow(for: $0) } : nil
 
-        if window1 != nil && w1AXElement == nil {
-            debugLog("AppState"," ⚠️ Could not cache AXElement for window1 (\(window1?.title ?? "?"))")
-        }
-        if window2 != nil && w2AXElement == nil {
-            debugLog("AppState"," ⚠️ Could not cache AXElement for window2 (\(window2?.title ?? "?"))")
+        if actionSetWindowFramesHandler == nil {
+            if window1 != nil && w1AXElement == nil {
+                debugLog("AppState"," ⚠️ Could not cache AXElement for window1 (\(window1?.title ?? "?"))")
+            }
+            if window2 != nil && w2AXElement == nil {
+                debugLog("AppState"," ⚠️ Could not cache AXElement for window2 (\(window2?.title ?? "?"))")
+            }
         }
 
         // Now perform the swap in layout manager (updates internal model only)
@@ -317,13 +402,26 @@ extension AppState {
         }
 
         var startedTransition = false
-        let results = accessibilityService.batchSetWindowFrames(swapTargets) { [weak self] in
-            startedTransition = true
-            self?.windowHighlightService?.beginLayoutTransition()
+        let results: [CGWindowID: Bool]
+        if let actionSetWindowFramesHandler {
+            results = actionSetWindowFramesHandler(swapTargets)
+        } else {
+            results = accessibilityService.batchSetWindowFrames(swapTargets) { [weak self] in
+                startedTransition = true
+                self?.windowHighlightService?.beginLayoutTransition()
+            }
         }
         if startedTransition {
             windowHighlightService?.endLayoutTransition()
         }
+
+        let anyMoved = results.values.contains(true)
+        if !swapTargets.isEmpty && !anyMoved {
+            // Revert internal model swap if no window could be repositioned at all (e.g. Accessibility off).
+            _ = layoutManager.swapActiveWindowsOnly(slot1Index: sourceSlotIndex, slot2Index: targetSlotIndex, forScreenID: screenID)
+            return .failed("Could not swap Slot \(sourceSlotIndex + 1) and Slot \(targetSlotIndex + 1).")
+        }
+
         if let w1 = window1, results[w1.windowID] == true {
             // Update stored frame so next swap can find window by position
             layoutManager.updateWindowFrame(w1.windowID, newFrame: targetFrame, forScreenID: screenID)
@@ -346,58 +444,74 @@ extension AppState {
         groupIndicatorManager?.updateIndicators()
 
         debugLog("AppState"," ✅ Swap complete")
+        return .performed("Swapped Slot \(sourceSlotIndex + 1) and Slot \(targetSlotIndex + 1)")
     }
     
     /// Move the focused window to an adjacent slot without swapping (Option+Shift+Arrows in the default preset)
-    func moveToAdjacentSlot(direction: HotkeyManager.SwapDirection) {
-        guard !isPaused else { return }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
+    @discardableResult
+    func moveToAdjacentSlot(direction: HotkeyManager.SwapDirection) -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        guard let focusedPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
             debugLog("AppState"," Move ignored - no frontmost application")
-            return
+            return .failed("No active window found to move.")
         }
         
         // Use AX API to get the REAL focused window position
         // CGWindowList data may be stale after a move, but AX API always returns current position
-        guard let focusedPos = accessibilityService.getFocusedWindowPosition(for: focusedApp.processIdentifier) else {
+        let focusedPos = focusedWindowPositionProvider?(focusedPID)
+            ?? accessibilityService.getFocusedWindowPosition(for: focusedPID)
+        guard let focusedPos else {
             debugLog("AppState"," Move ignored - could not get focused window position from AX")
-            return
+            return .failed("Could not determine the active window's position.")
         }
         
         let focusedScreen = screenManager.screen(at: focusedPos) ?? screenManager.activeScreen()
         let screenID = screenManager.identifier(for: focusedScreen)
+        let currentSpaceID = spaceID(for: focusedScreen)
         
         let screenState = layoutManager.state(forScreenID: screenID)
-        guard screenState.isActive else {
+        guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID) else {
             debugLog("AppState"," Move ignored - no active layout on screen \(screenID)")
-            return
+            return .failed("No active layout on \(focusedScreen.localizedName).")
         }
         
         // Find the slot that contains the focused position
         // This uses layoutManager.screenStates which is always up-to-date,
         // unlike CGWindowList which may have stale frame data
         // The nearest slot, so that two windows of one app side by side are told apart
-        let sourceSlotIndex = screenState.findSlotIndex(forPID: focusedApp.processIdentifier, windowOrigin: focusedPos)
+        let sourceSlotIndex = screenState.findSlotIndex(forPID: focusedPID, windowOrigin: focusedPos)
         let focusedWindow = sourceSlotIndex.flatMap { index in
-            screenState.slots[index].windows.first { $0.ownerPID == focusedApp.processIdentifier }
+            screenState.slots[index].windows.first { $0.ownerPID == focusedPID }
         }
         
         guard let sourceSlotIndex = sourceSlotIndex, let focusedWindow = focusedWindow else {
             debugLog("AppState"," Move ignored - focused window not found in any slot on screen \(screenID)")
-            return
+            return .failed("The active window is not in a layout slot.")
         }
         
         guard let targetSlotIndex = findAdjacentSlotOnScreen(from: sourceSlotIndex, direction: direction, screenID: screenID) else {
             debugLog("AppState"," Move ignored - no adjacent slot found in direction \(direction)")
-            return
+            return .failed("No adjacent slot \(directionLabel(direction)) of Slot \(sourceSlotIndex + 1).")
         }
         
         debugLog("AppState"," Moving window from slot \(sourceSlotIndex) to slot \(targetSlotIndex) on screen \(screenID) (direction: \(direction))")
-        
-        layoutManager.removeWindow(focusedWindow.windowID, forScreenID: screenID)
-        
-        layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
-        
-        positionWindowInZone(focusedWindow, zoneIndex: targetSlotIndex, forScreenID: screenID)
+
+        if let actionPositionWindowHandler {
+            guard actionPositionWindowHandler(focusedWindow, targetSlotIndex, screenID) else {
+                return .failed("Could not move \(focusedWindow.ownerName) to Slot \(targetSlotIndex + 1).")
+            }
+            layoutManager.removeWindow(focusedWindow.windowID, forScreenID: screenID)
+            layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
+        } else {
+            guard AXIsProcessTrusted() else {
+                return .failed(Self.accessibilityOffMessage)
+            }
+            layoutManager.removeWindow(focusedWindow.windowID, forScreenID: screenID)
+            layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
+            positionWindowInZone(focusedWindow, zoneIndex: targetSlotIndex, forScreenID: screenID)
+        }
         
         let screenSpaceID = spaceID(for: focusedScreen)
         layoutManager.saveLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID)
@@ -405,6 +519,7 @@ extension AppState {
         groupIndicatorManager?.updateIndicators()
         
         debugLog("AppState"," Move complete - window now in slot \(targetSlotIndex)")
+        return .performed("Moved \(focusedWindow.ownerName) to Slot \(targetSlotIndex + 1)")
     }
     
     private func findAdjacentSlotOnScreen(from slotIndex: Int, direction: HotkeyManager.SwapDirection, screenID: String) -> Int? {
@@ -1115,7 +1230,7 @@ extension AppState {
                 modifiers: forward.modifiers
             ) { [weak self] in
                 Task { @MainActor in
-                    self?.cycleActiveWindowGroup(direction: .backward) // backward logic works
+                    self?.cycleActiveWindowGroup(direction: .forward)
                 }
             }
         } else {
@@ -1267,78 +1382,98 @@ extension AppState {
         debugLog("AppState", " Resized slot \(slotIndex) on screen \(screenID) \(direction)")
     }
     
-    func focusWindowInDirection(_ direction: HotkeyManager.SwapDirection) {
-        guard !isPaused else { return }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
-            debugLog("AppState", " Focus ignored - no frontmost application")
-            return
+    @discardableResult
+    func focusWindowInDirection(_ direction: HotkeyManager.SwapDirection) -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
-        
-        let windows = windowManager.enumerateWindows()
-        guard let focusedWindow = windows.first(where: { $0.ownerPID == focusedApp.processIdentifier }) else {
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        guard let focusedWindow = resolveFocusedWindowForAction(in: windows) else {
             debugLog("AppState", " Focus ignored - no window found for frontmost app")
-            return
+            return .failed("No active window found to navigate from.")
         }
         
         let windowScreen = screenManager.screen(for: focusedWindow)
         let screenID = screenManager.identifier(for: windowScreen)
+        let currentSpaceID = spaceID(for: windowScreen)
         
         let screenState = layoutManager.state(forScreenID: screenID)
-        guard screenState.isActive else {
+        guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID) else {
             debugLog("AppState", " Focus ignored - no active layout on screen \(screenID)")
-            return
+            return .failed("No active layout on \(windowScreen.localizedName).")
         }
-        
-        let focusedPID = focusedApp.processIdentifier
-        guard let currentSlotIndex = screenState.findSlotIndex(forPID: focusedPID) else {
-            if let firstWindow = screenState.slots.first?.windows.first {
-                let windowToFocus = windowManager.refreshWindowInfo(for: firstWindow.windowID) ?? firstWindow
-                accessibilityService.raiseWindow(windowToFocus)
+
+        let currentSlotIndex = screenState.slotIndex(for: focusedWindow.windowID)
+            ?? screenState.findSlotIndex(forPID: focusedWindow.ownerPID)
+        guard let currentSlotIndex else {
+            if let firstWindow = screenState.slots.first(where: { !$0.windows.isEmpty })?.primaryWindow {
+                let windowToFocus = activeWindowsProvider == nil
+                    ? (windowManager.refreshWindowInfo(for: firstWindow.windowID) ?? firstWindow)
+                    : firstWindow
+                guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
+                    return .failed("Could not focus \(windowToFocus.ownerName).")
+                }
+                return .performed("Focused \(windowToFocus.ownerName)")
             }
-            return
+            return .failed("No windows in the active layout on \(windowScreen.localizedName).")
         }
         
         guard let adjacentSlotIndex = findAdjacentSlot(from: currentSlotIndex, direction: direction, screenID: screenID) else {
             debugLog("AppState", " No adjacent slot in direction \(direction) on screen \(screenID)")
-            return
+            return .failed("No occupied slot \(directionLabel(direction)) of Slot \(currentSlotIndex + 1).")
         }
         
         let slots = screenState.slots
-        if adjacentSlotIndex < slots.count,
-           let slotWindow = slots[adjacentSlotIndex].windows.first {
-            let windowToFocus = windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow
-            accessibilityService.raiseWindow(windowToFocus)
-            debugLog("AppState", " Focused window in slot \(adjacentSlotIndex) on screen \(screenID)")
+        guard adjacentSlotIndex < slots.count,
+              let slotWindow = slots[adjacentSlotIndex].primaryWindow else {
+            return .failed("No occupied slot \(directionLabel(direction)) of Slot \(currentSlotIndex + 1).")
         }
+        let windowToFocus = activeWindowsProvider == nil
+            ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
+            : slotWindow
+        guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
+            return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(adjacentSlotIndex + 1).")
+        }
+        debugLog("AppState", " Focused window in slot \(adjacentSlotIndex) on screen \(screenID)")
+        return .performed("Focused \(windowToFocus.ownerName) in Slot \(adjacentSlotIndex + 1)")
     }
     
     /// Focus the window in a specific slot by index (0-based)
     /// Used by Focus Slot 1-9 hotkeys
-    func focusWindowInSlot(_ slotIndex: Int) {
-        guard !isPaused else { return }
+    @discardableResult
+    func focusWindowInSlot(_ slotIndex: Int) -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
         let activeScreen = screenManager.activeScreen()
         let screenID = screenManager.identifier(for: activeScreen)
+        let currentSpaceID = spaceID(for: activeScreen)
         let screenState = layoutManager.state(forScreenID: screenID)
         
-        guard screenState.isActive else {
+        guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID), !screenState.slots.isEmpty else {
             debugLog("AppState", " Focus slot ignored - no active layout on screen \(screenID)")
-            return
+            return .failed("No active layout on \(activeScreen.localizedName).")
         }
         
         let slots = screenState.slots
-        guard slotIndex < slots.count else {
+        guard slotIndex >= 0 && slotIndex < slots.count else {
             debugLog("AppState", " Focus slot ignored - slot \(slotIndex) out of range (have \(slots.count) slots)")
-            return
+            return .failed("Slot \(slotIndex + 1) does not exist on this desktop (available: 1–\(slots.count)).")
         }
         
-        guard let slotWindow = slots[slotIndex].windows.first else {
+        guard let slotWindow = slots[slotIndex].primaryWindow else {
             debugLog("AppState", " Focus slot ignored - slot \(slotIndex) is empty")
-            return
+            return .failed("Slot \(slotIndex + 1) is empty.")
         }
         
-        let windowToFocus = windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow
-        accessibilityService.raiseWindow(windowToFocus)
+        let windowToFocus = activeWindowsProvider == nil
+            ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
+            : slotWindow
+        guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
+            return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(slotIndex + 1).")
+        }
         debugLog("AppState", " Focused window in slot \(slotIndex + 1) on screen \(screenID)")
+        return .performed("Focused \(windowToFocus.ownerName) in Slot \(slotIndex + 1)")
     }
     
     private func findAdjacentSlot(from slotIndex: Int, direction: HotkeyManager.SwapDirection, screenID: String? = nil) -> Int? {
@@ -1461,9 +1596,15 @@ extension AppState {
         debugLog("AppState", " Switched to Drag-to-Snap mode")
     }
     
-    func toggleFullscreen() {
-        guard !isPaused else { return }
-        focusModeService?.toggleFocusMode()
+    @discardableResult
+    func toggleFullscreen() -> RaptoActionResult {
+        guard !isPaused else {
+            return .failed(RaptoCommandExecutor.pausedErrorMessage)
+        }
+        guard focusModeEnabled, let focusModeService else {
+            return .failed("Focus Mode is turned off in Settings.")
+        }
+        return focusModeService.toggleFocusMode()
     }
     
     /// Load and apply the saved hotkey preset on startup
