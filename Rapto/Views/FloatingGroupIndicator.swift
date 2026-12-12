@@ -263,11 +263,29 @@ class FloatingGroupIndicatorWindow: NSPanel {
     }
 }
 
+/// Selecting an icon changes the slot's front window, but the icons must stay put.
+/// Remember only IDs off desktop and use fresh window data whenever the group is visible.
+struct GroupIconOrder {
+    private var orders: [String: [CGWindowID]] = [:]
+
+    mutating func update(key: String, assigned: [WindowInfo], visible: [WindowInfo]) -> [WindowInfo] {
+        let byID = Dictionary(visible.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        let members = Set(assigned.map(\.windowID)).union(byID.keys)
+        var ids = (orders[key] ?? []).filter { members.contains($0) }
+        var seen = Set(ids)
+        // Keep a member's place even if it is briefly missing during the desktop animation.
+        for window in assigned + visible where seen.insert(window.windowID).inserted {
+            ids.append(window.windowID)
+        }
+        orders[key] = ids
+        return ids.compactMap { byID[$0] }
+    }
+}
+
 @MainActor
 class FloatingGroupIndicatorManager {
     
-    /// Composite key for indicator windows: "screenID|slotID"
-    /// This prevents conflicts when multiple screens use the same template (same slot UUIDs)
+    /// Two desktops on the same display can share a layout and slot IDs.
     private typealias IndicatorKey = String
     
     private var indicatorWindows: [IndicatorKey: FloatingGroupIndicatorWindow] = [:]
@@ -289,9 +307,7 @@ class FloatingGroupIndicatorManager {
     /// Cache for last slot state (to avoid unnecessary updates)
     private var lastSlotState: [IndicatorKey: SlotCacheEntry] = [:]
     
-    private func makeKey(screenID: String, slotID: UUID) -> IndicatorKey {
-        return "\(screenID)|\(slotID.uuidString)"
-    }
+    private var iconOrder = GroupIconOrder()
     
     /// Windows shown in each indicator, in stable left-to-right icon order.
     /// Kept stable so icons don't jump around when a different window becomes active.
@@ -376,21 +392,23 @@ class FloatingGroupIndicatorManager {
         var allSlotsWithScreen: [(slot: Slot, screenID: String, key: IndicatorKey, memberIDs: Set<CGWindowID>?)] = []
         for (screenID, screenState) in appState.layoutManager.screenStates where !appState.isScreenPendingResume(screenID) {
             if screenState.isActive {
+                let space = screenState.spaceID ?? appState.screenManager.screen(for: screenID).map { appState.spaceID(for: $0) }
                 for slot in screenState.slots {
-                    allSlotsWithScreen.append((slot: slot, screenID: screenID, key: makeKey(screenID: screenID, slotID: slot.id), memberIDs: nil))
+                    let key = "\(screenID)|\(space ?? "")|\(slot.id.uuidString)"
+                    allSlotsWithScreen.append((slot: slot, screenID: screenID, key: key, memberIDs: nil))
                 }
             }
         }
         for group in appState.dragSnapService?.snapGroups(windowFrames: windowFramesByID) ?? [] {
             // Inset, so a window snapped right next to the zone doesn't count as covering it
             let slot = Slot(id: UUID(), index: -1, frame: group.frame.insetBy(dx: 2, dy: 2))
-            allSlotsWithScreen.append((slot: slot, screenID: group.screenID, key: "snap|\(group.key)", memberIDs: group.windowIDs))
+            allSlotsWithScreen.append((slot: slot, screenID: group.screenID, key: group.key, memberIDs: group.windowIDs))
         }
         
         let allVisibleWindows = appState.windowManager.enumerateWindows()
         
         // For each slot, find the windows physically inside the slot area, using CGWindowList positions
-        // instead of slot.windows (which can be stale). slot.windows only decides whether a small window counts.
+        // instead of slot.windows (which can be stale). The slot supplies order and identifies small members.
         let visibleSlots = allSlotsWithScreen.map { item -> (slot: Slot, screenID: String, key: IndicatorKey, visibleCount: Int, visibleWindows: [WindowInfo]) in
             let assignedIDs = Set(item.slot.windows.map(\.windowID))
             let visibleWindows = allVisibleWindows.filter { window in
@@ -483,7 +501,15 @@ class FloatingGroupIndicatorManager {
             }
             
             // visibleWindows is in z-order (front to back), so the first one is the active window
-            let stableWindows = stableOrder(for: indicatorKey, windows: visibleWindows)
+            let stableWindows: [WindowInfo]
+            if slot.index == -1, let snap = appState.dragSnapService {
+                let ids = snap.snapGroupOrder(groupKey: indicatorKey, memberIDsInZOrder: visibleWindows.map(\.windowID))
+                let byID = Dictionary(visibleWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+                stableWindows = ids.compactMap { byID[$0] }
+            } else {
+                stableWindows = iconOrder.update(key: indicatorKey, assigned: slot.windows, visible: visibleWindows)
+            }
+            orderedWindows[indicatorKey] = stableWindows
             let activeWindowID = visibleWindows.first?.windowID
             let notRespondingFlags = stableWindows.map { !AppResponsiveness.isResponding($0.ownerPID) }
             
@@ -497,8 +523,7 @@ class FloatingGroupIndicatorManager {
                 notRespondingWindowIDs: zip(stableWindows, notRespondingFlags).compactMap { $1 ? $0.windowID : nil }
             )
             
-            // An indicator stays on the desktop it was shown on, and desktops with the same template
-            // share slot keys: one left on the previous desktop is made again on this one
+            // An indicator left on a different desktop needs to be made again here.
             if let staleWindow = indicatorWindows[indicatorKey], staleWindow.isVisible, !staleWindow.isOnActiveSpace {
                 debugLog("FloatingIndicator", "Indicator for \(indicatorKey) is on another desktop, making it again")
                 staleWindow.close()
@@ -555,16 +580,6 @@ class FloatingGroupIndicatorManager {
                 }
             }
         }
-    }
-    
-    /// Keep previously known windows in their old positions and append new ones at the end
-    private func stableOrder(for key: IndicatorKey, windows: [WindowInfo]) -> [WindowInfo] {
-        let windowsByID = Dictionary(windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
-        var result = (orderedWindows[key] ?? []).compactMap { windowsByID[$0.windowID] }
-        let knownIDs = Set(result.map { $0.windowID })
-        result.append(contentsOf: windows.filter { !knownIDs.contains($0.windowID) })
-        orderedWindows[key] = result
-        return result
     }
     
     private func updateContent(for window: FloatingGroupIndicatorWindow, key: IndicatorKey, slotIndex: Int, screenID: String, windows: [WindowInfo], activeWindowID: CGWindowID?) {

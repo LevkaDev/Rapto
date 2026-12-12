@@ -1316,6 +1316,10 @@ class AppState: ObservableObject {
             screenManager: screenManager,
             windowManager: windowManager
         )
+        self.dragSnapService?.spaceIDForScreen = { [weak self] screenID in
+            guard let self, let screen = self.screenManager.screen(for: screenID) else { return nil }
+            return self.spaceID(for: screen)
+        }
         
         self.autoTilingService = AutoTilingService(
             accessibilityService: accessibilityService,

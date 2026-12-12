@@ -939,7 +939,7 @@ enum WorkspaceSession {
         from defaults: UserDefaults = .standard,
         currentBootTime: Int? = nil
     ) -> [UUID: Set<CGWindowID>] {
-        let effectiveBootTime = currentBootTime ?? bootTime
+        let effectiveBootTime = currentBootTime ?? WindowInfo.currentBootTime
         guard defaults.integer(forKey: bootKey) == effectiveBootTime else {
             debugLog("Workspaces", "Mac restarted since the workspace windows were recorded, dropping them")
             return [:]
@@ -957,17 +957,11 @@ enum WorkspaceSession {
         to defaults: UserDefaults = .standard,
         currentBootTime: Int? = nil
     ) {
-        let effectiveBootTime = currentBootTime ?? bootTime
+        let effectiveBootTime = currentBootTime ?? WindowInfo.currentBootTime
         let stored = Dictionary(uniqueKeysWithValues: ids.map { ($0.key.uuidString, Array($0.value)) })
         defaults.set(stored, forKey: key)
         defaults.set(effectiveBootTime, forKey: bootKey)
     }
-
-    private static let bootTime: Int = {
-        var time = timeval()
-        var size = MemoryLayout<timeval>.size
-        return sysctlbyname("kern.boottime", &time, &size, nil, 0) == 0 ? Int(time.tv_sec) : 0
-    }()
 }
 
 enum WorkspaceStorage {

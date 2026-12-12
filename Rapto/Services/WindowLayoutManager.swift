@@ -47,13 +47,13 @@ enum CycleDirection: CustomStringConvertible, Sendable {
 
 // MARK: - Saved Layout Info (for persistence)
 
-/// Saved layout info for persistence (without PIDs since they change on restart)
-/// Groups are restored by position, not by saved app info
+/// A desktop's slot geometry and window order, including the front window of each group.
 struct SavedLayoutInfo: Codable {
     var templateID: UUID
     var slots: [SavedSlotInfo]
     /// Visible area of the screen (CG coordinates) the frames were saved for
     var visibleFrame: CGRect?
+    var bootTime: Int?
     
     struct SavedSlotInfo: Codable {
         let slotID: UUID
@@ -65,6 +65,39 @@ struct SavedLayoutInfo: Codable {
         let groupBundleIDs: [String]?
         /// All PIDs in this slot's group (for proper group restoration after fullscreen)
         let groupPIDs: [Int32]?
+        /// Same order as groupPIDs. Older layouts only recorded the apps.
+        var groupWindowIDs: [CGWindowID]?
+    }
+
+    /// macOS can return a different stacking order on every visit to a desktop.
+    /// Match survivors before the usual app and position fallbacks can claim them.
+    func orderedMembers(in windows: [WindowInfo]) -> [Int: [WindowInfo]] {
+        let byID = Dictionary(windows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        let sameBoot = WindowInfo.currentBootTime > 0 && bootTime == WindowInfo.currentBootTime
+        let savedBundles = slots.flatMap { $0.groupBundleIDs ?? $0.bundleIdentifier.map { [$0] } ?? [] }
+        let savedCounts = Dictionary(savedBundles.map { ($0, 1) }, uniquingKeysWith: +)
+        let byBundle = Dictionary(grouping: windows, by: \.bundleIdentifier)
+        var result: [Int: [WindowInfo]] = [:]
+        for slot in slots {
+            if sameBoot, let ids = slot.groupWindowIDs, let pids = slot.groupPIDs, ids.count == pids.count {
+                result[slot.index] = ids.indices.compactMap { i in
+                    guard let window = byID[ids[i]], window.ownerPID == pids[i] else { return nil }
+                    // groupBundleIDs omits nil entries, so its indices only align when complete.
+                    if let bundles = slot.groupBundleIDs, bundles.count == ids.count,
+                       let bundle = window.bundleIdentifier, bundle != bundles[i] { return nil }
+                    return window
+                }
+            } else if let bundles = slot.groupBundleIDs, bundles.count > 1,
+                      bundles.first == slot.bundleIdentifier,
+                      slot.groupPIDs.map(\.count) ?? bundles.count == bundles.count,
+                      slot.groupWindowIDs.map(\.count) ?? bundles.count == bundles.count,
+                      bundles.allSatisfy({ savedCounts[$0] == 1 && byBundle[$0]?.count == 1 }) {
+                // Older layouts can identify a group only if every app occurs exactly
+                // once across the entire saved desktop and in the current window list.
+                result[slot.index] = bundles.compactMap { byBundle[$0]?.first }
+            }
+        }
+        return result
     }
 }
 
@@ -1447,14 +1480,16 @@ class WindowLayoutManager: ObservableObject {
                 bundleIdentifier: bundleIDToSave,
                 frame: slot.frame,
                 groupBundleIDs: groupBundleIDs.isEmpty ? nil : groupBundleIDs,
-                groupPIDs: groupPIDs.isEmpty ? nil : groupPIDs.map { Int32($0) }
+                groupPIDs: groupPIDs.isEmpty ? nil : groupPIDs,
+                groupWindowIDs: slot.windows.map(\.windowID)
             )
         }
         
         let savedInfo = SavedLayoutInfo(
             templateID: template.id,
             slots: savedSlots,
-            visibleFrame: visibleFrame(forScreenID: screenID)
+            visibleFrame: visibleFrame(forScreenID: screenID),
+            bootTime: WindowInfo.currentBootTime
         )
         
         do {
@@ -1817,10 +1852,22 @@ class WindowLayoutManager: ObservableObject {
             return dx * dx + dy * dy
         }
 
-        var assignedPrimary: [Int: WindowInfo] = [:]
+        // Reserve whole groups across all slots first. An app can have windows in several
+        // slots with identical titles and temporarily identical frames after a display change.
+        let members = savedInfo.orderedMembers(in: currentWindows)
+        var assigned: [Int: [WindowInfo]] = [:]
+        for slotInfo in slotInfos {
+            guard let savedSlot = slotInfo.savedSlot, let group = members[savedSlot.index] else { continue }
+            for window in group {
+                guard allowIdentityFallbackWithoutOverlap
+                    || overlapRatio(windowFrame: window.frame, slotFrame: slotInfo.cgFrame) >= 0.3,
+                    matchedWindowIDs.insert(window.windowID).inserted else { continue }
+                assigned[slotInfo.index, default: []].append(window)
+            }
+        }
 
         // Pass 1: Match windows by saved app identity AND >= 30% slot overlap.
-        for slotInfo in slotInfos {
+        for slotInfo in slotInfos where assigned[slotInfo.index] == nil {
             guard let savedSlot = slotInfo.savedSlot else { continue }
             let matchFrame = slotInfo.savedSlot?.frame ?? slotInfo.cgFrame
             let identityMatchedWindow = currentWindows
@@ -1835,7 +1882,7 @@ class WindowLayoutManager: ObservableObject {
                 }
                 .first
             if let window = identityMatchedWindow {
-                assignedPrimary[slotInfo.index] = window
+                assigned[slotInfo.index] = [window]
                 matchedWindowIDs.insert(window.windowID)
             }
         }
@@ -1843,7 +1890,7 @@ class WindowLayoutManager: ObservableObject {
         // Pass 2 (after a resolution change): macOS may have clamped or shifted hidden-space windows
         // away from their rescaled slots, so fall back to saved app identity without requiring 30% overlap.
         if allowIdentityFallbackWithoutOverlap {
-            for slotInfo in slotInfos where assignedPrimary[slotInfo.index] == nil {
+            for slotInfo in slotInfos where assigned[slotInfo.index] == nil {
                 guard let savedSlot = slotInfo.savedSlot else { continue }
                 let matchFrame = slotInfo.savedSlot?.frame ?? slotInfo.cgFrame
                 let identityMatchedWindow = currentWindows
@@ -1859,7 +1906,7 @@ class WindowLayoutManager: ObservableObject {
                     }
                     .first
                 if let window = identityMatchedWindow {
-                    assignedPrimary[slotInfo.index] = window
+                    assigned[slotInfo.index] = [window]
                     matchedWindowIDs.insert(window.windowID)
                 }
             }
@@ -1867,21 +1914,19 @@ class WindowLayoutManager: ObservableObject {
 
         // Pass 3: Position fallback for any remaining slots.
         for slotInfo in slotInfos {
-            var windowForSlot = assignedPrimary[slotInfo.index]
-            if windowForSlot == nil {
+            var windowsForSlot = assigned[slotInfo.index] ?? []
+            if windowsForSlot.isEmpty {
                 let matchFrame = slotInfo.savedSlot?.frame ?? slotInfo.cgFrame
                 if let positionMatch = currentWindows.first(where: { window in
                     guard !matchedWindowIDs.contains(window.windowID) else { return false }
                     return windowOverlapsSlot(windowFrame: window.frame, slotFrame: matchFrame)
                 }) {
-                    windowForSlot = positionMatch
+                    windowsForSlot.append(positionMatch)
                     matchedWindowIDs.insert(positionMatch.windowID)
                 }
             }
             
-            let windowsForSlot = windowForSlot.map { [$0] } ?? []
-            
-            if let window = windowForSlot {
+            for window in windowsForSlot {
                 debugLog("WindowLayoutManager"," Screen \(screenID) Slot \(slotInfo.index): restored '\(window.ownerName)'")
             }
             
