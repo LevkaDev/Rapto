@@ -10,6 +10,7 @@
 
 ### Fixes
 - Installing or removing the `rapto` command in Settings now leaves any existing file, folder, or other command at that location untouched and lets you know about the conflict.
+- Importing a settings file now checks layouts and settings before replacing your setup, and stops cleanly if your current custom layouts cannot be backed up safely.
 
 ---
 

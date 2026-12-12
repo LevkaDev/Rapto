@@ -8,12 +8,14 @@
 //  through the same loading and migration code as settings after an update.
 //
 //  Rules that keep old files readable:
-//  - a new setting gets a key in `settingKeys`; a file without it leaves the default
+//  - a new setting gets a key in `settingKeys` and a type in `expectedValueKind(forKey:)`;
+//    a file without it leaves the default
 //  - keys the app does not know are ignored
 //  - the meaning of a stored key never changes; if it must, raise `formatVersion`
 //    and convert older files in `SettingsBackup.read`
 //
 
+import Darwin
 import Foundation
 
 enum SettingsBackup {
@@ -22,6 +24,16 @@ enum SettingsBackup {
     static let formatVersion = 1
 
     static let appName = "Rapto"
+
+    enum ValueKind: Equatable {
+        case bool
+        case nonNegativeNumber
+        case string
+        case stringArray
+        case numberDictionary
+        case jsonData
+        case binaryData
+    }
 
     /// Everything a file carries. Anything not listed stays on this Mac: window positions
     /// remembered per desktop, onboarding and What's New marks, update checks, logging.
@@ -50,6 +62,50 @@ enum SettingsBackup {
         "screenConfigurations_v1", "workspaces.v1"
     ]
 
+    static func expectedValueKind(forKey key: String) -> ValueKind? {
+        switch key {
+        case "showsMenuBarIcon", "showsHints",
+             "dismissedAutoRearrangeSpacesWarning", "dismissedSeparateSpacesWarning",
+             "redirectNewWindowsToAppMonitor",
+             "isGroupingEnabled", "enableScrollToSwitch", "autoGroupSameApp",
+             "groupIndicatorsHidden",
+             "swapRequiresOption", "moveRequiresShift", "minimizeOthersOnApply",
+             "SUEnableAutomaticChecks",
+             "showsSpaceBar", "spaceBarMoveFollowsWindow",
+             "highlightActiveWindow", "disableHighlightInDragSnapMode",
+             "focusModeEnabled", "focusModeDoubleTapEnabled", "floatingDoubleTapEnabled":
+            return .bool
+
+        case "windowGap", "screenEdgeGap", "highlightBorderWidth":
+            return .nonNegativeNumber
+
+        case "defaultModeForNewSpaces", "defaultTemplateForNewSpaces",
+             "groupIndicatorSize", "groupIndicatorPosition", "groupIndicatorOrientation",
+             "appTheme", "settingsTheme",
+             "spaceBarPresentation", "spaceBarStyle",
+             "focusModeDoubleTapModifier", "floatingDoubleTapModifier",
+             "hotkeyPresetType", "hotkeyBasePresetType":
+            return .string
+
+        case "ignoredApps", "passthroughApps",
+             "hiddenStandardTemplateIDs", "dragSnapPickerTemplateIDs":
+            return .stringArray
+
+        case "focusModeZone":
+            return .numberDictionary
+
+        case "autoTilingPreferences", "customHotkeyBindings", "templateHotkeys",
+             "screenConfigurations_v1", "workspaces.v1":
+            return .jsonData
+
+        case "highlightColor":
+            return .binaryData
+
+        default:
+            return nil
+        }
+    }
+
     struct Archive {
         var appVersion: String
         var exportedAt: Date?
@@ -59,9 +115,24 @@ enum SettingsBackup {
         var customTemplates: Data?
     }
 
+    enum ExportError: LocalizedError, Equatable {
+        case unreadableCustomTemplates(path: String, reason: String)
+        case invalidCustomTemplates(path: String, reason: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .unreadableCustomTemplates(let path, let reason):
+                return "Could not read your custom layouts file (\(reason)). Save a copy of \(path) before trying again."
+            case .invalidCustomTemplates(let path, let reason):
+                return "Your custom layouts file is damaged (\(reason)) and cannot be backed up safely. Save a copy of \(path) before trying again."
+            }
+        }
+    }
+
     enum ImportError: LocalizedError, Equatable {
         case notASettingsFile
         case newerFormat
+        case invalidField(field: String, reason: String)
 
         var errorDescription: String? {
             switch self {
@@ -69,6 +140,8 @@ enum SettingsBackup {
                 return "This is not a Rapto settings file"
             case .newerFormat:
                 return "This file was saved by a newer version of Rapto. Update Rapto and try again"
+            case .invalidField(let field, let reason):
+                return "The settings file has a damaged '\(field)' field (\(reason)). Your current settings were not changed."
             }
         }
     }
@@ -90,7 +163,7 @@ enum SettingsBackup {
             "exportedAt": ISO8601DateFormatter().string(from: date),
             "settings": settings
         ]
-        root["customTemplates"] = (try? Data(contentsOf: templatesFile)).flatMap { jsonText($0) } ?? "[]"
+        root["customTemplates"] = try readCustomTemplatesForExport(at: templatesFile)
         return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
     }
 
@@ -108,14 +181,29 @@ enum SettingsBackup {
 
         var settings: [String: Any] = [:]
         for key in settingKeys {
-            guard let json = stored[key], let value = defaultsValue(from: json) else { continue }
+            guard let json = stored[key] else { continue }
+            guard let value = defaultsValue(from: json) else {
+                throw ImportError.invalidField(field: key, reason: "value could not be read")
+            }
+            if let expectedKind = expectedValueKind(forKey: key),
+               let mismatchReason = validate(value, against: expectedKind) {
+                throw ImportError.invalidField(field: key, reason: mismatchReason)
+            }
             settings[key] = value
         }
+
         var templates: Data?
-        if let text = root["customTemplates"] as? String, let data = jsonData(from: text),
-           (try? JSONSerialization.jsonObject(with: data)) is [Any] {
-            templates = data
+        if let rawTemplates = root["customTemplates"] {
+            guard let text = rawTemplates as? String else {
+                throw ImportError.invalidField(field: "customTemplates", reason: "expected layout JSON text")
+            }
+            let templateData = Data(text.utf8)
+            if let errorReason = validateCustomTemplatesData(templateData) {
+                throw ImportError.invalidField(field: "customTemplates", reason: errorReason)
+            }
+            templates = templateData
         }
+
         return Archive(
             appVersion: root["appVersion"] as? String ?? "",
             exportedAt: (root["exportedAt"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) },
@@ -139,6 +227,108 @@ enum SettingsBackup {
             } else {
                 defaults.removeObject(forKey: key)
             }
+        }
+    }
+
+    // MARK: - Validation
+
+    /// Distinguishes a missing custom_templates.json on a fresh install from read errors
+    /// and corrupted files so safety backups never silently replace damaged layouts with `[]`.
+    private static func readCustomTemplatesForExport(at templatesFile: URL) throws -> String {
+        var st = stat()
+        if Darwin.lstat(templatesFile.path, &st) != 0 {
+            if errno == ENOENT || errno == ENOTDIR {
+                return "[]"
+            }
+            let reason = strerror(errno).map { String(cString: $0) } ?? "cannot access file"
+            throw ExportError.unreadableCustomTemplates(path: templatesFile.path, reason: reason)
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: templatesFile)
+        } catch {
+            throw ExportError.unreadableCustomTemplates(path: templatesFile.path, reason: error.localizedDescription)
+        }
+
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw ExportError.invalidCustomTemplates(path: templatesFile.path, reason: "file is not valid UTF-8 text")
+        }
+        if let reason = validateCustomTemplatesData(data) {
+            throw ExportError.invalidCustomTemplates(path: templatesFile.path, reason: reason)
+        }
+        return text
+    }
+
+    private static func validateCustomTemplatesData(_ data: Data) -> String? {
+        guard (try? JSONSerialization.jsonObject(with: data)) is [Any] else {
+            return "expected a JSON list of layouts"
+        }
+        let templates: [GridTemplate]
+        do {
+            templates = try JSONDecoder().decode([GridTemplate].self, from: data)
+        } catch {
+            return "one or more layouts could not be decoded"
+        }
+        for template in templates {
+            if template.zones.isEmpty {
+                return "layout '\(template.name)' has no zones"
+            }
+            if !template.hasValidZones {
+                return "layout '\(template.name)' has invalid zone dimensions"
+            }
+        }
+        return nil
+    }
+
+    private static func validate(_ value: Any, against kind: ValueKind) -> String? {
+        switch kind {
+        case .bool:
+            guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                return "expected true or false"
+            }
+            return nil
+
+        case .nonNegativeNumber:
+            guard let number = value as? NSNumber,
+                  CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite,
+                  number.doubleValue >= 0 else {
+                return "expected a non-negative number"
+            }
+            return nil
+
+        case .string:
+            guard value is String else { return "expected text" }
+            return nil
+
+        case .stringArray:
+            guard let list = value as? [Any], list.allSatisfy({ $0 is String }) else {
+                return "expected a list of strings"
+            }
+            return nil
+
+        case .numberDictionary:
+            guard let dict = value as? [String: Any],
+                  dict.values.allSatisfy({ item in
+                      guard let number = item as? NSNumber,
+                            CFGetTypeID(number) != CFBooleanGetTypeID() else { return false }
+                      return number.doubleValue.isFinite
+                  }) else {
+                return "expected a dictionary of numbers"
+            }
+            return nil
+
+        case .jsonData:
+            guard let data = value as? Data,
+                  (try? JSONSerialization.jsonObject(with: data)) != nil else {
+                return "expected valid JSON data"
+            }
+            return nil
+
+        case .binaryData:
+            guard value is Data else { return "expected binary data" }
+            return nil
         }
     }
 

@@ -68,6 +68,8 @@ enum SettingsBackupPanels {
             debugLog("SettingsBackup", "Exported settings to \(url.lastPathComponent)")
             // The save panel closes without a word, so show the file where it landed
             NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch let error as SettingsBackup.ExportError {
+            showExportErrorAlert(title: "Could Not Save the File", error: error)
         } catch {
             showAlert(title: "Could Not Save the File", message: error.localizedDescription)
         }
@@ -96,6 +98,9 @@ enum SettingsBackupPanels {
             // cannot write its own values over the imported ones
             try saveSafetyCopy()
             try SettingsBackup.apply(archive, to: .standard, templatesFile: templatesFile)
+        } catch let error as SettingsBackup.ExportError {
+            showExportErrorAlert(title: "Could Not Back Up Current Settings", error: error)
+            return
         } catch {
             showAlert(title: "Could Not Import Settings", message: error.localizedDescription)
             return
@@ -182,5 +187,19 @@ enum SettingsBackupPanels {
         alert.messageText = title
         alert.informativeText = message
         alert.runModal()
+    }
+
+    private static func showExportErrorAlert(title: String, error: SettingsBackup.ExportError) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "OK")
+        if FileManager.default.fileExists(atPath: templatesFile.path) {
+            alert.addButton(withTitle: "Show File in Finder")
+        }
+        if alert.runModal() == .alertSecondButtonReturn {
+            NSWorkspace.shared.activateFileViewerSelecting([templatesFile])
+        }
     }
 }

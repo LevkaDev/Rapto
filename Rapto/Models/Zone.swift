@@ -20,4 +20,15 @@ nonisolated struct Zone: Identifiable, Codable, Equatable {
         self.relativeFrame = relativeFrame
         self.fillOrder = fillOrder
     }
+
+    /// True when the relative rectangle is finite, positive-sized, and within the 0...1 screen bounds.
+    nonisolated var hasValidRelativeFrame: Bool {
+        let r = relativeFrame
+        return r.origin.x.isFinite && r.origin.y.isFinite
+            && r.size.width.isFinite && r.size.height.isFinite
+            && r.size.width > 0 && r.size.height > 0
+            && r.origin.x >= -0.001 && r.origin.y >= -0.001
+            && r.origin.x + r.size.width <= 1.001
+            && r.origin.y + r.size.height <= 1.001
+    }
 }

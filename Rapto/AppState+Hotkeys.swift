@@ -525,6 +525,10 @@ extension AppState {
             logger.warning("Template not found for ID: \(templateID)")
             return
         }
+        guard template.hasValidZones else {
+            logger.warning("Refusing to apply template '\(template.name)' with no valid zones")
+            return
+        }
         let activeScreen = screenManager.activeScreen()
         if switchManualTemplate(to: template, screen: activeScreen) { return }
         
@@ -728,6 +732,10 @@ extension AppState {
     }
     
     func applyTemplateToScreen(template: GridTemplate, screen: NSScreen) {
+        guard template.hasValidZones else {
+            logger.warning("Refusing to apply template '\(template.name)' with no valid zones")
+            return
+        }
         if switchManualTemplate(to: template, screen: screen) { return }
         let screenID = screenManager.identifier(for: screen)
         let screenFrame = screenManager.visibleFrame(for: screen)
@@ -844,6 +852,10 @@ extension AppState {
     /// `slotAssignments[i]` (first window in front, the rest grouped) and, when given,
     /// the frame `slotFrames[i]` in CG coordinates instead of the template's zone.
     func placeWindows(_ slotAssignments: [[WindowInfo]], in template: GridTemplate, on screen: NSScreen, slotFrames: [CGRect?]) {
+        guard template.hasValidZones else {
+            logger.warning("Refusing to place windows into template '\(template.name)' with no valid zones")
+            return
+        }
         let screenID = screenManager.identifier(for: screen)
         let screenFrame = screenManager.visibleFrame(for: screen)
         let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }

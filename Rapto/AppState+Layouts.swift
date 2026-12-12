@@ -321,6 +321,10 @@ extension AppState {
     
     /// Select a grid template and enter zone assignment mode
     func selectTemplate(_ template: GridTemplate) {
+        guard template.hasValidZones else {
+            logger.warning("Refusing to select template '\(template.name)' with no valid zones")
+            return
+        }
         selectedTemplate = template
         assignedWindows = []
         currentZoneIndex = 0
@@ -415,8 +419,8 @@ extension AppState {
         debugLog("AppState"," applyLayout: \(windowCount) windows, groupingEnabled=\(isGroupingEnabled)")
         logger.info("applyLayout called with \(windowCount) windows")
         
-        guard let template = selectedTemplate else {
-            logger.warning("No template selected, dismissing overlay")
+        guard let template = selectedTemplate, template.hasValidZones else {
+            logger.warning("No valid template selected, dismissing overlay")
             isOverlayVisible = false
             reset()
             return

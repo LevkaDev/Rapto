@@ -2,11 +2,12 @@
 //  SettingsBackupTests.swift
 //  RaptoTests
 //
-//  Export and import of settings: what travels, what stays, and old or broken files.
+//  Export and import of settings: what travels, what stays, validation, and damaged files.
 //
 
 import Testing
 import Foundation
+import AppKit
 @testable import Rapto
 
 @Suite("Settings Backup Tests")
@@ -23,7 +24,14 @@ struct SettingsBackupTests {
         try body(store.defaults, folder.appendingPathComponent("custom_templates.json"))
     }
 
-    @Test("Every kind of stored value comes back unchanged")
+    @Test("Every listed setting key has an explicit validation type")
+    func everySettingKeyHasExpectedKind() {
+        for key in SettingsBackup.settingKeys {
+            #expect(SettingsBackup.expectedValueKind(forKey: key) != nil, "Missing ValueKind for key '\(key)'")
+        }
+    }
+
+    @Test("Every kind of stored value comes back unchanged, including custom layout precision")
     func roundTrip() throws {
         try withStore { source, sourceTemplates in
             // A fraction that reading and rewriting JSON would change in the last digit
@@ -36,7 +44,12 @@ struct SettingsBackupTests {
             source.set(["x": 0.1, "width": 0.8], forKey: "focusModeZone")
             source.set(blob, forKey: "customHotkeyBindings")
             source.set(color, forKey: "highlightColor")
-            let templates = Data(#"[{"name":"Mine","frame":0.040390624999999958}]"#.utf8)
+
+            let templateID = UUID().uuidString
+            let zoneID = UUID().uuidString
+            let templates = Data("""
+            [{"icon":"square","id":"\(templateID)","name":"Mine","zones":[{"fillOrder":0,"id":"\(zoneID)","relativeFrame":[[0.040390624999999958,0],[0.5,1]]}]}]
+            """.utf8)
             try FileManager.default.createDirectory(at: sourceTemplates.deletingLastPathComponent(), withIntermediateDirectories: true)
             try templates.write(to: sourceTemplates)
 
@@ -56,6 +69,40 @@ struct SettingsBackupTests {
                 #expect(target.data(forKey: "highlightColor") == color)
                 #expect(try Data(contentsOf: targetTemplates) == templates)
             }
+        }
+    }
+
+    @Test("Export, modify, and restore returns settings and custom layouts to their exported state")
+    func exportModifyRestoreCycle() throws {
+        try withStore { store, templatesFile in
+            let originalTemplate = GridTemplate(
+                name: "Two Columns",
+                icon: "rectangle.split.2x1",
+                zones: [
+                    Zone(relativeFrame: CGRect(x: 0, y: 0, width: 0.4, height: 1), fillOrder: 0),
+                    Zone(relativeFrame: CGRect(x: 0.4, y: 0, width: 0.6, height: 1), fillOrder: 1)
+                ]
+            )
+            try FileManager.default.createDirectory(at: templatesFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let originalTemplatesData = try JSONEncoder().encode([originalTemplate])
+            try originalTemplatesData.write(to: templatesFile)
+            store.set(12.0, forKey: "windowGap")
+            store.set("neumorphic", forKey: "appTheme")
+
+            let backup = try SettingsBackup.export(from: store, templatesFile: templatesFile, appVersion: "6.9")
+
+            // Mutate settings and custom layouts
+            store.set(4.0, forKey: "windowGap")
+            store.set("macos", forKey: "appTheme")
+            try Data("[]".utf8).write(to: templatesFile)
+
+            // Restore from backup
+            let archive = try SettingsBackup.read(backup)
+            try SettingsBackup.apply(archive, to: store, templatesFile: templatesFile)
+            #expect(store.double(forKey: "windowGap") == 12.0)
+            #expect(store.string(forKey: "appTheme") == "neumorphic")
+            let restoredTemplates = try JSONDecoder().decode([GridTemplate].self, from: Data(contentsOf: templatesFile))
+            #expect(restoredTemplates == [originalTemplate])
         }
     }
 
@@ -120,11 +167,114 @@ struct SettingsBackupTests {
         }
     }
 
-    @Test("Values that cannot be read are dropped")
-    func brokenValues() throws {
-        let file = Data(#"{"app":"Rapto","format":1,"settings":{"windowGap":null,"highlightColor":{"$data":"***"},"templateHotkeys":{"$json":"{broken"},"ignoredApps":["a"]},"customTemplates":"{}"}"#.utf8)
-        let archive = try SettingsBackup.read(file)
-        #expect(Array(archive.settings.keys) == ["ignoredApps"])
-        #expect(archive.customTemplates == nil)
+    @Test("Import rejects damaged settings and invalid layouts, naming the broken field")
+    func rejectsDamagedFieldsAndInvalidLayouts() throws {
+        let emptyZonesTemplate = GridTemplate(name: "Broken Empty", icon: "square", zones: [])
+        let emptyZonesJSON = String(decoding: try JSONEncoder().encode([emptyZonesTemplate]), as: UTF8.self)
+        let escapedEmptyZones = String(decoding: try JSONEncoder().encode(emptyZonesJSON), as: UTF8.self)
+
+        let zeroWidthZone = Zone(relativeFrame: CGRect(x: 0, y: 0, width: 0, height: 1), fillOrder: 0)
+        let zeroWidthTemplate = GridTemplate(name: "Zero Width", icon: "square", zones: [zeroWidthZone])
+        let zeroWidthJSON = String(decoding: try JSONEncoder().encode([zeroWidthTemplate]), as: UTF8.self)
+        let escapedZeroWidth = String(decoding: try JSONEncoder().encode(zeroWidthJSON), as: UTF8.self)
+
+        let outOfBoundsZone = Zone(relativeFrame: CGRect(x: 0.8, y: 0, width: 0.5, height: 1), fillOrder: 0)
+        let outOfBoundsTemplate = GridTemplate(name: "Out of Bounds", icon: "square", zones: [outOfBoundsZone])
+        let outOfBoundsJSON = String(decoding: try JSONEncoder().encode([outOfBoundsTemplate]), as: UTF8.self)
+        let escapedOutOfBounds = String(decoding: try JSONEncoder().encode(outOfBoundsJSON), as: UTF8.self)
+
+        let badArchives: [(expectedField: String, json: String)] = [
+            ("customTemplates", #"{"app":"Rapto","format":1,"settings":{},"customTemplates":\#(escapedEmptyZones)}"#),
+            ("customTemplates", #"{"app":"Rapto","format":1,"settings":{},"customTemplates":\#(escapedZeroWidth)}"#),
+            ("customTemplates", #"{"app":"Rapto","format":1,"settings":{},"customTemplates":\#(escapedOutOfBounds)}"#),
+            ("customTemplates", #"{"app":"Rapto","format":1,"settings":{},"customTemplates":"[{}]"}"#),
+            ("customTemplates", #"{"app":"Rapto","format":1,"settings":{},"customTemplates":"{}"}"#),
+            ("customTemplates", #"{"app":"Rapto","format":1,"settings":{},"customTemplates":123}"#),
+            ("windowGap", #"{"app":"Rapto","format":1,"settings":{"windowGap":"oops"}}"#),
+            ("windowGap", #"{"app":"Rapto","format":1,"settings":{"windowGap":null}}"#),
+            ("windowGap", #"{"app":"Rapto","format":1,"settings":{"windowGap":-4}}"#),
+            ("windowGap", #"{"app":"Rapto","format":1,"settings":{"windowGap":true}}"#),
+            ("showsSpaceBar", #"{"app":"Rapto","format":1,"settings":{"showsSpaceBar":"yes"}}"#),
+            ("showsSpaceBar", #"{"app":"Rapto","format":1,"settings":{"showsSpaceBar":1}}"#),
+            ("ignoredApps", #"{"app":"Rapto","format":1,"settings":{"ignoredApps":[123]}}"#),
+            ("focusModeZone", #"{"app":"Rapto","format":1,"settings":{"focusModeZone":{"x":"bad"}}}"#),
+            ("highlightColor", #"{"app":"Rapto","format":1,"settings":{"highlightColor":{"$data":"***"}}}"#),
+            ("templateHotkeys", #"{"app":"Rapto","format":1,"settings":{"templateHotkeys":{"$json":"{broken"}}}"#)
+        ]
+
+        for entry in badArchives {
+            do {
+                _ = try SettingsBackup.read(Data(entry.json.utf8))
+                Issue.record("Expected SettingsBackup.read to fail for field '\(entry.expectedField)'")
+            } catch let error as SettingsBackup.ImportError {
+                guard case .invalidField(let field, _) = error else {
+                    Issue.record("Expected .invalidField for '\(entry.expectedField)', got \(error)")
+                    continue
+                }
+                #expect(field == entry.expectedField)
+            }
+        }
+    }
+
+    @Test("Export distinguishes missing file, read failure, and corrupted custom layouts")
+    func exportHandlesAllThreeTemplatesFileStates() throws {
+        // 1. Missing file (fresh install): succeeds with "[]"
+        try withStore { source, templatesFile in
+            let data = try SettingsBackup.export(from: source, templatesFile: templatesFile, appVersion: "6.9")
+            let archive = try SettingsBackup.read(data)
+            #expect(archive.customTemplates == Data("[]".utf8))
+        }
+
+        // 2. Unreadable file (directory at custom_templates.json): throws unreadableCustomTemplates
+        try withStore { source, templatesFile in
+            try FileManager.default.createDirectory(at: templatesFile, withIntermediateDirectories: true)
+            do {
+                _ = try SettingsBackup.export(from: source, templatesFile: templatesFile, appVersion: "6.9")
+                Issue.record("Expected export to fail when custom_templates.json cannot be read")
+            } catch let error as SettingsBackup.ExportError {
+                guard case .unreadableCustomTemplates(let path, _) = error else {
+                    Issue.record("Expected .unreadableCustomTemplates, got \(error)")
+                    return
+                }
+                #expect(path == templatesFile.path)
+            }
+        }
+
+        // 3. Corrupted JSON or invalid layout array: throws invalidCustomTemplates
+        for badContent in ["{broken json", "{}", "[{}]"] {
+            try withStore { source, templatesFile in
+                try FileManager.default.createDirectory(at: templatesFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data(badContent.utf8).write(to: templatesFile)
+                do {
+                    _ = try SettingsBackup.export(from: source, templatesFile: templatesFile, appVersion: "6.9")
+                    Issue.record("Expected export to reject '\(badContent)'")
+                } catch let error as SettingsBackup.ExportError {
+                    guard case .invalidCustomTemplates(let path, _) = error else {
+                        Issue.record("Expected .invalidCustomTemplates for '\(badContent)', got \(error)")
+                        return
+                    }
+                    #expect(path == templatesFile.path)
+                }
+            }
+        }
+    }
+
+    @Test("Applying a layout with zero zones is refused cleanly with grouping on and off")
+    @MainActor
+    func applyEmptyZoneTemplateDoesNotCrash() {
+        let appState = AppState()
+        let emptyTemplate = GridTemplate(name: "Empty", icon: "square", zones: [])
+        appState.customTemplates.append(emptyTemplate)
+        guard let screen = NSScreen.screens.first else { return }
+
+        for grouping in [true, false] {
+            appState.isGroupingEnabled = grouping
+            appState.selectTemplate(emptyTemplate)
+            #expect(appState.selectedTemplate?.id != emptyTemplate.id)
+
+            appState.applyTemplateToScreen(template: emptyTemplate, screen: screen)
+            appState.applyTemplateDirectly(templateID: emptyTemplate.id)
+            appState.placeWindows([], in: emptyTemplate, on: screen, slotFrames: [])
+        }
     }
 }

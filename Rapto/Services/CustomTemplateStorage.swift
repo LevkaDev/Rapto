@@ -41,11 +41,11 @@ class CustomTemplateStorage {
         do {
             let data = try Data(contentsOf: fileURL)
             let entries = try JSONDecoder().decode([LossyDecodable<GridTemplate>].self, from: data)
-            let templates = entries.compactMap(\.value)
+            let templates = entries.compactMap(\.value).filter(\.hasValidZones)
             if templates.count < entries.count {
                 // The next save drops the entries that failed; keep the file as it was
                 try? data.write(to: fileURL.appendingPathExtension("backup"))
-                logger.error("Skipped \(entries.count - templates.count) custom templates that could not be read")
+                logger.error("Skipped \(entries.count - templates.count) custom templates that could not be read or had invalid zones")
             }
             logger.info("Loaded \(templates.count) custom templates")
             return templates
