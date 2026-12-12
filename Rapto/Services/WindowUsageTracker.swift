@@ -228,13 +228,24 @@ final class WindowUsageTracker {
     private var spaceBarMoveEndObserver: NSObjectProtocol?
     private var axObserver: AXObserver?
     private var axObservedApp: AXUIElement?
-    private var axObservedPID: pid_t = 0
+    private(set) var axObservedPID: pid_t = 0
     private var settleTask: Task<Void, Never>?
     private var spaceSettleTask: Task<Void, Never>?
     private var isStarted = false
 
+    /// Optional test seams for deterministic observer lifecycle tests without live AX IPC.
+    var frontmostAppPIDProvider: (() -> pid_t?)?
+    var attachAXObserverHandler: ((pid_t) -> Bool)?
+
     /// Set true while the visual strip is open so overlay focus transitions never pollute history.
-    var isSuppressed = false
+    /// Restores the focused-window AX observer to the active app as soon as suppression ends.
+    var isSuppressed = false {
+        didSet {
+            if oldValue && !isSuppressed {
+                syncFocusedWindowObserverToFrontmostApp()
+            }
+        }
+    }
 
     init(spaceBar: SpaceBarController) {
         self.spaceBar = spaceBar
@@ -278,7 +289,7 @@ final class WindowUsageTracker {
             }
         }
 
-        if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+        if let frontPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier {
             attachFocusedWindowObserver(for: frontPID)
         }
         recordCurrentFrontmostWindow()
@@ -332,9 +343,29 @@ final class WindowUsageTracker {
 
     // MARK: - Observation
 
+    func syncFocusedWindowObserverToFrontmostApp() {
+        guard isStarted, !isSuppressed, !SpaceBarController.isDrivingMouse else { return }
+        let frontPID = frontmostAppPIDProvider?()
+            ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            ?? 0
+        if frontPID != 0, frontPID != ProcessInfo.processInfo.processIdentifier {
+            attachFocusedWindowObserver(for: frontPID)
+        } else {
+            detachFocusedWindowObserver()
+        }
+    }
+
+    func simulateApplicationActivatedForTesting(pid: pid_t?) {
+        handleApplicationActivated(pid: pid)
+    }
+
+    func simulateFocusedWindowNotificationForTesting() {
+        handleFocusedWindowNotification()
+    }
+
     private func handleApplicationActivated(pid: pid_t?) {
         guard !isSuppressed, !SpaceBarController.isDrivingMouse else { return }
-        let targetPID = pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let targetPID = pid ?? frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         if targetPID != 0, targetPID != ProcessInfo.processInfo.processIdentifier {
             attachFocusedWindowObserver(for: targetPID)
         } else {
@@ -349,7 +380,7 @@ final class WindowUsageTracker {
         spaceSettleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled, let self, !self.isSuppressed, !SpaceBarController.isDrivingMouse else { return }
-            if let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            if let frontPID = self.frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
                frontPID != self.axObservedPID {
                 self.attachFocusedWindowObserver(for: frontPID)
             }
@@ -365,7 +396,8 @@ final class WindowUsageTracker {
     private func recordCurrentFrontmostWindow() {
         guard !isSuppressed, !SpaceBarController.isDrivingMouse else { return }
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == ownPID {
+        let frontPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if frontPID == ownPID {
             return
         }
         let focusedID = spaceBar.frontmostWindowID()
@@ -390,8 +422,14 @@ final class WindowUsageTracker {
             detachFocusedWindowObserver()
             return
         }
-        if pid == axObservedPID, axObserver != nil { return }
+        if pid == axObservedPID, (axObserver != nil || attachAXObserverHandler != nil) { return }
         detachFocusedWindowObserver()
+        if let attachAXObserverHandler {
+            if attachAXObserverHandler(pid) {
+                axObservedPID = pid
+            }
+            return
+        }
         guard AXIsProcessTrusted(), AppResponsiveness.isResponding(pid) else { return }
 
         var observer: AXObserver?

@@ -176,3 +176,91 @@ struct WindowFlowCacheSizeTests {
         #expect(size == CGSize(width: 800, height: 600))
     }
 }
+
+struct WindowFlowTitleResolutionTests {
+
+    @Test("Fresh ScreenCaptureKit title takes priority over stale cached title after a tab change")
+    func freshSCWindowTitleBeatsCachedTitle() {
+        let fresh = WindowFlowTitleResolution.initialTitle(
+            lacksListedTitle: true,
+            appName: "Safari",
+            scWindowTitle: "New Tab — Safari",
+            cachedTitle: "Old Tab — Safari"
+        )
+        #expect(fresh.title == "New Tab — Safari")
+        #expect(fresh.fromFreshSCWindow)
+
+        // When ScreenCaptureKit is unavailable (no Screen Recording) or returns only the app name,
+        // fall back to cachedTitle immediately while background Accessibility refreshes it.
+        let noSC = WindowFlowTitleResolution.initialTitle(
+            lacksListedTitle: true,
+            appName: "Safari",
+            scWindowTitle: nil,
+            cachedTitle: "Old Tab — Safari"
+        )
+        #expect(noSC.title == "Old Tab — Safari")
+        #expect(!noSC.fromFreshSCWindow)
+
+        let genericSC = WindowFlowTitleResolution.initialTitle(
+            lacksListedTitle: true,
+            appName: "Safari",
+            scWindowTitle: "Safari",
+            cachedTitle: "Old Tab — Safari"
+        )
+        #expect(genericSC.title == "Old Tab — Safari")
+        #expect(!genericSC.fromFreshSCWindow)
+
+        // Entries that already carry a real CGWindowList title do not override it.
+        let alreadyListed = WindowFlowTitleResolution.initialTitle(
+            lacksListedTitle: false,
+            appName: "Safari",
+            scWindowTitle: "Other",
+            cachedTitle: "Cached"
+        )
+        #expect(alreadyListed.title == nil)
+        #expect(!alreadyListed.fromFreshSCWindow)
+    }
+
+    @Test("Accessibility title refresh includes all lacksListedTitle entries even when prefilled from titleCache")
+    @MainActor
+    func accessibilityRefreshIncludesCachedUntitledEntries() {
+        let cachedBrowser = WindowSwitcherEntry(
+            window: SpaceBarWindowRef(windowID: 501, pid: 100, title: "", ownerName: "Safari"),
+            appName: "Safari",
+            spaceID: 1,
+            displayID: "display-1",
+            desktopNumber: 1,
+            isFullScreen: false,
+            isOnCurrentDesktop: true,
+            displayName: nil,
+            resolvedTitle: "Old Tab"
+        )
+        let uncachedBrowser = WindowSwitcherEntry(
+            window: SpaceBarWindowRef(windowID: 502, pid: 100, title: "Safari", ownerName: "Safari"),
+            appName: "Safari",
+            spaceID: 1,
+            displayID: "display-1",
+            desktopNumber: 1,
+            isFullScreen: false,
+            isOnCurrentDesktop: true,
+            displayName: nil,
+            resolvedTitle: nil
+        )
+        let listedEditor = WindowSwitcherEntry(
+            window: SpaceBarWindowRef(windowID: 503, pid: 101, title: "README.md", ownerName: "TextEdit"),
+            appName: "TextEdit",
+            spaceID: 1,
+            displayID: "display-1",
+            desktopNumber: 1,
+            isFullScreen: false,
+            isOnCurrentDesktop: true,
+            displayName: nil,
+            resolvedTitle: nil
+        )
+
+        let toRefresh = WindowFlowTitleResolution.entriesNeedingAccessibilityRefresh(
+            from: [cachedBrowser, uncachedBrowser, listedEditor]
+        )
+        #expect(toRefresh.map(\.id) == [501, 502])
+    }
+}

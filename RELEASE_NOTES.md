@@ -31,6 +31,8 @@
 - Dragging an app icon in the Desktops Bar now always moves whichever window of that app is currently in front, without causing the bar icons to jump when switching windows.
 - Dragging a window straight from a Drag to Snap zone on one display into a zone on a second display now snaps to the new display's zone size instead of keeping the first display's zone.
 - Drag to Snap windows on inactive desktops still adjust cleanly after a display resolution change even if Rapto restarts before you switch back to that desktop.
+- Window Flow now updates window titles when you switch tabs or documents in the same window, even without Screen Recording permission.
+- Window Flow keeps tracking recent window order accurately when you switch to another app through Window Flow and then switch between documents inside that app.
 
 ---
 
