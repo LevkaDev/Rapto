@@ -13,6 +13,7 @@
 - Importing a settings file now checks layouts and settings before replacing your setup, and stops cleanly if your current custom layouts cannot be backed up safely.
 - First-launch setup no longer gets stuck after you turn off macOS window tiling or Stage Manager, and reliably switches to your final chosen mode if you go back and pick a different one.
 - Closing a Workspace no longer offers to close unrelated windows of the same app when its original windows were minimized or already closed, shows window names before closing, and lets you pick which windows to close for workspaces saved before a restart.
+- The `rapto` command no longer sends a slow or interrupted command to another running copy of Rapto, and malformed `rapto://` links are rejected instead of acting on the active window.
 
 ---
 
