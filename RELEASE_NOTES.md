@@ -21,6 +21,7 @@
 - Switching to an empty Manual desktop no longer carries over windows or groups from the previous desktop, and displays set to None are no longer pulled back into a layout after launching Rapto or changing gaps.
 - Minimized windows in Manual groups stay in their group when another window closes, opens, or moves onto that desktop.
 - Using Focus Mode on one display no longer blocks new or moved windows from tiling and grouping on your other displays.
+- Selecting multiple windows of the same app in the Manual layout overlay now moves every grouped window into its zone, keeps them open when Minimize Others is enabled, shows their zone badge, lets you click again to unselect, and clears pending groups if you switch layouts.
 
 ---
 

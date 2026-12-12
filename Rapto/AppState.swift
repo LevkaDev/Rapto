@@ -972,9 +972,11 @@ class AppState: ObservableObject {
 
     @Published var activeHotkeyPreset: HotkeyPresetType = .rapto
 
-    /// Pending window groups during overlay assignment (zoneID -> [WindowInfo])
-    /// Committed to layoutManager.slots in applyLayout()
-    var pendingGroups: [UUID: [WindowInfo]] = [:]
+    /// Unified per-zone window selection during Manual overlay assignment (primary + grouped windows).
+    @Published var overlaySelection = OverlayZoneSelection()
+
+    /// Pending window groups during overlay assignment (zoneID -> [WindowInfo]), kept in sync with `overlaySelection`.
+    @Published var pendingGroups: [UUID: [WindowInfo]] = [:]
 
     /// Standard layouts the user removed from the lists.
     /// They are only left out of menus and pickers: a desktop that already uses one keeps working.
