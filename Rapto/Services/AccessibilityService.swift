@@ -543,6 +543,7 @@ class AccessibilityService {
         let axWindow: AXUIElement?
         let frame: CGRect
         var isGapChange = false
+        var displayBounds: CGRect? = nil
 
         // Round edges together so adjacent fractional zones agree on the divider.
         // Rounding origin and size independently can move the far edge a full point.
@@ -630,6 +631,7 @@ class AccessibilityService {
         var current: CGRect?
         var accepted = false
         var retriedShrink = false
+        var retryBounds: CGRect?
 
         init(target: BatchFrameTarget, element: AXUIElement, current: CGRect?) {
             self.id = target.window.windowID
@@ -721,10 +723,12 @@ class AccessibilityService {
                         // A missing measurement skips this window, so count actual retries per window.
                         let retryShrink = retry && !item.retriedShrink && item.target.isGapChange
                             && item.current.map { $0.width >= frame.width + 1 || $0.height >= frame.height + 1 } == true
-                        if retryShrink { item.retriedShrink = true }
+                        if retryShrink || item.retryBounds != nil { item.retriedShrink = true }
                         let result = WindowFrameWriter.write(
-                            item.element, from: item.current, to: frame, retryingGapChange: retryShrink
+                            item.element, from: item.current, to: frame,
+                            retryingGapChange: retryShrink, retryBounds: item.retryBounds
                         )
+                        item.retryBounds = nil
                         item.accepted = result.position && result.size
                     }
                 }
@@ -741,7 +745,8 @@ class AccessibilityService {
                 let actual = liveFrames[wid] ?? WindowFrameWriter.frame(of: item.element)
                 if let actual, batchFrameMatches(
                     actual, target: item.target, initial: item.initial,
-                    previous: item.accepted && attempt == 3 ? item.current : nil
+                    previous: item.accepted && attempt == 3 ? item.current : nil,
+                    onPinnedEdge: { if !item.retriedShrink { item.retryBounds = $0 } }
                 ) {
                     results[wid] = true
                 } else if attempt == 3 {
@@ -766,12 +771,22 @@ class AccessibilityService {
     /// Small gap edits can be narrower than the normal placement tolerance.
     /// Always try the requested edges, even if a previous placement recorded a minimum.
     func batchFrameMatches(
-        _ actual: CGRect, target: BatchFrameTarget, initial: CGRect?, previous: CGRect? = nil, preflight: Bool = false
+        _ actual: CGRect, target: BatchFrameTarget, initial: CGRect?, previous: CGRect? = nil,
+        preflight: Bool = false, onPinnedEdge: (CGRect) -> Void = { _ in }
     ) -> Bool {
         let frame = target.placementFrame
         let id = target.window.windowID
         guard target.isGapChange else {
-            if preflight { return Self.framesMatch(actual, expectedFrame(frame, windowID: id)) }
+            // AppKit can leave the window at the smaller display's full height.
+            // Check before accepting the normal tolerance or learning a minimum.
+            let expected = expectedFrame(frame, windowID: id)
+            if let bounds = target.displayBounds, let pinned = WindowFrameWriter.pinnedDisplayBounds(
+                initial: initial, actual: actual, target: frame, expected: expected, displayBounds: { bounds }
+            ) {
+                if !preflight { onPinnedEdge(pinned) }
+                return false
+            }
+            if preflight { return Self.framesMatch(actual, expected) }
             return verifiedPlacement(actual, target: frame, windowID: id, previous: previous)
         }
 
