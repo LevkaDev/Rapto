@@ -1,6 +1,6 @@
 # Release Notes
 
-## Version 6.10
+## Version 6.11
 
 ### New
 - 
@@ -9,56 +9,25 @@
 - 
 
 ### Fixes
+- 
+
+---
+
+## Version 6.10
+
+### Fixes
 - With separate desktops on each display, the CLI and Workspaces now switch desktops on the intended display even when the pointer is on another screen.
-- When you move a window to another display, Auto Tiling now rearranges the windows left behind.
-- Auto Tiling now waits until you finish dragging a window, even when you quickly move it back to the original display.
-- Windows moved to a smaller display now keep the bottom gap you chose in Auto Tiling.
+- Windows with animations enabled now land in the right place more reliably when you swap them, apply a layout, or switch desktops.
+- Auto Tiling rearranges the windows left behind when you move one to another display. It also keeps your window sizes when you quickly switch desktops and back.
+- After dragging a divider, you can keep resizing windows with keyboard shortcuts without getting stuck at the previous width.
+- The Desktops Bar now appears on your primary display when “Displays have separate Spaces” is turned off.
+- Floating windows stay on their own display and return to their slot even after a quick restore from the Dock.
+- Windows in a group keep their order when you switch desktops and come back.
 - If you pause Rapto while dragging a divider, neighboring windows no longer overlap when you resume.
-- A floating window now returns to its slot even when you quickly restore it from the Dock.
-- The `rapto space` and `rapto move-to-space` commands now report success only after Rapto confirms the desktop change or window move.
-- Floating a window now keeps it on its own display.
-- The layout panel and CLI now use the display with the focused window when your displays share desktops.
-- Windows near the edge of a display now keep their position when you move them to another desktop.
-- The Desktops Bar now appears on your primary display even when “Displays have separate Spaces” is turned off in Mission Control.
-- When you resize a slot near the edge of a display, neighboring windows now resize with it and stay on the correct display.
-- After you drag a divider, you can keep resizing neighboring windows with keyboard shortcuts without getting stuck at the previous width.
-- Windows no longer get stuck at their Focus Mode size when you restore them or drag them to fill a display.
-- Windows in a group now keep their order when you switch desktops and come back.
-- With window animations enabled, windows could resize but stay in the wrong place. Rapto now handles this when you swap windows, apply a layout, or switch desktops.
-- Auto Tiling now keeps your window sizes when you switch desktops and quickly switch back.
-- Installing or removing the `rapto` command in Settings now leaves any existing file, folder, or other command at that location untouched and lets you know about the conflict.
-- Importing a settings file now checks layouts and settings before replacing your setup, and stops cleanly if your current custom layouts cannot be backed up safely.
-- Importing settings on the same Mac now restores the Manual layout you chose for each desktop, even if you changed it after exporting.
-- In Manual mode, windows now keep the gap you choose at the edge of the display when you change the spacing between windows.
-- First-launch setup no longer gets stuck after you turn off macOS window tiling or Stage Manager, and reliably switches to your final chosen mode if you go back and pick a different one.
-- Closing a Workspace no longer offers to close unrelated windows of the same app when its original windows were minimized or already closed, shows window names before closing, and lets you pick which windows to close for workspaces saved before a restart.
-- The `rapto` command no longer sends a slow or interrupted command to another running copy of Rapto, and malformed `rapto://` links are rejected instead of acting on the active window.
-- Changing window or screen edge gaps now updates Auto Tiling windows right away while keeping manually resized proportions intact.
-- Dragging the edge of a grouped window now resizes the neighboring slots even if a window behind it sticks out slightly.
-- Auto Tiling now keeps respecting your maximum window limit after closing a window, and deleting a custom layout automatically falls back to a built-in layout instead of leaving broken selections behind.
-- Opening a Workspace now stops cleanly if you switch to another desktop, pause Rapto, change that desktop's mode, or open a different Workspace, so windows on another desktop are never rearranged.
-- Switching desktops while opening a Workspace or reordering desktops no longer misses the transition or delays restoring the new desktop's layout.
-- Switching to an empty Manual desktop no longer carries over windows or groups from the previous desktop, and displays set to None are no longer pulled back into a layout after launching Rapto or changing gaps.
-- Minimized windows in Manual groups stay in their group when another window closes, opens, or moves onto that desktop.
-- Using Focus Mode on one display no longer blocks new or moved windows from tiling and grouping on your other displays.
-- Selecting multiple windows of the same app in the Manual layout overlay now moves every grouped window into its zone, keeps them open when Minimize Others is enabled, shows their zone badge, lets you click again to unselect, and clears pending groups if you switch layouts.
-- Unfloating a window now checks whether its old slot, layout, desktop, or mode has changed so another window that moved into that slot is never pushed out of your layout.
-- Floating windows stay floating when you switch layouts, restore layouts, change modes, or open Workspaces automatically; picking a floating window yourself in the Manual layout overlay cleanly unfloats it and places it into the chosen zone.
-- Floating windows no longer steal keyboard focus from the app you just switched to when Rapto raises them in the background.
-- Pausing Rapto now stops all window actions—including in-progress window moves and resizes, menus, the Desktops Bar, shortcuts, Window Flow, Focus Mode, floating windows, onboarding arrange buttons, Settings import, the `rapto` command, `rapto://` links, and AppleScript—while keeping Settings, status checks, settings export, and Resume available, and cleanly applies any gap, ignored-app, Focus Mode, or display changes once you resume.
-- Cycling through groups of three or more windows—including multiple windows of the same app and Drag to Snap stacks—now steps cleanly in both forward and backward directions so switching forward and back returns to the window you started on.
-- The `rapto` command and `rapto://` links now report a clear error instead of succeeding when an action cannot run, such as focusing a nonexistent or empty slot, restoring when no layout is active, or moving a window assigned to All Desktops.
-- Dragging an app icon in the Desktops Bar now always moves whichever window of that app is currently in front, without causing the bar icons to jump when switching windows.
-- Dragging a window straight from a Drag to Snap zone on one display into a zone on a second display now snaps to the new display's zone size instead of keeping the first display's zone.
-- Drag to Snap windows on inactive desktops still adjust cleanly after a display resolution change even if Rapto restarts before you switch back to that desktop.
-- Window Flow now updates window titles when you switch tabs or documents in the same window, even without Screen Recording permission.
-- Window Flow keeps tracking recent window order accurately when you switch to another app through Window Flow and then switch between documents inside that app.
-- Turning Focus Mode off now releases its keyboard shortcut right away, and turning it back on—even after launching Rapto with Focus Mode disabled—immediately restores your shortcut, double-click key, and custom Focus Zone without restarting.
-- Multi-display shortcuts for moving windows between screens now update automatically when you connect or disconnect a display, without having to reapply your shortcut preset.
-- Turning Window Grouping or Auto-group Same App on or off in Settings now takes effect immediately on active Manual layouts without restarting or reapplying the layout.
-- Your single-display Snap Back preference is now saved across restarts, included in settings export and import, and automatically restored when you disconnect an external display.
-- Saving a custom layout or Focus Mode zone now keeps your latest changes, even if you haven’t clicked the checkmark.
-- If Rapto can’t save a custom layout, the editor stays open so you can try again without losing your work.
+- Opening a Workspace stops if you switch desktops. Closing it leaves unrelated windows of the same app alone.
+- Saving a layout keeps your latest edits. If Rapto can’t save it, the editor stays open so you can try again.
+- Rapto checks imported settings before replacing your setup and restores the Manual layout you chose for each desktop.
+- The command-line tool now confirms desktop switches and moves between desktops before reporting success.
 
 ---
 

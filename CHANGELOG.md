@@ -10,6 +10,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+## [6.10] - 2026-12-13
+
 ### Added
 - Run independent Swift tests on pull requests and pushes to main without launching Rapto. The full Xcode suite still compiles in CI.
 
