@@ -68,6 +68,69 @@ struct DesktopMoveGrabTests {
         ))
     }
 
+    @Test func smallDriftPastTheOutsideEdgeIsUndone() {
+        let screen = CGRect(x: 0, y: 0, width: 3840, height: 1620)
+        let start = CGRect(x: 6, y: 790, width: 1343, height: 786)
+        let landed = start.offsetBy(dx: -12, dy: 4)
+        #expect(SpaceBarController.shouldRestoreMovePosition(
+            original: start, dropped: landed, current: landed, screen: screen, mode: .dragSnap
+        ))
+    }
+
+    @Test func outsideDriftRequiresAnUnchangedDropOnTheOriginalScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 3840, height: 1620)
+        let start = CGRect(x: 6, y: 790, width: 1343, height: 786)
+        let landed = start.offsetBy(dx: -12, dy: 4)
+        for earlier: CGRect? in [nil, start, landed.offsetBy(dx: 2, dy: 0)] {
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: earlier, current: landed, screen: screen, mode: .dragSnap
+            ))
+        }
+        for mode: TilingMode? in [.manualAssignment, .autoTiling, nil] {
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: landed, current: landed, screen: screen, mode: mode
+            ))
+        }
+        for moved in [landed.insetBy(dx: 0, dy: 1), start.offsetBy(dx: -19, dy: 0)] {
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: moved, current: moved, screen: screen, mode: .dragSnap
+            ))
+        }
+        #expect(!SpaceBarController.shouldRestoreMovePosition(
+            original: landed, dropped: start, current: start, screen: screen, mode: .dragSnap
+        ))
+    }
+
+    @Test func outsideDriftRespectsAdjacentDisplaysAndOffsetEdges() {
+        let screen = CGRect(x: -1920, y: -1080, width: 1920, height: 1080)
+        let right = CGRect(x: -508, y: -800, width: 500, height: 400)
+        let above = CGRect(x: -1300, y: -1078, width: 500, height: 400)
+        let bottom = CGRect(x: -1300, y: -402, width: 500, height: 400)
+        for (start, landed, neighbor) in [
+            (right, right.offsetBy(dx: 12, dy: 2), screen.offsetBy(dx: screen.width, dy: 0)),
+            (above, above.offsetBy(dx: 0, dy: -5), screen.offsetBy(dx: 0, dy: -screen.height)),
+            (bottom, bottom.offsetBy(dx: 1, dy: 8), screen.offsetBy(dx: 0, dy: screen.height))
+        ] {
+            #expect(SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: landed, current: landed, screen: screen, mode: TilingMode.none,
+                otherScreens: [screen.offsetBy(dx: -screen.width, dy: 0)]
+            ))
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: landed, current: landed, screen: screen, mode: TilingMode.none,
+                otherScreens: [neighbor]
+            ))
+        }
+    }
+
+    @Test func windowCenterMustStayOnTheOriginalDisplay() {
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let narrow = CGRect(x: 1, y: 200, width: 28, height: 500)
+        let landed = narrow.offsetBy(dx: -16, dy: 0)
+        #expect(!SpaceBarController.shouldRestoreMovePosition(
+            original: narrow, dropped: landed, current: landed, screen: screen, mode: .dragSnap
+        ))
+    }
+
     @Test func edgeDriftOnOffsetDisplayIsUndone() {
         let start = CGRect(x: 3844, y: 122, width: 3364, height: 1432)
         let landed = start.offsetBy(dx: 25, dy: 4)
