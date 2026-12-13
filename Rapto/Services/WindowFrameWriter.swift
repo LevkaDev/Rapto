@@ -60,16 +60,19 @@ nonisolated enum WindowFrameWriter {
 
     /// The caller suspends animations once per app, even for a batch of windows.
     @discardableResult
-    static func write(_ window: AXUIElement, from current: CGRect?, to target: CGRect) -> (position: Bool, size: Bool) {
+    static func write(
+        _ window: AXUIElement, from current: CGRect?, to target: CGRect, retryingGapChange: Bool = false
+    ) -> (position: Bool, size: Bool) {
         var moved = true
         var resized = true
-        apply(from: current, to: target, position: { moved = setPosition($0, of: window) },
+        apply(from: current, to: target, retryingGapChange: retryingGapChange,
+              position: { moved = setPosition($0, of: window) },
               size: { resized = setSize($0, of: window) })
         return (moved, resized)
     }
 
     static func apply(
-        from current: CGRect?, to target: CGRect, threshold: CGFloat = 1,
+        from current: CGRect?, to target: CGRect, threshold: CGFloat = 1, retryingGapChange: Bool = false,
         position: (CGPoint) -> Void, size: (CGSize) -> Void
     ) {
         guard let current else {
@@ -80,7 +83,19 @@ nonisolated enum WindowFrameWriter {
 
         // Shrink before crossing an edge, grow only once the window has room.
         // CG rounds fractional slot bounds, so avoid restarting a completed resize.
-        let interim = CGSize(width: min(current.width, target.width), height: min(current.height, target.height))
+        var interim = CGSize(width: min(current.width, target.width), height: min(current.height, target.height))
+        // MARK: - Workaround: Small gap changes at a display edge
+        // Cause: AppKit can acknowledge a shrink but keep the edge pinned within 24 points of a seam.
+        // Context: On the first retry only, pull the affected edge clear before growing to the target.
+        // Leave small windows at least half their requested size during the two synchronous writes.
+        if retryingGapChange {
+            if current.width - target.width >= threshold {
+                interim.width -= min(32, target.width / 2)
+            }
+            if current.height - target.height >= threshold {
+                interim.height -= min(32, target.height / 2)
+            }
+        }
         if current.width - interim.width >= threshold || current.height - interim.height >= threshold {
             size(interim)
         }

@@ -542,6 +542,16 @@ class AccessibilityService {
         let window: WindowInfo
         let axWindow: AXUIElement?
         let frame: CGRect
+        var isGapChange = false
+
+        // Round edges together so adjacent fractional zones agree on the divider.
+        // Rounding origin and size independently can move the far edge a full point.
+        nonisolated var placementFrame: CGRect {
+            guard isGapChange else { return frame }
+            let x = frame.minX.rounded(), y = frame.minY.rounded()
+            return CGRect(x: x, y: y, width: max(1, frame.maxX.rounded() - x),
+                          height: max(1, frame.maxY.rounded() - y))
+        }
     }
 
     /// Resolve both windows before moving either. After a partial swap they can
@@ -615,15 +625,18 @@ class AccessibilityService {
         let id: CGWindowID
         let pid: pid_t
         let element: AXUIElement
-        let frame: CGRect
+        let target: BatchFrameTarget
+        let initial: CGRect?
         var current: CGRect?
         var accepted = false
+        var retriedShrink = false
 
-        init(id: CGWindowID, pid: pid_t, element: AXUIElement, frame: CGRect, current: CGRect?) {
-            self.id = id
-            self.pid = pid
+        init(target: BatchFrameTarget, element: AXUIElement, current: CGRect?) {
+            self.id = target.window.windowID
+            self.pid = target.window.ownerPID
             self.element = element
-            self.frame = frame
+            self.target = target
+            self.initial = current
             self.current = current
         }
     }
@@ -683,20 +696,19 @@ class AccessibilityService {
                 results[wid] = false
                 continue
             }
-            let expected = expectedFrame(target.frame, windowID: wid)
             let current = initialCGFrames[wid] ?? WindowFrameWriter.frame(of: axWindow)
-            if let current, Self.framesMatch(current, expected) {
+            if let current, batchFrameMatches(current, target: target, initial: current, preflight: true) {
                 debugLog("AccessibilityService", "🎯 batchSetWindowFrames '\(target.window.title)' windowID=\(wid) already in place")
                 results[wid] = true
                 continue
             }
-            pending.append(PendingMove(id: wid, pid: target.window.ownerPID, element: axWindow, frame: target.frame, current: current))
+            pending.append(PendingMove(target: target, element: axWindow, current: current))
         }
 
         guard !pending.isEmpty else { return results }
         onWillMove?()
 
-        func applyBatch(_ items: [PendingMove]) {
+        func applyBatch(_ items: [PendingMove], retry: Bool = false) {
             guard !items.isEmpty else { return }
             let buckets = Self.groupTargetsByPID(items.enumerated().map { ($0.offset, $0.element.pid) })
             DispatchQueue.concurrentPerform(iterations: buckets.count) { bucket in
@@ -705,7 +717,14 @@ class AccessibilityService {
                 WindowFrameWriter.withoutAnimations(pid: items[first].pid) {
                     for index in indices {
                         let item = items[index]
-                        let result = WindowFrameWriter.write(item.element, from: item.current, to: item.frame)
+                        let frame = item.target.placementFrame
+                        // A missing measurement skips this window, so count actual retries per window.
+                        let retryShrink = retry && !item.retriedShrink && item.target.isGapChange
+                            && item.current.map { $0.width >= frame.width + 1 || $0.height >= frame.height + 1 } == true
+                        if retryShrink { item.retriedShrink = true }
+                        let result = WindowFrameWriter.write(
+                            item.element, from: item.current, to: frame, retryingGapChange: retryShrink
+                        )
                         item.accepted = result.position && result.size
                     }
                 }
@@ -720,14 +739,14 @@ class AccessibilityService {
             for item in pending {
                 let wid = item.id
                 let actual = liveFrames[wid] ?? WindowFrameWriter.frame(of: item.element)
-                if let actual, verifiedPlacement(
-                    actual, target: item.frame, windowID: wid,
+                if let actual, batchFrameMatches(
+                    actual, target: item.target, initial: item.initial,
                     previous: item.accepted && attempt == 3 ? item.current : nil
                 ) {
                     results[wid] = true
                 } else if attempt == 3 {
                     results[wid] = false
-                    debugLog("AccessibilityService", "Batch mismatch windowID=\(wid) actual=\(String(describing: actual)) target=\(item.frame)")
+                    debugLog("AccessibilityService", "Batch mismatch windowID=\(wid) actual=\(String(describing: actual)) target=\(item.target.frame)")
                 } else {
                     // A completed resize may only need a position correction.
                     item.current = actual
@@ -737,11 +756,50 @@ class AccessibilityService {
             pending = retry
             if pending.isEmpty { break }
             // An unmeasurable window may have disappeared. Read again before writing.
-            applyBatch(pending.filter { $0.current != nil })
+            applyBatch(pending.filter { $0.current != nil }, retry: true)
         }
 
         debugLog("AccessibilityService", "🎯 batchSetWindowFrames placed \(results.values.filter { $0 }.count)/\(targets.count) window(s)")
         return results
+    }
+
+    /// Small gap edits can be narrower than the normal placement tolerance.
+    /// Always try the requested edges, even if a previous placement recorded a minimum.
+    func batchFrameMatches(
+        _ actual: CGRect, target: BatchFrameTarget, initial: CGRect?, previous: CGRect? = nil, preflight: Bool = false
+    ) -> Bool {
+        let frame = target.placementFrame
+        let id = target.window.windowID
+        guard target.isGapChange else {
+            if preflight { return Self.framesMatch(actual, expectedFrame(frame, windowID: id)) }
+            return verifiedPlacement(actual, target: frame, windowID: id, previous: previous)
+        }
+
+        guard abs(actual.minX - frame.minX) < 1, abs(actual.minY - frame.minY) < 1 else { return false }
+        let widthFits = abs(actual.maxX - frame.maxX) < 1
+        let heightFits = abs(actual.maxY - frame.maxY) < 1
+        var minimum = minimumSizes[id] ?? .zero
+        // An explicit change can disprove a minimum on one axis while the other is still constrained.
+        if widthFits && actual.width < minimum.width { minimum.width = 0 }
+        if heightFits && actual.height < minimum.height { minimum.height = 0 }
+        minimumSizes[id] = minimum == .zero ? nil : minimum
+        if widthFits && heightFits { return true }
+
+        // A successful write can leave one dimension completely unchanged. Only a
+        // stable partial shrink on that same axis is evidence of a minimum.
+        guard let previous, let initial, Self.framesMatch(previous, actual, tolerance: 0.99) else { return false }
+        if !widthFits {
+            guard actual.width > frame.width,
+                  actual.width < initial.width - 0.99 || actual.width == minimum.width else { return false }
+            minimum.width = actual.width
+        }
+        if !heightFits {
+            guard actual.height > frame.height,
+                  actual.height < initial.height - 0.99 || actual.height == minimum.height else { return false }
+            minimum.height = actual.height
+        }
+        minimumSizes[id] = minimum
+        return true
     }
 
     private func onScreenCGFramesByWindowID() -> [CGWindowID: CGRect] {
