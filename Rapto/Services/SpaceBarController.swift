@@ -357,9 +357,6 @@ private typealias SpaceBarConnectionID = UInt32
 @_silgen_name("CGSMainConnectionID")
 private func SpaceBarMainConnectionID() -> SpaceBarConnectionID
 
-@_silgen_name("CGSCopyManagedDisplaySpaces")
-private func SpaceBarCopyManagedDisplaySpaces(_ connection: SpaceBarConnectionID) -> CFArray?
-
 @_silgen_name("CGSCopySpacesForWindows")
 private func SpaceBarCopySpacesForWindows(_ connection: SpaceBarConnectionID, _ selector: Int32, _ windows: CFArray) -> CFArray?
 
@@ -634,6 +631,7 @@ final class SpaceBarController: ObservableObject {
     private var isMovingWindow = false
 
     /// Optional test seams for deterministic CLI / URL desktop action testing without live CG/AX calls.
+    var managedDisplaysOverride: (mapping: SpaceDisplayMapping, displays: [[String: Any]])?
     var snapshotProvider: (() -> [SpaceBarDisplay])?
     var accessibilityTrustedProvider: (() -> Bool)?
     var isOnAllDesktopsProvider: ((CGWindowID) -> Bool)?
@@ -662,6 +660,26 @@ final class SpaceBarController: ObservableObject {
             return snapshotProvider()
         }
         return makeSnapshot(rememberOrder: rememberOrder)
+    }
+
+    private func managedDisplays(connection: SpaceBarConnectionID) -> [[String: Any]]? {
+        if let fixture = managedDisplaysOverride {
+            return fixture.mapping.normalized(fixture.displays)
+        }
+        guard let raw = SpaceManager.managedDisplays(connection: connection) else { return nil }
+        return SpaceDisplayMapping.forSnapshot(raw).normalized(raw)
+    }
+
+    private func desktopOwner(for displayID: String) -> String {
+        if let fixture = managedDisplaysOverride { return fixture.mapping.desktopOwner(for: displayID) }
+        if NSScreen.screensHaveSeparateSpaces && displayID != "Main" { return displayID }
+        return SpaceDisplayMapping.current.desktopOwner(for: displayID)
+    }
+
+    func barDisplay(for displayID: String, in snapshot: [SpaceBarDisplay]) -> SpaceBarDisplay? {
+        if let match = snapshot.first(where: { $0.id == displayID }) { return match }
+        let owner = desktopOwner(for: displayID)
+        return snapshot.first { $0.id == owner }
     }
 
     // MARK: - Workaround: Rapto's own drag watchers react to the mouse events of a move
@@ -855,7 +873,7 @@ final class SpaceBarController: ObservableObject {
     /// Current desktop number (1-based) and regular desktop count for a display,
     /// reading live Spaces state even when the Desktops Bar is turned off.
     func desktopSummary(forDisplayID displayID: String) -> (currentNumber: Int, totalCount: Int)? {
-        guard let display = readSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
+        guard let display = barDisplay(for: displayID, in: readSnapshot(rememberOrder: false)) else {
             return nil
         }
         let desktops = display.spaces.filter { !$0.isFullScreen }
@@ -884,7 +902,7 @@ final class SpaceBarController: ObservableObject {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
         }
-        guard let display = readSnapshot(rememberOrder: false).first(where: { $0.id == displayID }) else {
+        guard let display = barDisplay(for: displayID, in: readSnapshot(rememberOrder: false)) else {
             return .failure(RaptoCommandError("No matching desktop on the active display.", exitCode: 1))
         }
         let desktops = display.spaces.filter { !$0.isFullScreen }
@@ -910,9 +928,9 @@ final class SpaceBarController: ObservableObject {
             return .failure(RaptoCommandError("Cannot switch desktops: Accessibility permission is turned off.", exitCode: 1))
         }
         if let switchInitiator {
-            switchInitiator(destination.id, displayID)
+            switchInitiator(destination.id, display.id)
         } else {
-            switchTo(spaceID: destination.id, displayID: displayID)
+            switchTo(spaceID: destination.id, displayID: display.id)
         }
         return .success("Switched to Desktop \(destination.number)")
     }
@@ -1621,6 +1639,7 @@ final class SpaceBarController: ObservableObject {
             completion(.cancelled)
             return
         }
+        let displayID = desktopOwner(for: displayID)
         let opHandle = handle ?? allocateNavigationHandle()
         guard !navigationTracker.isAddingDesktop else {
             completion(.failed(reason: "already adding desktop"))
@@ -1952,6 +1971,11 @@ final class SpaceBarController: ObservableObject {
             NSSound.beep()
             return
         }
+        // A shared bar can move a window on another screen. Keep the grab bounds
+        // and Manual slots on that window's physical display.
+        let displayID = SpaceDisplayMapping.current.windowDisplayID(
+            desktopOwner: displayID, containingWindow: displayUUID(containing: initialFrame)
+        )
         if let source = keys.source {
             onWillMoveWindow?(window.windowID, source, displayID)
         }
@@ -2636,7 +2660,7 @@ final class SpaceBarController: ObservableObject {
     /// Mission Control numbers desktops across all displays.
     private func globalDesktopNumber(of spaceID: UInt64, displayID: String) -> Int? {
         let connection = SpaceBarMainConnectionID()
-        guard let rawDisplays = SpaceBarCopyManagedDisplaySpaces(connection) as? [[String: Any]] else { return nil }
+        guard let rawDisplays = managedDisplays(connection: connection) else { return nil }
         var number = 0
         for display in rawDisplays {
             for space in display["Spaces"] as? [[String: Any]] ?? [] {
@@ -3259,6 +3283,7 @@ final class SpaceBarController: ObservableObject {
         actionToken += 1
         let token = actionToken
         let settleDelay: TimeInterval = fastSettle ? 0.12 : 0.4
+        let displayID = desktopOwner(for: displayID)
         let startedSwitchGeneration: Int? = spaceIsCurrent(spaceID, on: displayID)
             ? nil
             : startSwitch(spaceID: spaceID, displayID: displayID, handle: handle)
@@ -3409,9 +3434,10 @@ final class SpaceBarController: ObservableObject {
     // Context: The icon and the menu act only once the target desktop has settled on screen.
     private func tryPendingAction(token: Int) {
         guard !isPaused else { return }
-        noteCurrentSpaces()
         guard var pending = pendingAction, pending.token == token else { return }
-        let onTargetSpace = spaceBecameCurrent[pending.displayID]?.id == pending.spaceID
+        // Do not complete a switch from a stale entry after the primary display changes.
+        guard let current = noteCurrentSpaces()[pending.displayID] else { return }
+        let onTargetSpace = current == pending.spaceID
         if onTargetSpace {
             if !pending.sawTargetSpace {
                 pending.sawTargetSpace = true
@@ -3442,17 +3468,21 @@ final class SpaceBarController: ObservableObject {
         return Date().timeIntervalSince(known.at) >= minAge
     }
 
-    private func noteCurrentSpaces() {
+    @discardableResult
+    func noteCurrentSpaces() -> [String: UInt64] {
         let connection = SpaceBarMainConnectionID()
-        guard let rawDisplays = SpaceBarCopyManagedDisplaySpaces(connection) as? [[String: Any]] else { return }
+        guard let rawDisplays = managedDisplays(connection: connection) else { return [:] }
         let now = Date()
+        var current: [String: UInt64] = [:]
         for display in rawDisplays {
             guard let displayID = display["Display Identifier"] as? String,
                   let currentID = (display["Current Space"] as? [String: Any]).flatMap({ spaceID(from: $0) }) else { continue }
+            current[displayID] = currentID
             if spaceBecameCurrent[displayID]?.id != currentID {
                 spaceBecameCurrent[displayID] = (currentID, now)
             }
         }
+        return current
     }
 
     private func window(_ windowID: CGWindowID, isOn spaceID: UInt64) -> Bool {
@@ -3548,14 +3578,7 @@ final class SpaceBarController: ObservableObject {
     func spaceKey(forDesktopID desktopID: UInt64, on displayID: String) -> String? {
         let connection = SpaceBarMainConnectionID()
         guard let map = readDesktops(connection: connection) else { return nil }
-        if let match = map.desktopsByDisplay[displayID]?.first(where: { $0.id == desktopID }) {
-            return match.key
-        }
-        if !NSScreen.screensHaveSeparateSpaces,
-           let match = map.desktopsByDisplay["Main"]?.first(where: { $0.id == desktopID }) {
-            return match.key
-        }
-        return nil
+        return map.desktopsByDisplay[desktopOwner(for: displayID)]?.first { $0.id == desktopID }?.key
     }
 
     func currentDesktopID(on displayID: String) -> UInt64? {
@@ -3564,7 +3587,8 @@ final class SpaceBarController: ObservableObject {
 
     private func desktopLayout(on displayID: String) -> (currentIndex: Int, ids: [UInt64])? {
         let connection = SpaceBarMainConnectionID()
-        guard let rawDisplays = SpaceBarCopyManagedDisplaySpaces(connection) as? [[String: Any]] else { return nil }
+        let displayID = desktopOwner(for: displayID)
+        guard let rawDisplays = managedDisplays(connection: connection) else { return nil }
         for display in rawDisplays {
             guard let id = display["Display Identifier"] as? String, id == displayID,
                   let spaces = display["Spaces"] as? [[String: Any]] else { continue }
@@ -4333,7 +4357,8 @@ final class SpaceBarController: ObservableObject {
     func notchAnchor(on screen: NSScreen) -> NSRect? {
         guard isEnabled, hasNotch(screen) else { return nil }
         let displayID = displayUUID(for: screen)
-        guard !displayID.isEmpty, isHoverOnly(screen, displayID: displayID) else { return nil }
+        guard !displayID.isEmpty, desktopOwner(for: displayID) == displayID,
+              isHoverOnly(screen, displayID: displayID) else { return nil }
         let menuBar = max(menuBarHeight(of: screen), screen.safeAreaInsets.top, NSStatusBar.system.thickness)
         var width: CGFloat = 200
         if let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
@@ -4951,7 +4976,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func readDesktops(connection: SpaceBarConnectionID) -> DesktopMap? {
-        guard let rawDisplays = SpaceBarCopyManagedDisplaySpaces(connection) as? [[String: Any]] else {
+        guard let rawDisplays = managedDisplays(connection: connection) else {
             return nil
         }
         var map = DesktopMap()
@@ -4992,6 +5017,7 @@ final class SpaceBarController: ObservableObject {
 
     /// Open, visible windows front to back, each with the desktops it is shown on.
     private func placedWindows(in map: DesktopMap, connection: SpaceBarConnectionID) -> [(window: ParsedWindow, spaceIDs: [UInt64])] {
+        guard managedDisplaysOverride == nil else { return [] }
         let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let ownPID = ProcessInfo.processInfo.processIdentifier
         if Date().timeIntervalSince(hiddenByPIDResetDate) > hiddenByPIDLifetime {
@@ -5030,7 +5056,7 @@ final class SpaceBarController: ObservableObject {
     func emptyDesktop(on displayID: String) -> (id: UInt64, number: Int)? {
         let connection = SpaceBarMainConnectionID()
         guard let map = readDesktops(connection: connection),
-              let desktops = map.desktopsByDisplay[displayID],
+              let desktops = map.desktopsByDisplay[desktopOwner(for: displayID)],
               let current = desktops.firstIndex(where: \.isCurrent) else { return nil }
         let occupied = Set(placedWindows(in: map, connection: connection).flatMap(\.spaceIDs))
         let candidates = desktops[(current + 1)...] + desktops[..<current]
@@ -5050,11 +5076,15 @@ final class SpaceBarController: ObservableObject {
         let connection = SpaceBarMainConnectionID()
         guard let map = readDesktops(connection: connection) else { return [] }
         let showsDisplay = map.desktopsByDisplay.count > 1
+        let mapping = managedDisplaysOverride?.mapping ?? SpaceDisplayMapping.current
         var entries: [WindowSwitcherEntry] = []
         for (window, ids) in placedWindows(in: map, connection: connection) {
             guard let spaceID = ids.first,
-                  let displayID = map.displayBySpace[spaceID],
-                  let desktop = map.desktopsByDisplay[displayID]?.first(where: { $0.id == spaceID }) else { continue }
+                  let owner = map.displayBySpace[spaceID],
+                  let desktop = map.desktopsByDisplay[owner]?.first(where: { $0.id == spaceID }) else { continue }
+            let displayID = mapping.windowDisplayID(
+                desktopOwner: owner, containingWindow: displayUUID(containing: window.cgFrame)
+            )
             entries.append(WindowSwitcherEntry(
                 window: window.ref,
                 appName: NSRunningApplication(processIdentifier: window.pid)?.localizedName ?? window.ref.ownerName,
@@ -5503,11 +5533,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func displayUUID(for screen: NSScreen) -> String {
-        guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-              let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else {
-            return ""
-        }
-        return CFUUIDCreateString(nil, uuid) as String? ?? ""
+        ScreenManager.displayUUID(for: screen)
     }
 
     private func displayUUID(containing cgFrame: CGRect) -> String? {
@@ -5516,7 +5542,8 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func screen(forDisplayID displayID: String) -> NSScreen? {
-        NSScreen.screens.first { displayUUID(for: $0) == displayID }
+        if displayID == "Main" { return NSScreen.screens.first }
+        return NSScreen.screens.first { displayUUID(for: $0) == displayID }
     }
 }
 

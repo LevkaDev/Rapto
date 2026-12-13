@@ -1130,9 +1130,9 @@ class AppState: ObservableObject {
     /// Window IDs that existed when layout was applied (should not be auto-grouped)
     var windowIDsAtLayoutApply: Set<CGWindowID> = []
 
-    /// Manual slot each window last had, per desktop key. Filled when the desktops bar moves a window away.
+    /// Manual slot each window last had, per desktop and screen. A desktop can span multiple screens.
     var spaceBarSlotMemory: [CGWindowID: [String: Int]] = [:]
-    /// Windows the desktops bar moved onto a Manual desktop that still need a slot there.
+    /// Moved windows still waiting for a Manual slot, keyed by the destination desktop and screen.
     var spaceBarPendingPlacements: [String: Set<CGWindowID>] = [:]
     
     /// Flag to prevent parallel execution of checkForNewWindows

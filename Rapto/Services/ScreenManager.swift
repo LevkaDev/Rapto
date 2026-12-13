@@ -128,9 +128,12 @@ class ScreenManager {
         return ScreenIdentifier.screen(for: identifier)
     }
     
-    /// The display UUID, which matches the Display Identifier from CGSCopyManagedDisplaySpaces.
-    /// Empty when it is not available.
     func displayIdentifier(for screen: NSScreen) -> String {
+        Self.displayUUID(for: screen)
+    }
+
+    /// The physical display UUID, or an empty string when unavailable.
+    static func displayUUID(for screen: NSScreen) -> String {
         guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
             return ""
         }
@@ -145,6 +148,8 @@ class ScreenManager {
     
     /// Finds a screen by its CGS display identifier (the UUID SpaceManager uses)
     func screen(forDisplayID displayID: String) -> NSScreen? {
+        if displayID == "Main" { return NSScreen.screens.first }
+        guard !displayID.isEmpty else { return nil }
         for screen in NSScreen.screens {
             if displayIdentifier(for: screen) == displayID {
                 return screen

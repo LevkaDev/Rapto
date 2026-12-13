@@ -14,6 +14,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Run independent Swift tests on pull requests and pushes to main without launching Rapto. The full Xcode suite still compiles in CI.
 
 ### Fixed
+- Resolve the shared macOS "Main" display to the primary screen for the Desktops Bar and desktop navigation. Keep layouts, window moves and Window Flow tied to each physical screen.
 - Measure the final frame before resizing neighboring windows, retry oversized windows before learning a minimum, and restore every affected slot when a divider cannot move.
 - Restore Manual and Auto Tiling groups in saved window order on desktop return. Keep indicator icons and Drag to Snap cycling order stable per desktop.
 - Use the same animation-aware move and resize order across window placement paths. Verify slot changes by window ID, retry misplaced drops, and restore both slots after a partial swap without reordering groups.

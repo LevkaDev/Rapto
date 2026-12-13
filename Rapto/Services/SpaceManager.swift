@@ -33,6 +33,67 @@ private func CGSCopySpacesForWindows(_ connection: CGSConnectionID, _ selector: 
 /// Selector for `CGSCopySpacesForWindows`: every desktop the window is on
 private let allSpacesSelector: Int32 = 7
 
+// With separate Spaces off, macOS reports one desktop list called "Main", even on
+// a Mac with one screen. NSScreen.screens.first owns the menu bar. NSScreen.main
+// follows the key window and would move the bar whenever focus changed displays.
+nonisolated struct SpaceDisplayMapping {
+    let displayIDs: [String]
+    let screensHaveSeparateSpaces: Bool
+
+    @MainActor static var current: Self {
+        Self(
+            displayIDs: NSScreen.screens.map(ScreenManager.displayUUID(for:)),
+            screensHaveSeparateSpaces: NSScreen.screensHaveSeparateSpaces
+        )
+    }
+
+    /// Most snapshots already use UUIDs. Avoid looking up screen UUIDs on every window poll.
+    @MainActor static func forSnapshot(_ displays: [[String: Any]]) -> Self {
+        if NSScreen.screensHaveSeparateSpaces && displays.allSatisfy({
+            let id = $0["Display Identifier"] as? String ?? ""
+            guard !id.isEmpty, id != "Main", let current = $0["Current Space"] as? [String: Any] else { return false }
+            return SpaceManager.spaceKey(from: current) != nil
+        }) {
+            return Self(displayIDs: [], screensHaveSeparateSpaces: true)
+        }
+        return .current
+    }
+
+    private var primary: String? {
+        guard let first = displayIDs.first, !first.isEmpty else { return nil }
+        return first
+    }
+
+    func normalized(_ displays: [[String: Any]]) -> [[String: Any]] {
+        guard let primary else { return displays }
+        // Never relabel a real UUID or guess the owner of an incomplete per-display snapshot.
+        let anonymousPrimary = displays.count == 1 && (!screensHaveSeparateSpaces || displayIDs.count == 1)
+        return displays.compactMap { display in
+            let id = display["Display Identifier"] as? String ?? ""
+            guard id == "Main" || (id.isEmpty && anonymousPrimary) else { return display }
+            if displays.contains(where: { $0["Display Identifier"] as? String == primary }) { return nil }
+            var result = display
+            result["Display Identifier"] = primary
+            return result
+        }
+    }
+
+    /// Navigation is shared, but window placement and layout storage stay per screen.
+    func desktopOwner(for displayID: String) -> String {
+        guard let primary, !displayID.isEmpty,
+              displayID == "Main" || (!screensHaveSeparateSpaces && displayIDs.contains(displayID)) else {
+            return displayID
+        }
+        return primary
+    }
+
+    func windowDisplayID(desktopOwner: String, containingWindow: @autoclosure () -> String?) -> String {
+        guard !screensHaveSeparateSpaces, displayIDs.count > 1, let physical = containingWindow(),
+              !physical.isEmpty, displayIDs.contains(physical) else { return desktopOwner }
+        return physical
+    }
+}
+
 nonisolated struct DisplaySpaceInfo: Equatable, Sendable {
     let displayID: String
     let spaceIDs: [String]
@@ -183,6 +244,10 @@ class SpaceManager: ObservableObject {
     /// Calculate global Space index (1-based) across all displays
     /// macOS numbers Spaces globally, so Display 1's spaces are 1,2,3 and Display 2's start at 4
     func globalSpaceIndex(forSpaceID spaceID: String, onDisplay targetDisplayID: String) -> Int {
+        // All physical displays on a shared desktop use the same numbering.
+        if displayOrder.count == 1, let info = displaySpaces[targetDisplayID] {
+            return info.spaceIDs.firstIndex(of: spaceID).map { $0 + 1 } ?? 0
+        }
         let sortedDisplayIDs = displayOrder
         
         var globalIndex = 0
@@ -241,9 +306,23 @@ class SpaceManager: ObservableObject {
             return HiddenDesktopWindowsResult(hiddenWindowIDs: [], snapshotDisplayIDs: nil)
         }
         let connection = CGSMainConnectionID()
-        guard let displays = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]] else {
+        guard let raw = Self.managedDisplays(connection: connection) else {
             return HiddenDesktopWindowsResult(hiddenWindowIDs: [], snapshotDisplayIDs: nil)
         }
+        let mapping = SpaceDisplayMapping.forSnapshot(raw)
+        let (shownSpaces, snapshotDisplayIDs) = Self.visibleDesktops(in: raw, mapping: mapping)
+        let hidden = windowIDs.filter { windowID in
+            let windows = [NSNumber(value: windowID)] as CFArray
+            let spaces = CGSCopySpacesForWindows(connection, allSpacesSelector, windows) as? [NSNumber] ?? []
+            return Self.isOnHiddenDesktop(windowSpaces: spaces.map(\.uint64Value), shownSpaces: shownSpaces)
+        }
+        return HiddenDesktopWindowsResult(hiddenWindowIDs: hidden, snapshotDisplayIDs: snapshotDisplayIDs)
+    }
+
+    nonisolated static func visibleDesktops(
+        in raw: [[String: Any]], mapping: SpaceDisplayMapping
+    ) -> (spaceIDs: Set<UInt64>, displayIDs: Set<String>?) {
+        let displays = mapping.normalized(raw)
         var displayIDs = Set<String>()
         var shownSpaces = Set<UInt64>()
         for display in displays {
@@ -256,15 +335,8 @@ class SpaceManager: ObservableObject {
                 displayIDs.insert(displayID)
             }
         }
-        let snapshotDisplayIDs: Set<String>? = (!NSScreen.screensHaveSeparateSpaces && displayIDs.contains("Main"))
-            ? nil
-            : displayIDs
-        let hidden = windowIDs.filter { windowID in
-            let windows = [NSNumber(value: windowID)] as CFArray
-            let spaces = CGSCopySpacesForWindows(connection, allSpacesSelector, windows) as? [NSNumber] ?? []
-            return Self.isOnHiddenDesktop(windowSpaces: spaces.map(\.uint64Value), shownSpaces: shownSpaces)
-        }
-        return HiddenDesktopWindowsResult(hiddenWindowIDs: hidden, snapshotDisplayIDs: snapshotDisplayIDs)
+        let shared = !mapping.screensHaveSeparateSpaces && displays.count == 1 && !shownSpaces.isEmpty
+        return (shownSpaces, shared ? nil : displayIDs)
     }
 
     /// The windows among `windowIDs` that are only on desktops no display shows now.
@@ -285,12 +357,13 @@ class SpaceManager: ObservableObject {
     func windowsNotOnCurrentDesktop(among windowIDs: Set<CGWindowID>, displayID: String) -> Set<CGWindowID> {
         guard !windowIDs.isEmpty else { return [] }
         let connection = CGSMainConnectionID()
-        guard let displays = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]],
-              let currentSpaceID64 = Self.currentSpaceID64(
-                forDisplayID: displayID,
-                in: displays,
-                screensHaveSeparateSpaces: NSScreen.screensHaveSeparateSpaces
-              ) else {
+        guard let displays = Self.managedDisplays(connection: connection) else { return [] }
+        let mapping = SpaceDisplayMapping.forSnapshot(displays)
+        guard let currentSpaceID64 = Self.currentSpaceID64(
+            forDisplayID: displayID,
+            in: mapping.normalized(displays),
+            screensHaveSeparateSpaces: mapping.screensHaveSeparateSpaces
+        ) else {
             return []
         }
         return windowIDs.filter { windowID in
@@ -419,7 +492,9 @@ class SpaceManager: ObservableObject {
         if displaySpaces != newDisplaySpaces { displaySpaces = newDisplaySpaces }
 
         let primaryChanged = currentSpaceID != previousSpaceID
-        let changedDisplays: [(displayID: String, previousSpaceID: String?, newSpaceID: String)] = newDisplayOrder.compactMap { displayID in
+        // A shared desktop is numbered once, but each physical screen restores its own layout.
+        let sharedScreens = newDisplaySpaces.keys.filter { !newDisplayOrder.contains($0) }.sorted()
+        let changedDisplays: [(displayID: String, previousSpaceID: String?, newSpaceID: String)] = (newDisplayOrder + sharedScreens).compactMap { displayID in
             guard let info = newDisplaySpaces[displayID] else { return nil }
             let previousID = previousDisplaySpaces[displayID]?.currentSpaceID
             guard previousID != info.currentSpaceID else { return nil }
@@ -458,11 +533,15 @@ class SpaceManager: ObservableObject {
         return readLiveSpaceSnapshot()
     }
 
+    static func managedDisplays(connection: UInt32) -> [[String: Any]]? {
+        CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]]
+    }
+
     private func readLiveSpaceSnapshot() -> SpaceSnapshot? {
         let connection = CGSMainConnectionID()
         debugLog("SpaceManager"," readLiveSpaceSnapshot called, connection=\(connection)")
         
-        guard let spacesArray = CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]] else {
+        guard let spacesArray = Self.managedDisplays(connection: connection) else {
             logger.warning("Failed to get managed display spaces")
             debugLog("SpaceManager"," CGSCopyManagedDisplaySpaces returned nil!")
             return nil
@@ -473,7 +552,9 @@ class SpaceManager: ObservableObject {
         let activeSpaceID = CGSGetActiveSpace(connection)
         debugLog("SpaceManager"," CGSGetActiveSpace returned: \(activeSpaceID)")
 
-        return Self.parseLiveSpaceSnapshot(rawDisplays: spacesArray, activeSpaceID: activeSpaceID)
+        return Self.parseLiveSpaceSnapshot(
+            rawDisplays: spacesArray, activeSpaceID: activeSpaceID, mapping: .forSnapshot(spacesArray)
+        )
     }
 
     /// Parses the raw `CGSCopyManagedDisplaySpaces` array into a `SpaceSnapshot`.
@@ -481,14 +562,17 @@ class SpaceManager: ObservableObject {
     /// so a malformed secondary display entry never inherits another display's active Space.
     nonisolated static func parseLiveSpaceSnapshot(
         rawDisplays: [[String: Any]],
-        activeSpaceID: UInt64
+        activeSpaceID: UInt64,
+        mapping: SpaceDisplayMapping
     ) -> SpaceSnapshot {
         // Structure: [{ "Display Identifier": "...", "Spaces": [...], "Current Space": {...} }, ...]
         var newDisplaySpaces: [String: DisplaySpaceInfo] = [:]
         var newDisplayOrder: [String] = []
+        // A single CGS entry can also mean that one of two independent displays is missing.
         let allowGlobalActiveFallback = rawDisplays.count == 1 && activeSpaceID != 0
+            && (!mapping.screensHaveSeparateSpaces || mapping.displayIDs.count == 1)
 
-        for (displayIndex, displayInfo) in rawDisplays.enumerated() {
+        for (displayIndex, displayInfo) in mapping.normalized(rawDisplays).enumerated() {
             guard let spaces = displayInfo["Spaces"] as? [[String: Any]],
                   let currentSpaceInfo = displayInfo["Current Space"] as? [String: Any] else {
                 continue
@@ -515,8 +599,12 @@ class SpaceManager: ObservableObject {
             }
 
             let resolvedCurrentSpaceID: String?
-            if let key = Self.spaceKey(from: currentSpaceInfo) {
-                resolvedCurrentSpaceID = key
+            if let uuid = currentSpaceInfo["uuid"] as? String, !uuid.isEmpty {
+                resolvedCurrentSpaceID = uuid
+            } else if let numericID = (currentSpaceInfo["ManagedSpaceID"] as? NSNumber)?.uint64Value
+                ?? (currentSpaceInfo["id64"] as? NSNumber)?.uint64Value {
+                // Current Space can omit the UUID that the bar reads from the full list.
+                resolvedCurrentSpaceID = canonicalKeyByNumericID[numericID] ?? "space-\(numericID)"
             } else if allowGlobalActiveFallback {
                 resolvedCurrentSpaceID = canonicalKeyByNumericID[activeSpaceID] ?? "space-\(activeSpaceID)"
             } else {
@@ -542,6 +630,14 @@ class SpaceManager: ObservableObject {
             newDisplayOrder.append(displayID)
         }
 
+        if !mapping.screensHaveSeparateSpaces, rawDisplays.count == 1, let shared = newDisplaySpaces.values.first {
+            for id in mapping.displayIDs where !id.isEmpty && id != shared.displayID {
+                newDisplaySpaces[id] = DisplaySpaceInfo(
+                    displayID: id, spaceIDs: shared.spaceIDs,
+                    currentSpaceID: shared.currentSpaceID, currentSpaceIndex: shared.currentSpaceIndex
+                )
+            }
+        }
         return SpaceSnapshot(displayOrder: newDisplayOrder, displaySpaces: newDisplaySpaces)
     }
     
