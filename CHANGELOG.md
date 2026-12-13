@@ -14,6 +14,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Run independent Swift tests on pull requests and pushes to main without launching Rapto. The full Xcode suite still compiles in CI.
 
 ### Fixed
+- Defer Auto Tiling updates during a second drag and retry a resize when a transferred window stays pinned to a display edge.
+- Queue an Auto Tiling refresh for the source display when the destination records a transferred window before the source detects its removal.
 - Retry a resize when a neighboring window sticks to a display edge. Use the measured size limit only for the current divider adjustment.
 - Wait for the requested desktop or window move before replying to the CLI. Return an error if the action fails, is cancelled, or leaves the wrong desktop active.
 - Center floating windows in their physical display’s visible area and preserve their original return slot.

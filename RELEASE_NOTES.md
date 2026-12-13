@@ -9,6 +9,9 @@
 - 
 
 ### Fixes
+- When you move a window to another display, Auto Tiling now rearranges the windows left behind.
+- Auto Tiling now waits until you finish dragging a window, even when you quickly move it back to the original display.
+- Windows moved to a smaller display now keep the bottom gap you chose in Auto Tiling.
 - If you pause Rapto while dragging a divider, neighboring windows no longer overlap when you resume.
 - The `rapto space` and `rapto move-to-space` commands now report success only after Rapto confirms the desktop change or window move.
 - Floating a window now keeps it on its own display.

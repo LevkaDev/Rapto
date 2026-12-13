@@ -72,7 +72,7 @@ class AutoTilingService: ObservableObject {
     /// Using per-screen cache prevents cross-monitor redistribution when windows change on one screen
     private var knownWindowIDsPerScreen: [String: Set<CGWindowID>] = [:]
 
-    /// One request per screen while the animation settles or macOS omits a display.
+    /// One request per screen while a desktop change or a display transfer settles.
     /// A nil value requests a live refresh without a saved layout.
     private var pendingRedistributions: [String: String?] = [:]
 
@@ -107,6 +107,7 @@ class AutoTilingService: ObservableObject {
     var enumerateWindowsProvider: (() -> [WindowInfo])?
     var isWindowEligibleOverride: ((WindowInfo) -> Bool)?
     var batchSetFramesHandler: (([AccessibilityService.BatchFrameTarget]) -> [CGWindowID: Bool])?
+    var windowMoveInProgress: () -> Bool
     
     private let redistributeDebounceDelay: TimeInterval = 0.15
     
@@ -177,6 +178,9 @@ class AutoTilingService: ObservableObject {
         self.windowManager = windowManager
         self.layoutManager = layoutManager
         self.observeSystemEvents = observeSystemEvents
+        windowMoveInProgress = {
+            observeSystemEvents && (SpaceBarController.isDrivingMouse || NSEvent.pressedMouseButtons & 1 != 0)
+        }
     }
     
     func setLayoutManager(_ manager: WindowLayoutManager) {
@@ -526,9 +530,20 @@ class AutoTilingService: ObservableObject {
     /// Layouts of other screens that lost a window to this one: saved and their indicators updated
     var onWindowsLeftScreens: ((Set<String>) -> Void)?
 
+    /// The destination can finish tiling before the source verifies its window list.
+    /// Forget a transferred ID so a quick return is detected, but keep the source's
+    /// refresh pending until its next check. A saved desktop restore takes priority.
+    private func recordDepartures(of windowIDs: Set<CGWindowID>, arrivingOn destination: String) {
+        for source in activeScreens where source != destination {
+            guard let known = knownWindowIDsPerScreen[source], !known.isDisjoint(with: windowIDs) else { continue }
+            knownWindowIDsPerScreen[source]?.subtract(windowIDs)
+            queueRedistribution(forScreenID: source)
+        }
+    }
+
     /// A window that arrived on this screen leaves the layout of the screen it came from,
     /// or it would stay in two layouts and that screen would keep its slot
-    private func takeFromOtherScreens(_ windowIDs: Set<CGWindowID>, into screenID: String) {
+    func takeFromOtherScreens(_ windowIDs: Set<CGWindowID>, into screenID: String) {
         guard let layoutManager else { return }
         var left: Set<String> = []
         for windowID in windowIDs {
@@ -540,6 +555,7 @@ class AutoTilingService: ObservableObject {
             }
         }
         if !left.isEmpty {
+            recordDepartures(of: windowIDs, arrivingOn: screenID)
             onWindowsLeftScreens?(left)
         }
     }
@@ -569,8 +585,16 @@ class AutoTilingService: ObservableObject {
         runPendingRedistributions()
     }
 
+    private func queueRedistribution(forScreenID screenID: String, savedSpaceID: String? = nil) {
+        // A live refresh must not replace a saved layout requested for this same visit.
+        if savedSpaceID != nil || pendingRedistributions[screenID] == nil {
+            pendingRedistributions.updateValue(savedSpaceID, forKey: screenID)
+        }
+    }
+
     func runPendingRedistributions() {
-        guard !spaceChangeInProgress, !pendingRedistributions.isEmpty else { return }
+        // Keep the request queued while a drag can still change its destination.
+        guard !spaceChangeInProgress, !pendingRedistributions.isEmpty, !windowMoveInProgress() else { return }
         // A sync can deliver another switch synchronously and invalidate pending work.
         guard syncSpacesBeforeRedistribution?() != false, isActive, !spaceChangeInProgress else { return }
         let pending = pendingRedistributions
@@ -666,9 +690,8 @@ class AutoTilingService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 
-                // Skip during Space change or a Desktops Bar move to avoid false redistributions
-                // or blocking AX calls on an App-Napped app waking up mid-move.
-                guard !self.spaceChangeInProgress, !SpaceBarController.isDrivingMouse, UserSession.isActive else {
+                // A drag can activate the window before it reaches its destination.
+                guard !self.spaceChangeInProgress, !self.windowMoveInProgress(), UserSession.isActive else {
                     logger.debug("Skipping activation check - Space change in progress or session in background")
                     return
                 }
@@ -796,7 +819,7 @@ class AutoTilingService: ObservableObject {
 
     private func compareWindowsWithKnown(verifyDelay: TimeInterval) async {
         // A window being dragged is between screens; it is handled after the drop
-        guard NSEvent.pressedMouseButtons & 1 == 0 else { return }
+        guard !windowMoveInProgress() else { return }
         let currentWindows = self.windowManager.enumerateWindows()
         let filteredWindows = self.filterEligibleWindows(currentWindows)
         
@@ -821,7 +844,7 @@ class AutoTilingService: ObservableObject {
                 
                 try? await Task.sleep(nanoseconds: UInt64(verifyDelay * 1_000_000_000))
                 
-                guard self.isActive, self.lifecycleGeneration == capturedGen, !self.spaceChangeInProgress, NSEvent.pressedMouseButtons & 1 == 0 else { return }
+                guard self.isActive, self.lifecycleGeneration == capturedGen, !self.spaceChangeInProgress, !self.windowMoveInProgress() else { return }
                 guard self.activeScreens.contains(screenID),
                       self.desktopGeneration(forScreenID: screenID) == desktop,
                       self.pendingRedistributions[screenID] == nil,
@@ -1028,11 +1051,8 @@ class AutoTilingService: ObservableObject {
     /// Snap windows back to their assigned slots if they've been moved.
     /// Reads slot assignments from layoutManager and handles cross-screen moves
     private func snapBackWindows(releasedAt: Date) {
-        guard isActive else { return }
-        guard !SpaceBarController.isDrivingMouse else {
-            debugLog("AutoTiling", "Snap-back skipped (Desktops Bar is moving a window)")
-            return
-        }
+        // The next mouse-up will check the final drop if a new drag has started.
+        guard isActive, !windowMoveInProgress() else { return }
         guard !snapBackDisabled else {
             debugLog("AutoTiling", "Snap-back skipped (disabled for resize)")
             return
@@ -1138,6 +1158,11 @@ class AutoTilingService: ObservableObject {
             return
         }
         
+        // A retry can outlive the window list that triggered the removal.
+        if windowMoveInProgress() {
+            queueRedistribution(forScreenID: screenID)
+            return
+        }
         guard let layoutManager = layoutManager else { return }
         
         guard layoutManager.canPerform(operation: .redistributing) else {
@@ -1324,6 +1349,7 @@ class AutoTilingService: ObservableObject {
         let allWindowsToPosition = newSlots.flatMap { $0.windows }
         let axWindowCache = accessibilityService.batchGetAXWindows(for: allWindowsToPosition)
 
+        let displayBounds = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
         var batchTargets: [AccessibilityService.BatchFrameTarget] = []
         batchTargets.reserveCapacity(allWindowsToPosition.count)
         for slot in newSlots where !slot.isEmpty {
@@ -1332,7 +1358,8 @@ class AutoTilingService: ObservableObject {
                     AccessibilityService.BatchFrameTarget(
                         window: window,
                         axWindow: axWindowCache[window.windowID],
-                        frame: slot.frame
+                        frame: slot.frame,
+                        displayBounds: displayBounds
                     )
                 )
             }
@@ -1361,7 +1388,7 @@ class AutoTilingService: ObservableObject {
     
     /// Schedule a debounced window redistribution for a specific screen only
     /// This prevents cross-monitor redistribution when windows change on one screen
-    private func scheduleRedistribution(forScreenID screenID: String) {
+    func scheduleRedistribution(forScreenID screenID: String) {
         guard !spaceChangeInProgress else {
             logger.debug("Skipping scheduleRedistribution for screen \(screenID) - Space change in progress")
             return
@@ -1409,24 +1436,15 @@ class AutoTilingService: ObservableObject {
         let currentSpaceID = currentSpaceIDForScreen?(screenID)
         if let savedSpaceID, let currentSpaceID, currentSpaceID != savedSpaceID { return }
 
-        // During the animation a window list can contain windows from both desktops.
-        // Retry incomplete snapshots on the existing window check timer.
+        // A second drag can start during the debounce or while the layout is busy.
+        // Re-read both displays after the drop. An explicit unfloat uses a one-shot
+        // layout snapshot that is only available during the synchronous call.
         if spaceChangeInProgress || (currentSpaceIDForScreen != nil && currentSpaceID == nil)
-            || pendingRedistributions[screenID] != nil {
-            // A live refresh must not replace a saved layout requested for this same visit.
-            if savedSpaceID != nil || pendingRedistributions[screenID] == nil {
-                pendingRedistributions.updateValue(savedSpaceID, forKey: screenID)
-            }
+            || pendingRedistributions[screenID] != nil || (returningFloatedLayout == nil && windowMoveInProgress()) {
+            queueRedistribution(forScreenID: screenID, savedSpaceID: savedSpaceID)
             return
         }
 
-        // Stand down while the Desktops Bar is carrying a window across desktops so we never
-        // rearrange windows on the source or destination desktop mid-move.
-        guard !SpaceBarController.isDrivingMouse else {
-            debugLog("AutoTiling", " Skipping redistributeWindows for screen \(screenID): Desktops Bar is moving a window")
-            return
-        }
-        
         guard let layoutManager = layoutManager else {
             logger.warning("No layoutManager set")
             return
@@ -1660,6 +1678,7 @@ class AutoTilingService: ObservableObject {
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var frontmostWindowToRaise: WindowInfo?
         var focusedWindowToRaise: WindowInfo?
+        let displayBounds = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
         var batchTargets: [AccessibilityService.BatchFrameTarget] = []
         var groupedFrontWindowsToRaise: [WindowInfo] = []
 
@@ -1679,7 +1698,8 @@ class AutoTilingService: ObservableObject {
                     AccessibilityService.BatchFrameTarget(
                         window: window,
                         axWindow: axWindowCache[window.windowID],
-                        frame: slot.frame
+                        frame: slot.frame,
+                        displayBounds: displayBounds
                     )
                 )
                 if window.ownerPID == frontmostPID {
@@ -1695,7 +1715,8 @@ class AutoTilingService: ObservableObject {
                         AccessibilityService.BatchFrameTarget(
                             window: window,
                             axWindow: axWindowCache[window.windowID],
-                            frame: slot.frame
+                            frame: slot.frame,
+                            displayBounds: displayBounds
                         )
                     )
                 }
@@ -1705,7 +1726,8 @@ class AutoTilingService: ObservableObject {
                         AccessibilityService.BatchFrameTarget(
                             window: frontmost,
                             axWindow: axWindowCache[frontmost.windowID],
-                            frame: slot.frame
+                            frame: slot.frame,
+                            displayBounds: displayBounds
                         )
                     )
                     frontmostWindowToRaise = frontmost
@@ -1766,12 +1788,8 @@ class AutoTilingService: ObservableObject {
         let currentWindowIDs = Set(eligibleWindows.map { $0.windowID })
         knownWindowIDsPerScreen[screenID] = currentWindowIDs
         
-        // Remove these window IDs from OTHER screen caches.
-        // Otherwise a window moved from screen A to B is still in knownWindowIDsPerScreen[A]
-        // and is not seen as new when it comes back to A
-        for otherScreenID in activeScreens where otherScreenID != screenID {
-            knownWindowIDsPerScreen[otherScreenID]?.subtract(currentWindowIDs)
-        }
+        // An activation can also trigger a redistribution before the window check.
+        recordDepartures(of: currentWindowIDs, arrivingOn: screenID)
         
         // Return to idle mode after positioning completes.
         // setLayoutWithSlots switches to .applyingLayout and back to .idle after 100 ms;
