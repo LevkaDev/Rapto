@@ -11,6 +11,7 @@
 ### Fixes
 - Windows in a group now keep their order when you switch desktops and come back.
 - With window animations enabled, windows could resize but stay in the wrong place. Rapto now handles this when you swap windows, apply a layout, or switch desktops.
+- Auto Tiling now keeps your window sizes when you switch desktops and quickly switch back.
 - Installing or removing the `rapto` command in Settings now leaves any existing file, folder, or other command at that location untouched and lets you know about the conflict.
 - Importing a settings file now checks layouts and settings before replacing your setup, and stops cleanly if your current custom layouts cannot be backed up safely.
 - Importing settings on the same Mac now restores the Manual layout you chose for each desktop, even if you changed it after exporting.

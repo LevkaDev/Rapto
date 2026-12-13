@@ -405,23 +405,10 @@ extension AppState {
             let sourceScreenID = screenManager.identifier(for: currentScreen)
             let sourceIsAutoTiling = autoTilingService?.isActive(forScreenID: sourceScreenID) ?? false
             
-            let capturedPauseGen = pauseGeneration
-            Task { @MainActor [weak self] in
-                // Small delay to let window settle in new position
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
-                
-                debugLog("AppState", " Triggering redistribute for target \(targetScreenID)")
-                self.autoTilingService?.redistributeNow(forScreenID: targetScreenID)
-                
-                // Also redistribute source screen if it's in auto-tiling mode
-                // Wait for target redistribute to complete before starting source
-                if sourceIsAutoTiling {
-                    try? await Task.sleep(nanoseconds: 300_000_000) // 300ms for layout to complete
-                    guard !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
-                    debugLog("AppState", " Triggering redistribute for source \(sourceScreenID)")
-                    self.autoTilingService?.redistributeNow(forScreenID: sourceScreenID)
-                }
+            // Let the destination settle first. Either screen can change desktops independently.
+            scheduleAutoTilingAfterMove(forScreenID: targetScreenID, delay: .milliseconds(100))
+            if sourceIsAutoTiling {
+                scheduleAutoTilingAfterMove(forScreenID: sourceScreenID, delay: .milliseconds(400))
             }
         } else if hasActiveLayout || hasSavedManualConfig {
             let updatedWindows = windowManager.enumerateWindows()

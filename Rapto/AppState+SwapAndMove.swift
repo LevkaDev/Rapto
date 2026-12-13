@@ -14,6 +14,19 @@ import UserNotifications
 private let logger = Logger(subsystem: "app.rapto.mac", category: "AppState")
 extension AppState {
     // MARK: - Cross-Screen Move Callback
+
+    @discardableResult
+    func scheduleAutoTilingAfterMove(forScreenID screenID: String, delay: Duration) -> Task<Void, Never> {
+        let capturedPauseGen = pauseGeneration
+        let desktop = autoTilingService?.desktopGeneration(forScreenID: screenID)
+        return Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen,
+                  let service = self.autoTilingService,
+                  service.desktopGeneration(forScreenID: screenID) == desktop else { return }
+            service.redistributeNow(forScreenID: screenID)
+        }
+    }
     
     /// Updates UI indicators when windows are transferred across monitors
     /// For auto-tiling source screens, triggers redistribute to fill freed slots
@@ -46,14 +59,7 @@ extension AppState {
             // Trigger redistribute for auto-tiling source screens
             // This will fill the freed slots from groups
             for screenID in autoTilingSourceScreens {
-                let capturedPauseGen = pauseGeneration
-                Task { @MainActor [weak self] in
-                    // Small delay to let window settle on target screen
-                    try? await Task.sleep(nanoseconds: 100_000_000) // 0.1 sec
-                    guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
-                    debugLog("AppState", " Triggering redistribute for auto-tiling source screen \(screenID)")
-                    self.autoTilingService?.redistributeNow(forScreenID: screenID)
-                }
+                self.scheduleAutoTilingAfterMove(forScreenID: screenID, delay: .milliseconds(100))
             }
             
             self.groupIndicatorManager?.updateIndicators()
