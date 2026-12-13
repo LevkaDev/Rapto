@@ -459,24 +459,14 @@ class FloatingWindowService {
     // MARK: - Private Methods
     
     private func centerWindow(_ window: WindowInfo) {
-        let screenFrame = screenManager.visibleFrame()
-        
-        let windowWidth = window.frame.width
-        let windowHeight = window.frame.height
-        
-        let centeredX = screenFrame.origin.x + (screenFrame.width - windowWidth) / 2
-        let centeredY = screenFrame.origin.y + (screenFrame.height - windowHeight) / 2
-        
-        // Convert to CG coordinates. These are relative to the primary screen's top-left origin,
-        // so the height comes from screens.first (primary screen), not main (focused screen)
-        let primaryScreenHeight = NSScreen.screens.first?.frame.height ?? 0
-        let cgY = primaryScreenHeight - centeredY - windowHeight
-        
-        let newPosition = CGPoint(x: centeredX, y: cgY)
-        
+        // A shared desktop can span multiple displays. The pointer and the window
+        // being floated can be on different screens when a shortcut is used.
+        let area = screenManager.visibleCGFrame(for: screenManager.screen(for: window))
+        let newPosition = CGPoint(x: area.midX - window.frame.width / 2,
+                                  y: area.midY - window.frame.height / 2)
         let success = accessibilityService.setWindowPosition(window, position: newPosition)
         if success {
-            logger.debug("Centered window at (\(centeredX), \(cgY))")
+            logger.debug("Centered window at (\(newPosition.x), \(newPosition.y))")
         } else {
             logger.warning("Failed to center window")
         }

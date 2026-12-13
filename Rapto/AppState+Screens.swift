@@ -13,6 +13,31 @@ import UserNotifications
 
 private let logger = Logger(subsystem: "app.rapto.mac", category: "AppState")
 extension AppState {
+    // MARK: - Workaround: Shared desktops
+    // Cause: Without separate Spaces, NSScreen.main can stay on the primary display
+    // even when a window on another display has keyboard focus.
+    // Context: Resolve focus once per user action, never during a SwiftUI redraw.
+    func screenForAction() -> NSScreen {
+        guard MacOSSeparateSpaces.hasActiveConflict(),
+              startsServices || spaceBarController.focusedWindowIDProvider != nil else {
+            return screenManager.activeScreen()
+        }
+
+        let screens = screenManager.allScreens()
+        let frame = spaceBarController.frontmostWindowID().flatMap { id -> CGRect? in
+            if let activeWindowsProvider {
+                return activeWindowsProvider().first { $0.windowID == id }?.frame
+            }
+            return windowManager.frame(of: id)
+        }
+        let index = ScreenManager.actionDisplayIndex(
+            frames: screens.map(\.frame),
+            focusedFrame: frame.map { screenManager.convertFromCGCoordinates(frame: $0) },
+            pointer: NSEvent.mouseLocation
+        )
+        return index.map { screens[$0] } ?? screenManager.activeScreen()
+    }
+
     // MARK: - Multi-Monitor Migration
 
     func loadScreenConfigurations() {
@@ -147,6 +172,9 @@ extension AppState {
     
     func handleScreensChanged(confirmScreenLoss: Bool = false) {
         guard UserSession.isActive, !isPaused else { return }
+        if isOverlayVisible, overlayScreen == nil {
+            dismissOverlay()
+        }
         let screenCount = screenManager.screenCount
         logger.info("Screen configuration changed: \(screenCount) screen(s) connected")
 
@@ -327,17 +355,12 @@ extension AppState {
             return
         }
         
-        guard let frontApp = NSWorkspace.shared.frontmostApplication else {
-            logger.warning("No frontmost application")
-            return
-        }
-        
-        let allWindows = windowManager.enumerateWindows()
-        guard let frontWindow = allWindows.first(where: { $0.ownerPID == frontApp.processIdentifier }) else {
+        let allWindows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        guard let frontWindow = resolveFocusedWindowForAction(in: allWindows) else {
             logger.warning("No window found for frontmost app")
             return
         }
-        
+
         let currentScreen = screenManager.screen(for: frontWindow)
         
         let targetDirection: ScreenDirection

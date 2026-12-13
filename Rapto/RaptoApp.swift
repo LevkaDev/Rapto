@@ -109,7 +109,11 @@ class OverlayCoordinator: ObservableObject {
     private var overlayController: OverlayWindowController?
     
     func showOverlay(appState: AppState) {
-        let overlayView = OverlayView()
+        guard let screen = appState.overlayScreen else {
+            appState.dismissOverlay()
+            return
+        }
+        let overlayView = OverlayView(screen: screen)
             .environmentObject(appState)
         
         overlayController?.hide()
@@ -117,7 +121,7 @@ class OverlayCoordinator: ObservableObject {
         overlayController?.onEscape = { [weak appState] in
             appState?.dismissOverlay()
         }
-        overlayController?.show()
+        overlayController?.show(on: screen)
     }
     
     func hideOverlay() {
@@ -292,17 +296,20 @@ struct MenuBarView: View {
                 appState.toggleOverlay()
             }
             .keyboardShortcut("g", modifiers: [.control, .option])
-            .disabled(appState.isPaused || appState.currentMode == .autoTiling)
+            // The focused screen can change between drawing the menu and the click.
+            // toggleOverlay checks the actual target when invoked.
+            .disabled(appState.isPaused || appState.screenManager.allScreens().allSatisfy {
+                appState.mode(for: $0) == .autoTiling
+            })
             
             Button("Restore Layout") {
                 appState.restoreLayoutToOriginal()
             }
             .keyboardShortcut("r", modifiers: [.control, .option])
-            .disabled(
-                appState.isPaused
-                    || !appState.layoutManager.state.isActive
-                    || !appState.layoutManager.state.belongsTo(spaceID: appState.spaceID(for: appState.screenManager.activeScreen()))
-            )
+            .disabled(appState.isPaused || !appState.screenManager.allScreens().contains { screen in
+                let state = appState.layoutManager.state(forScreenID: appState.screenManager.identifier(for: screen))
+                return state.isActive && state.belongsTo(spaceID: appState.spaceID(for: screen))
+            })
             
             Button("Create Layout from Windows") {
                 appState.createLayoutFromWindowsAskingName()

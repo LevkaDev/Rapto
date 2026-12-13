@@ -266,19 +266,19 @@ extension AppState {
     /// undoing any manual moves or resizes the user has made
     /// Only affects the screen where the focused window is located
     @discardableResult
-    func restoreLayoutToOriginal() -> RaptoActionResult {
+    func restoreLayoutToOriginal(on target: NSScreen? = nil) -> RaptoActionResult {
         guard !isPaused else {
             debugLog("AppState", " restoreLayoutToOriginal ignored while paused")
             return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
         let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
-        let focusedPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
         let screen: NSScreen
-        if let focusedPID,
-           let focusedWindow = windows.first(where: { $0.ownerPID == focusedPID }) {
+        if let target {
+            screen = target
+        } else if let focusedWindow = resolveFocusedWindowForAction(in: windows) {
             screen = screenManager.screen(for: focusedWindow)
         } else {
-            screen = screenManager.activeScreen()
+            screen = screenForAction()
         }
         let screenID = screenManager.identifier(for: screen)
         let screenSpaceID = spaceID(for: screen)
@@ -501,10 +501,10 @@ extension AppState {
 
     // MARK: - Public Methods
     
-    /// Fill the overlay's lists: windows of the active screen, then those on the other displays
+    /// Keep the window list on the display where the panel opened.
     func loadOverlayWindows() {
-        let screenID = screenManager.identifier(for: screenManager.activeScreen())
-        let all = windowManager.enumerateWindows()
+        guard let screenID = overlayScreenID, overlayScreen != nil else { return }
+        let all = activeWindowsProvider?() ?? windowManager.enumerateWindows()
         let isHere = { (window: WindowInfo) in
             self.screenManager.identifier(for: self.screenManager.screen(for: window)) == screenID
         }
@@ -513,7 +513,7 @@ extension AppState {
     }
     
     @discardableResult
-    func toggleOverlay() -> RaptoActionResult {
+    func toggleOverlay(on target: NSScreen? = nil) -> RaptoActionResult {
         if isOverlayVisible {
             dismissOverlay()
             return .performed("Closed layout overlay")
@@ -522,15 +522,16 @@ extension AppState {
             debugLog("AppState", " Not opening the overlay while paused")
             return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
-        refreshAccessibilityPermission()
-        let screen = screenManager.activeScreen()
+        if startsServices { refreshAccessibilityPermission() }
+        let screen = target ?? screenForAction()
         switch Self.overlayToggleDecision(isOverlayVisible: isOverlayVisible, screenMode: mode(for: screen)) {
         case .showAutoTilingNotice(let message):
             debugLog("AppState", " Not opening the overlay: Auto-tiling picks the layout on this screen")
             spaceBarController.showNotice(message, on: screen)
             return .failed(message)
         case .toggleVisibility:
-            isOverlayVisible.toggle()
+            overlayScreenID = screenManager.identifier(for: screen)
+            isOverlayVisible = true
             return .performed("Opened layout overlay")
         }
     }
@@ -589,7 +590,7 @@ extension AppState {
     }
 
     func applyLayout() {
-        guard !isPaused else {
+        guard !isPaused, let activeScreen = overlayScreen else {
             isOverlayVisible = false
             reset()
             return
@@ -624,7 +625,6 @@ extension AppState {
         )
         
         // One screen for placing the windows and for the layout that records them
-        let activeScreen = screenManager.activeScreen()
         let activeScreenID = screenManager.identifier(for: activeScreen)
         
         let screenFrame = screenManager.visibleFrame(for: activeScreen)
@@ -757,14 +757,11 @@ extension AppState {
             logger.info("Setting up resize tracking for \(updatedWindows.count) windows")
             self.windowResizeService?.setManagedLayout(windows: updatedWindows)
             
-            debugLog("AppState"," Post-layout check: isGroupingEnabled=\(self.isGroupingEnabled), autoGroupSameApp=\(self.autoGroupSameApp), mode=\(self.currentMode.rawValue)")
-            if self.isGroupingEnabled && self.autoGroupSameApp && self.currentMode == .manualAssignment {
-                debugLog("AppState"," Calling setupManualModeGroupingObservers...")
-                self.setupManualModeGroupingObservers()
-            } else {
-                debugLog("AppState"," NOT setting up grouping observers - conditions not met")
+            if self.isGroupingEnabled && self.autoGroupSameApp,
+               let screen = self.screenManager.screen(for: activeScreenID), self.mode(for: screen) == .manualAssignment {
+                self.setupManualModeGroupingObservers(forScreenID: activeScreenID)
             }
-            
+
             self.setupSwapHotkeys()
         }
     }
@@ -1151,7 +1148,7 @@ extension AppState {
     ///   - screen: The screen to read, the active one if nil
     @discardableResult
     func createLayoutFromWindows(name: String, on screen: NSScreen? = nil) -> Bool {
-        let screen = screen ?? screenManager.activeScreen()
+        let screen = screen ?? screenForAction()
         let currentWindows = windowsForNewLayout(on: screen)
         
         guard !currentWindows.isEmpty else {
@@ -1203,7 +1200,7 @@ extension AppState {
     /// - Parameter screen: The screen to read, the active one if nil
     func createLayoutFromWindowsAskingName(on screen: NSScreen? = nil) {
         // Before the prompt: it becomes the key window and can move the active screen
-        let screen = screen ?? screenManager.activeScreen()
+        let screen = screen ?? screenForAction()
         guard !windowsForNewLayout(on: screen).isEmpty else {
             NSSound.beep()
             showInfoAlert(title: "No Windows Here", message: "Open and arrange windows on this display first")
@@ -1221,13 +1218,13 @@ extension AppState {
     }
     
     func canPopulateTempZonesFromWindows(on screen: NSScreen? = nil) -> Bool {
-        let targetScreen = screen ?? screenManager.activeScreen()
+        let targetScreen = screen ?? screenForAction()
         return !windowsForNewLayout(on: targetScreen).isEmpty
     }
 
     @discardableResult
     func populateTempZonesFromOpenWindows(on screen: NSScreen? = nil) -> Int {
-        let targetScreen = screen ?? screenManager.activeScreen()
+        let targetScreen = screen ?? screenForAction()
         let currentWindows = windowsForNewLayout(on: targetScreen)
         guard !currentWindows.isEmpty else { return 0 }
 

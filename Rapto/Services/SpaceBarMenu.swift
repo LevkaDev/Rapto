@@ -185,7 +185,8 @@ extension AppState {
         if isOnScreen {
             menu.addItem(.separator())
             let overlay = SpaceBarMenuItem(title: "Open Overlay") { [weak self] in
-                self?.toggleOverlay()
+                guard let self, let screen = self.screenManager.screen(for: screenID) else { return }
+                self.toggleOverlay(on: screen)
             }
             overlay.keyEquivalent = "g"
             overlay.keyEquivalentModifierMask = [.control, .option]
@@ -193,7 +194,8 @@ extension AppState {
             menu.addItem(overlay)
 
             let restore = SpaceBarMenuItem(title: "Restore Layout") { [weak self] in
-                self?.restoreLayoutToOriginal()
+                guard let self, let screen = self.screenManager.screen(for: screenID) else { return }
+                self.restoreLayoutToOriginal(on: screen)
             }
             restore.keyEquivalent = "r"
             restore.keyEquivalentModifierMask = [.control, .option]

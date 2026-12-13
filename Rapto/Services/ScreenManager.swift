@@ -94,6 +94,16 @@ class ScreenManager {
         return firstScreen
     }
     
+    /// All coordinates here are in AppKit space. A focused window can straddle
+    /// a display boundary, so use its center just like screen(for:).
+    static func actionDisplayIndex(frames: [CGRect], focusedFrame: CGRect?, pointer: CGPoint) -> Int? {
+        if let frame = focusedFrame, !frame.isEmpty,
+           let index = frames.firstIndex(where: { $0.contains(CGPoint(x: frame.midX, y: frame.midY)) }) {
+            return index
+        }
+        return frames.firstIndex { $0.contains(pointer) }
+    }
+
     func allScreens() -> [NSScreen] {
         return NSScreen.screens
     }

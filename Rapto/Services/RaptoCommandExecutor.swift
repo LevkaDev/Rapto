@@ -148,7 +148,7 @@ enum RaptoCommandExecutor {
             return .success("Group indicators \(stateText)\n")
 
         case .switchSpace(let target):
-            let screen = appState.screenManager.activeScreen()
+            let screen = appState.screenForAction()
             let displayID = appState.screenManager.displayIdentifier(for: screen)
             switch appState.spaceBarController.switchDesktopResult(to: target.spaceBarTarget, onDisplayID: displayID) {
             case .success(let message):
@@ -225,7 +225,7 @@ enum RaptoCommandExecutor {
     }
 
     private static func executeStatus(appState: AppState, asJSON: Bool) -> RaptoControlResponse {
-        let activeScreen = appState.screenManager.activeScreen()
+        let activeScreen = appState.screenForAction()
         let activeID = appState.screenManager.identifier(for: activeScreen)
 
         let displayStatuses: [StatusPayload.DisplayStatus] = appState.screenManager.allScreens().map { screen in
@@ -437,7 +437,7 @@ enum RaptoCommandExecutor {
     }
 
     private static func executeListSlots(appState: AppState, asJSON: Bool) -> RaptoControlResponse {
-        let screen = appState.screenManager.activeScreen()
+        let screen = appState.screenForAction()
         let screenID = appState.screenManager.identifier(for: screen)
         let mode = appState.mode(for: screen)
         let layoutName = currentLayout(for: screen, screenID: screenID, mode: mode, appState: appState)?.name
@@ -520,10 +520,10 @@ enum RaptoCommandExecutor {
     }
 
     private static func executeListLayouts(appState: AppState, asJSON: Bool) -> RaptoControlResponse {
+        let screen = appState.screenForAction()
         if asJSON {
-            return .success(Scripting.desktopJSON() + "\n")
+            return .success(Scripting.desktopJSON(appState: appState, screen: screen) + "\n")
         }
-        let screen = appState.screenManager.activeScreen()
         let screenID = appState.screenManager.identifier(for: screen)
         let mode = appState.mode(for: screen)
         let activeID = currentLayout(for: screen, screenID: screenID, mode: mode, appState: appState)?.id
@@ -707,7 +707,7 @@ enum RaptoCommandExecutor {
         let targetSlotIndex = slotNumber - 1
 
         if let otherSlotNumber {
-            let screen = appState.screenManager.activeScreen()
+            let screen = appState.screenForAction()
             let screenID = appState.screenManager.identifier(for: screen)
             let currentSpaceID = appState.spaceID(for: screen)
             let mode = appState.mode(for: screen)
@@ -746,7 +746,7 @@ enum RaptoCommandExecutor {
                     ?? appState.accessibilityService.getFocusedWindowPosition(for: focusedPID) else {
                 return .failure("No active window found to swap.")
             }
-            let screen = appState.screenManager.screen(at: focusedPos) ?? appState.screenManager.activeScreen()
+            let screen = appState.screenManager.screen(at: focusedPos) ?? appState.screenForAction()
             let screenID = appState.screenManager.identifier(for: screen)
             let currentSpaceID = appState.spaceID(for: screen)
             let mode = appState.mode(for: screen)
@@ -789,7 +789,7 @@ enum RaptoCommandExecutor {
 
     private static func resolveVisibleWindow(matchingApp query: String, appState: AppState) -> WindowInfo? {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let activeScreenID = appState.screenManager.identifier(for: appState.screenManager.activeScreen())
+        let activeScreenID = appState.screenManager.identifier(for: appState.screenForAction())
         let windows = appState.activeWindowsProvider?() ?? appState.windowManager.enumerateWindows()
 
         let matches: (WindowInfo, Bool) -> Bool = { win, exact in
@@ -818,7 +818,7 @@ enum RaptoCommandExecutor {
         guard let focusedPID = appState.frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
         if let focusedPos = appState.focusedWindowPositionProvider?(focusedPID)
             ?? appState.accessibilityService.getFocusedWindowPosition(for: focusedPID) {
-            let screen = appState.screenManager.screen(at: focusedPos) ?? appState.screenManager.activeScreen()
+            let screen = appState.screenManager.screen(at: focusedPos) ?? appState.screenForAction()
             let samePID = windows.filter { $0.ownerPID == focusedPID }
             if let closest = samePID.min(by: {
                 hypot($0.frame.origin.x - focusedPos.x, $0.frame.origin.y - focusedPos.y)
@@ -879,7 +879,7 @@ enum RaptoCommandExecutor {
     }
 
     private static func orderedScreensActiveFirst(appState: AppState) -> [NSScreen] {
-        let active = appState.screenManager.activeScreen()
+        let active = appState.screenForAction()
         let activeID = appState.screenManager.identifier(for: active)
         let others = appState.screenManager.allScreens().filter {
             appState.screenManager.identifier(for: $0) != activeID
@@ -888,10 +888,10 @@ enum RaptoCommandExecutor {
     }
 
     private static func executeSetMode(_ target: RaptoModeTarget, appState: AppState) -> RaptoControlResponse {
-        let screen = appState.screenManager.activeScreen()
+        let screen = appState.screenForAction()
         switch target {
         case .cycle:
-            appState.cycleMode()
+            appState.cycleMode(on: screen)
             let now = appState.mode(for: screen)
             return .success("Mode set to \(Scripting.modeName(now))\n")
         case .mode(let raw):
@@ -910,7 +910,7 @@ enum RaptoCommandExecutor {
         guard template.hasValidZones else {
             return .failure("Layout '\(template.name)' has no valid zones.")
         }
-        let screen = appState.screenManager.activeScreen()
+        let screen = appState.screenForAction()
         switch appState.mode(for: screen) {
         case .manualAssignment:
             appState.applyTemplateToScreen(template: template, screen: screen)
