@@ -11,6 +11,15 @@ import Darwin
 
 nonisolated struct RaptoControlRequest: Codable, Sendable, Equatable {
     let argv: [String]
+
+    /// A remote move may need two desktop switches (up to five seconds each)
+    /// in addition to waking the app, finding a grab point and verifying the drag.
+    var additionalWait: TimeInterval {
+        switch argv.first?.lowercased() {
+        case "move-to-space", "move-to-desktop": return 12
+        default: return 0
+        }
+    }
 }
 
 nonisolated struct RaptoControlResponse: Codable, Sendable, Equatable {
@@ -147,7 +156,7 @@ nonisolated enum RaptoControlClient {
     static func send(
         arguments: [String],
         to target: SocketTarget,
-        readTimeout: TimeInterval = defaultReadTimeoutSeconds,
+        readTimeout: TimeInterval? = nil,
         sendTimeout: TimeInterval = defaultSendTimeoutSeconds
     ) -> RaptoControlResponse {
         send(
@@ -163,7 +172,7 @@ nonisolated enum RaptoControlClient {
         arguments: [String],
         candidatePaths: [String],
         notRunningMessage: String,
-        readTimeout: TimeInterval = defaultReadTimeoutSeconds,
+        readTimeout: TimeInterval? = nil,
         sendTimeout: TimeInterval = defaultSendTimeoutSeconds
     ) -> RaptoControlResponse {
         for path in candidatePaths {
@@ -186,10 +195,12 @@ nonisolated enum RaptoControlClient {
     static func sendRequest(
         _ args: [String],
         toSocket path: String,
-        readTimeout: TimeInterval = defaultReadTimeoutSeconds,
+        readTimeout: TimeInterval? = nil,
         sendTimeout: TimeInterval = defaultSendTimeoutSeconds
     ) -> SendOutcome {
-        guard var payload = try? JSONEncoder().encode(RaptoControlRequest(argv: args)) else {
+        let request = RaptoControlRequest(argv: args)
+        let readTimeout = readTimeout ?? (defaultReadTimeoutSeconds + request.additionalWait)
+        guard var payload = try? JSONEncoder().encode(request) else {
             return .sendFailed("could not encode request")
         }
         payload.append(0x0A)

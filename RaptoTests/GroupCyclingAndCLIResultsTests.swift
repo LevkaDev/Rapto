@@ -705,7 +705,7 @@ struct GroupCyclingAndCLIResultsTests {
         appState.spaceBarController.liveWindowResolver = { preferred, _, _, _ in preferred }
         appState.spaceBarController.accessibilityTrustedProvider = { true }
         appState.spaceBarController.isOnAllDesktopsProvider = { $0 == 601 }
-        appState.spaceBarController.moveInitiator = { window, _, _, _ in
+        appState.spaceBarController.moveInitiator = { window, _, _, _, _ in
             initiatedMoves.append(window.windowID)
         }
         appState.spaceBarController.switchInitiator = { spaceID, _ in
