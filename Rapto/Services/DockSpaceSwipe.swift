@@ -18,20 +18,35 @@ import Foundation
 //          (https://github.com/jurplel/InstantSpaceSwitcher, MIT; see THIRD_PARTY_NOTICES.md).
 enum DockSpaceSwipe {
     /// Posts `count` swipes back to back toward the next or previous desktop.
-    static func post(towardHigherIndex: Bool, count: Int) {
-        guard count > 0 else { return }
+    static func post(towardHigherIndex: Bool, count: Int, at location: CGPoint?) {
         let modern = needsTrackpadPayload
         DispatchQueue.global(qos: .userInteractive).async {
-            for _ in 0..<count {
-                for phase in [Phase.began, .changed, .ended] {
-                    let event = modern
-                        ? modernEvent(phase: phase, towardHigherIndex: towardHigherIndex)
-                        : legacyEvent(phase: phase, towardHigherIndex: towardHigherIndex, count: count)
-                    guard let event, let companion = CGEvent(source: nil) else { continue }
-                    companion.setIntegerValueField(Field.eventType, value: 29)
-                    event.post(tap: .cgSessionEventTap)
-                    companion.post(tap: .cgSessionEventTap)
+            send(towardHigherIndex: towardHigherIndex, count: count, at: location, modern: modern) {
+                $0.post(tap: .cgSessionEventTap)
+            }
+        }
+    }
+
+    static func send(
+        towardHigherIndex: Bool, count: Int, at location: CGPoint?, modern: Bool, emit: (CGEvent) -> Void
+    ) {
+        guard count > 0 else { return }
+        for _ in 0..<count {
+            for phase in [Phase.began, .changed, .ended] {
+                let event = modern
+                    ? modernEvent(phase: phase, towardHigherIndex: towardHigherIndex)
+                    : legacyEvent(phase: phase, towardHigherIndex: towardHigherIndex, count: count)
+                guard let event, let companion = CGEvent(source: nil) else { continue }
+                companion.setIntegerValueField(Field.eventType, value: 29)
+                // MARK: - Workaround: independent desktops
+                // Cause: Without a location the Dock switches the display under the pointer.
+                // Context: Route both events after payload creation without moving the pointer.
+                if let location {
+                    event.location = location
+                    companion.location = location
                 }
+                emit(event)
+                emit(companion)
             }
         }
     }
