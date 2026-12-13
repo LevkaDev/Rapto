@@ -15,6 +15,7 @@
 - Windows near the edge of a display now keep their position when you move them to another desktop.
 - The Desktops Bar now appears on your primary display even when “Displays have separate Spaces” is turned off in Mission Control.
 - When you resize a slot near the edge of a display, neighboring windows now resize with it and stay on the correct display.
+- After you drag a divider, you can keep resizing neighboring windows with keyboard shortcuts without getting stuck at the previous width.
 - Windows no longer get stuck at their Focus Mode size when you restore them or drag them to fill a display.
 - Windows in a group now keep their order when you switch desktops and come back.
 - With window animations enabled, windows could resize but stay in the wrong place. Rapto now handles this when you swap windows, apply a layout, or switch desktops.

@@ -184,8 +184,87 @@ struct GroupedResizeTests {
         f.expectDivider(at: target.minX)
     }
 
+    enum ShrinkResponse: CaseIterable {
+        case pinnedEdge, droppedGrow, temporaryMinimum
+    }
+
+    @Test(arguments: ShrinkResponse.allCases)
+    func partialShrinkDuringDragDoesNotBlockTheNextShortcut(response: ShrinkResponse) {
+        let mover = WindowMover()
+        let f = Fixture(mover: mover)
+        let left = f.windows.visible[2]
+        let right = f.right
+        let pointer = CGPoint(x: left.frame.maxX - 1, y: left.frame.midY)
+        f.service.captureStateOnMouseDown(at: pointer, frontPID: left.ownerPID)
+        var dragged = left.frame
+        dragged.size.width += 64
+        f.windows.visible[2] = left.with(frame: dragged)
+
+        // The neighbour followed the first 38 points of the drag. It can either
+        // shrink past the pinned edge on retry or stay constrained until mouse up.
+        let lock = NSLock()
+        var neighbour = right.insetBy(dx: 19, dy: 0).offsetBy(dx: 19, dy: 0)
+        var constrained = response == .temporaryMinimum
+        var dropGrow = response == .droppedGrow
+        f.ax.fakeElement = AXUIElementCreateApplication(91_001)
+        f.ax.measuredFrame = { window in
+            window.windowID == 101 ? lock.withLock { neighbour } : nil
+        }
+        mover.disableEnhancedHandler = { _ in false }
+        mover.frameHandler = { id in id == 101 ? lock.withLock { neighbour } : nil }
+        mover.setPositionHandler = { id, point in
+            if id == 101 { lock.withLock { neighbour.origin = point } }
+        }
+        mover.setSizeHandler = { id, size in
+            guard id == 101 else { return }
+            lock.withLock {
+                if size.width < neighbour.width, constrained || size.width == right.width - 64 { return }
+                if size.width > neighbour.width, dropGrow {
+                    dropGrow = false
+                    return
+                }
+                neighbour.size = size
+            }
+        }
+        f.service.checkForResizeAndAdjust()
+        let accepted: CGFloat = response == .temporaryMinimum ? 38 : 64
+        f.expectDivider(at: right.minX + accepted)
+        let placed = lock.withLock {
+            constrained = false
+            return neighbour
+        }
+        #expect(placed.maxX == right.maxX)
+        #expect(placed == f.result[2])
+        f.windows.visible[0] = f.windows.visible[0].with(frame: placed)
+        #expect(f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID))
+        f.expectDivider(at: right.minX + accepted + 50)
+        let final = lock.withLock { neighbour }
+        #expect(final == f.result[2])
+    }
+
+    @Test
+    func missingAXReadingAfterRetryUsesTheLiveHeight() {
+        let f = Fixture()
+        let windows = f.windows
+        let lower = windows.visible[3]
+        var partial = lower.frame
+        partial.origin.y += 50
+        partial.size.height -= 20
+        var measured = false
+        f.ax.measuredFrame = { window in
+            guard window.windowID == lower.windowID, !measured else { return nil }
+            measured = true
+            windows.visible[3] = lower.with(frame: partial)
+            return partial
+        }
+        #expect(f.service.resizeSlot(0, direction: .growHeight, step: 50, onScreen: f.screenID))
+        #expect(f.result[1]?.height == lower.frame.height - 20)
+        #expect(f.result[1]?.maxY == lower.frame.maxY)
+        #expect(f.result[0]?.maxY == lower.frame.minY + 20 - 8)
+    }
+
     @Test(arguments: [-2, 0, 20])
-    func refusedShrinkRestoresTheWholeGroupAndOnlyLearnsAPartialLimit(shrink: Int) {
+    func refusedShrinkRestoresTheWholeGroupAndRespectsAnOngoingLimit(shrink: Int) {
         let mover = WindowMover()
         let f = Fixture(sameApp: true, mover: mover)
         let lock = NSLock()
@@ -215,9 +294,26 @@ struct GroupedResizeTests {
                 #expect(actual[window.windowID]?.last == slot.frame)
             }
         }
-        f.ax.measuredFrame = nil
-        let canMoveAgain = f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID)
-        #expect(canMoveAgain == (shrink <= 0))
+        // A real minimum continues to constrain the app on subsequent writes.
+        if shrink > 0 {
+            let minimum = right.width - CGFloat(shrink)
+            f.ax.measuredFrame = { window in
+                guard window.windowID == 101, var frame = lock.withLock({ placed[101]?.last }) else { return nil }
+                frame.size.width = max(frame.width, minimum)
+                return frame
+            }
+            #expect(!f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID))
+            let after = f.layout.state(forScreenID: f.screenID).slots
+            #expect(after.map(\.frame) == slots.map(\.frame))
+            for slot in slots {
+                for window in slot.windows {
+                    #expect(lock.withLock { placed[window.windowID]?.last } == slot.frame)
+                }
+            }
+        }
+        f.ax.measuredFrame = { window in lock.withLock { placed[window.windowID]?.last } }
+        #expect(f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID))
+        f.expectDivider(at: slots[2].frame.minX + 50)
     }
 
     @Test(arguments: [false, true])
