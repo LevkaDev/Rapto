@@ -30,6 +30,20 @@ nonisolated enum WindowFrameWriter {
         return body()
     }
 
+    static func frame(of axWindow: AXUIElement) -> CGRect? {
+        var positionRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &positionRef) == .success,
+              AXUIElementCopyAttributeValue(axWindow, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let positionRef, let sizeRef,
+              CFGetTypeID(positionRef) == AXValueGetTypeID(), CFGetTypeID(sizeRef) == AXValueGetTypeID() else { return nil }
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(positionRef as! AXValue, .cgPoint, &position),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
+        return CGRect(origin: position, size: size)
+    }
+
     @discardableResult
     static func setPosition(_ origin: CGPoint, of window: AXUIElement) -> Bool {
         var origin = origin
@@ -58,7 +72,6 @@ nonisolated enum WindowFrameWriter {
         from current: CGRect?, to target: CGRect, threshold: CGFloat = 1,
         position: (CGPoint) -> Void, size: (CGSize) -> Void
     ) {
-        // A missing frame can also mean a final forced move after a live resize.
         guard let current else {
             position(target.origin)
             size(target.size)

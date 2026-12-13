@@ -684,7 +684,7 @@ class AccessibilityService {
                 continue
             }
             let expected = expectedFrame(target.frame, windowID: wid)
-            let current = initialCGFrames[wid] ?? axFrame(of: axWindow)
+            let current = initialCGFrames[wid] ?? WindowFrameWriter.frame(of: axWindow)
             if let current, Self.framesMatch(current, expected) {
                 debugLog("AccessibilityService", "🎯 batchSetWindowFrames '\(target.window.title)' windowID=\(wid) already in place")
                 results[wid] = true
@@ -719,7 +719,7 @@ class AccessibilityService {
             var retry: [PendingMove] = []
             for item in pending {
                 let wid = item.id
-                let actual = liveFrames[wid] ?? axFrame(of: item.element)
+                let actual = liveFrames[wid] ?? WindowFrameWriter.frame(of: item.element)
                 if let actual, verifiedPlacement(
                     actual, target: item.frame, windowID: wid,
                     previous: item.accepted && attempt == 3 ? item.current : nil
@@ -801,7 +801,7 @@ class AccessibilityService {
               AppResponsiveness.isResponding(pid),
               axWindowID(of: axWindow).map({ $0 == windowID }) ?? true else { return false }
         let expected = expectedFrame(frame, windowID: windowID)
-        var current = getWindowFrameFromCGWindowList(for: windowID) ?? axFrame(of: axWindow)
+        var current = getWindowFrameFromCGWindowList(for: windowID) ?? WindowFrameWriter.frame(of: axWindow)
         if let current, Self.framesMatch(current, expected, tolerance: 0.99) { return true }
         debugLog("AccessibilityService", "setWindowFrame windowID=\(windowID) from=\(String(describing: current)) target=\(frame)")
 
@@ -816,7 +816,7 @@ class AccessibilityService {
             frame, windowID: windowID, windowTitle: windowTitle, writesSucceeded: accepted,
             measure: {
                 usleep(20_000)
-                current = getWindowFrameFromCGWindowList(for: windowID) ?? axFrame(of: axWindow)
+                current = getWindowFrameFromCGWindowList(for: windowID) ?? WindowFrameWriter.frame(of: axWindow)
                 return current
             },
             retry: { accepted = write() }
@@ -878,19 +878,6 @@ class AccessibilityService {
         return writesSucceeded()
     }
 
-    private func axFrame(of axWindow: AXUIElement) -> CGRect? {
-        var positionRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axWindow, kAXPositionAttribute as CFString, &positionRef) == .success,
-              AXUIElementCopyAttributeValue(axWindow, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let positionRef, let sizeRef else { return nil }
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(positionRef as! AXValue, .cgPoint, &position),
-              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
-        return CGRect(origin: position, size: size)
-    }
-    
     @discardableResult
     func raiseWindow(axWindow: AXUIElement) -> Bool {
         guard allowsWindowControl else { return false }
