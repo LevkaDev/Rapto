@@ -2935,8 +2935,10 @@ final class SpaceBarController: ObservableObject {
         let bounds = screen(forDisplayID: move.displayID).map { axRect(of: $0.frame) }
         guard let bounds, bounds == move.screenBounds else { return }
         let mode = move.targetKey.flatMap { moveDestinationMode?($0, move.displayID) }
+        let otherScreens = NSScreen.screens.map { axRect(of: $0.frame) }.filter { $0 != bounds }
         guard Self.shouldRestoreMovePosition(
-            original: move.frame, dropped: dropFrame, current: now, screen: bounds, mode: mode
+            original: move.frame, dropped: dropFrame, current: now, screen: bounds, mode: mode,
+            otherScreens: otherScreens
         ) else { return }
         let origin = move.frame.origin
         logger.notice("Move: putting the window back from \(String(describing: now.origin), privacy: .public) to \(String(describing: origin), privacy: .public)")
@@ -2946,14 +2948,23 @@ final class SpaceBarController: ObservableObject {
     }
 
     nonisolated static func shouldRestoreMovePosition(
-        original: CGRect, dropped: CGRect?, current: CGRect, screen: CGRect, mode: TilingMode?
+        original: CGRect, dropped: CGRect?, current: CGRect, screen: CGRect, mode: TilingMode?,
+        otherScreens: [CGRect] = []
     ) -> Bool {
         // Manual and Auto Tiling own the position on the destination desktop.
         guard let mode, mode == .dragSnap || mode == .none,
               current.origin != original.origin, current.size == original.size,
-              screen.contains(original), screen.contains(current) else { return false }
+              screen.contains(original) else { return false }
         if let dropped, dropped != current { return false }
-        if isProbeShift(from: original.origin, to: current.origin) { return true }
+        let smallShift = isProbeShift(from: original.origin, to: current.origin)
+        if !screen.contains(current) {
+            // A probe can leave a sliver past an outside edge. Require both samples
+            // to agree and never pull a window back from a neighboring display.
+            return smallShift && dropped != nil
+                && screen.contains(CGPoint(x: current.midX, y: current.midY))
+                && !otherScreens.contains { !$0.intersection(current).isEmpty }
+        }
+        if smallShift { return true }
 
         // Near an edge, dragging out and back can leave up to two probe lengths
         // of drift. Require a matching early sample for this wider correction.
