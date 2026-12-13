@@ -1293,6 +1293,14 @@ class AppState: ObservableObject {
             screenManager: screenManager,
             windowManager: windowManager
         )
+        self.autoTilingService?.currentSpaceIDForScreen = { [weak self] screenID in
+            guard let self, let screen = self.screenManager.screen(for: screenID) else { return nil }
+            return self.spaceManager.authoritativeSpaceID(forDisplayID: self.screenManager.displayIdentifier(for: screen))
+        }
+        self.autoTilingService?.syncSpacesBeforeRedistribution = { [weak self] in
+            guard let self, !self.isPaused else { return false }
+            return self.spaceManager.syncSpacesResult() != .unavailable
+        }
         
         // Auto-tiling templates and preferences are set after loadSavedSettings runs
         

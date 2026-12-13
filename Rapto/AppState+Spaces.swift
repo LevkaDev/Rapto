@@ -143,6 +143,10 @@ extension AppState {
 
         let oldSpaceID = previousDisplaySpaceIDs[displayID] ?? ""
         guard oldSpaceID != newSpaceID else { return }
+        if let screenIDForDisplay {
+            // A direct restore can finish without ever asking Auto Tiling to redistribute.
+            autoTilingService?.invalidateDesktopWork(forScreenID: screenIDForDisplay)
+        }
         // Keep the dragged window excluded while saving the previous desktop's slot frames.
         defer { windowSwapService?.cancelPendingMove(forScreenID: screenIDForDisplay) }
         previousDisplaySpaceIDs[displayID] = newSpaceID
@@ -627,7 +631,7 @@ extension AppState {
     
     /// Restore auto-tiling layout on Space return, preserving manual resize modifications
     /// Only repositions windows if user had resized and window count matches
-    private func restoreAutoTilingLayoutOnSpaceReturn(spaceID: String, screenID: String, screen: NSScreen) {
+    func restoreAutoTilingLayoutOnSpaceReturn(spaceID: String, screenID: String, screen: NSScreen) {
         debugLog("AppState", " restoreAutoTilingLayoutOnSpaceReturn: space='\(spaceID)', screen='\(screenID)'")
         
         // Clear the AXUIElement cache before restoring: after being away from a Space,
@@ -640,8 +644,10 @@ extension AppState {
             screenID: screenID,
             fromGaps: pendingGaps
         ) else {
-            debugLog("AppState", " No saved layout for auto-tiling - using current state")
-            if needsVisibleAreaResync(spaceID: spaceID, screenID: screenID, savedLayoutWasRescaled: false) {
+            // The first visit may have ended before the initial delayed layout ran.
+            let state = layoutManager.state(forScreenID: screenID)
+            if !state.isActive || state.spaceID != spaceID
+                || needsVisibleAreaResync(spaceID: spaceID, screenID: screenID, savedLayoutWasRescaled: false) {
                 autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: spaceID)
                 markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
             } else {

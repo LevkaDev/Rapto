@@ -1,0 +1,259 @@
+import AppKit
+import Testing
+@testable import Rapto
+
+@MainActor
+@Suite("Auto Tiling desktop return")
+struct AutoTilingDesktopReturnTests {
+    private final class NoLiveWindows: WindowManager {
+        override func enumerateWindows(includeIgnored: Bool = false) -> [WindowInfo] { [] }
+    }
+
+    @MainActor
+    private final class Scene {
+        let app = AppState(startServices: false)
+        let screenID: String
+        let displayID: String
+        let service: AutoTilingService
+        let template = PredefinedTemplates.halvesVertical
+        let layout: WindowLayoutManager
+        let windows: [WindowInfo]
+        let frames: [CGRect]
+        var writes: [CGWindowID] = []
+
+        init() throws {
+            let screens = app.screenManager
+            let screen = try #require(screens.allScreens().first)
+            screenID = screens.identifier(for: screen)
+            displayID = screens.displayIdentifier(for: screen)
+            layout = app.layoutManager
+            service = AutoTilingService(
+                accessibilityService: app.accessibilityService, screenManager: screens,
+                windowManager: NoLiveWindows(), layoutManager: layout, observeSystemEvents: false
+            )
+            let visible = screens.visibleCGFrame(for: screen)
+            let split = visible.divided(atDistance: floor(visible.width * 0.7), from: .minXEdge)
+            let sizes = [split.slice, split.remainder]
+            frames = sizes
+            windows = sizes.enumerated().map { index, frame in
+                WindowInfo(
+                    windowID: CGWindowID(910001 + index), ownerPID: pid_t(910001 + index),
+                    title: "Test", ownerName: "App \(index)", bundleIdentifier: "test.return.\(index)", frame: frame
+                )
+            }
+            app.autoTilingService = service
+            service.allTemplates = [template]
+            service.preferences.templateFor2Windows = template.id
+            service.enumerateWindowsProvider = { [windows] in windows }
+            service.isWindowEligibleOverride = { _ in true }
+            service.batchSetFramesHandler = { [weak self] targets in
+                self?.writes.append(contentsOf: targets.map { $0.window.windowID })
+                return Dictionary(uniqueKeysWithValues: targets.map { ($0.window.windowID, true) })
+            }
+            layout.existingWindowIDs = { [windows] in Set(windows.map(\.windowID)) }
+            service.startDynamic(forScreenID: screenID, skipInitialRedistribute: true)
+            let slots = template.zones.enumerated().map { index, zone in
+                Slot(id: zone.id, index: index, frame: sizes[index], windows: [windows[index]])
+            }
+            layout.setLayoutWithSlots(template: template, slots: slots, forScreenID: screenID, spaceID: "A")
+            layout.saveLayoutInfo(forSpaceID: "A", screenID: screenID)
+            layout.clearLayout(forScreenID: screenID)
+            layout.setMode(.idle)
+            app.previousDisplaySpaceIDs[displayID] = "A"
+            switchTo("B")
+        }
+
+        func switchTo(_ spaceID: String) {
+            app.handleDisplaySpaceChanged(displayID: displayID, to: spaceID)
+        }
+
+        func restoreA() throws {
+            switchTo("A")
+            let saved = try #require(layout.loadSavedLayoutInfo(forSpaceID: "A", screenID: screenID))
+            let restored = layout.restoreLayout(
+                from: saved, template: template, currentWindows: windows, forScreenID: screenID, spaceID: "A"
+            )
+            try #require(restored)
+            layout.setMode(.idle)
+            try #require(layout.state(forScreenID: screenID).slots.map(\.frame) == frames)
+        }
+
+        func settle() async throws {
+            for _ in 0..<100 where service.isPausedForSpaceChange {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            try #require(!service.isPausedForSpaceChange)
+        }
+
+        func expectAUnchanged() {
+            let state = layout.state(forScreenID: screenID)
+            #expect(state.spaceID == "A")
+            #expect(state.slots.map(\.frame) == frames)
+            #expect(writes.isEmpty)
+        }
+    }
+
+    @Test("Returning to a 70/30 desktop cancels the previous desktop's queued redistribution")
+    func quickReturn() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "B")
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        try scene.restoreA()
+        try await scene.settle()
+        scene.expectAUnchanged()
+    }
+
+    @Test("Busy layout retries cannot write over the restored desktop", arguments: [true, false])
+    func busyReturn(restoringSavedLayout: Bool) async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.layout.setMode(.applyingLayout)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: restoringSavedLayout ? "B" : nil)
+        try scene.restoreA()
+        try await Task.sleep(nanoseconds: 450_000_000)
+        scene.expectAUnchanged()
+    }
+
+    @Test("A second monitor switching desktops does not discard the first monitor's restore")
+    func independentDisplay() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.currentSpaceIDForScreen = { _ in "B" }
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "B")
+        scene.app.handleDisplaySpaceChanged(displayID: "other-screen", to: "other-desktop")
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        try await scene.settle()
+        #expect(scene.layout.state(forScreenID: scene.screenID).spaceID == "B")
+        #expect(Set(scene.writes) == Set(scene.windows.map(\.windowID)))
+    }
+
+    @Test("Check the saved desktop again at execution even without a switch callback", arguments: [true, false])
+    func changedOrUnconfirmedDesktop(missing: Bool) async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.currentSpaceIDForScreen = { _ in "B" }
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "B")
+        scene.service.currentSpaceIDForScreen = { _ in missing ? nil : "A" }
+        try await scene.settle()
+        #expect(scene.writes.isEmpty)
+        // A missing screen can return without a desktop change callback.
+        // Only a confirmed mismatch should have discarded B's request.
+        scene.service.currentSpaceIDForScreen = { _ in "B" }
+        scene.service.runPendingRedistributions()
+        scene.service.runPendingRedistributions()
+        #expect(scene.writes.count == (missing ? 2 : 0))
+    }
+
+    @Test("Resync can confirm a switch before an old request runs")
+    func switchDuringResync() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        scene.service.redistributeNow(forScreenID: scene.screenID)
+        scene.service.syncSpacesBeforeRedistribution = { false }
+        try await scene.settle()
+        #expect(scene.writes.isEmpty)
+        scene.service.syncSpacesBeforeRedistribution = { [weak scene] in
+            scene?.switchTo("A")
+            return true
+        }
+        scene.service.runPendingRedistributions()
+        #expect(scene.app.previousDisplaySpaceIDs[scene.displayID] == "A")
+        #expect(scene.writes.isEmpty)
+    }
+
+    @Test("A delayed refresh after moving a window belongs to the original desktop", arguments: [true, false])
+    func delayedMove(switchDesktop: Bool) async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        let task = scene.app.scheduleAutoTilingAfterMove(forScreenID: scene.screenID, delay: .zero)
+        if switchDesktop { try scene.restoreA() }
+        await task.value
+        if switchDesktop {
+            scene.expectAUnchanged()
+        } else {
+            #expect(scene.writes.count == 2)
+        }
+    }
+
+    @Test("A desktop visited before its initial layout was saved still gets tiled on return")
+    func firstVisitInterrupted() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        let screen = try #require(scene.app.screenManager.screen(for: scene.screenID))
+        scene.switchTo("C")
+        scene.switchTo("B")
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        scene.app.restoreAutoTilingLayoutOnSpaceReturn(spaceID: "B", screenID: scene.screenID, screen: screen)
+        try await scene.settle()
+        #expect(scene.layout.state(forScreenID: scene.screenID).spaceID == "B")
+        #expect(scene.writes.count == 2)
+    }
+
+    @Test("A live refresh runs after the animation without a saved layout request")
+    func liveRefresh() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        scene.service.redistributeNow(forScreenID: scene.screenID)
+        try await scene.settle()
+        #expect(scene.writes.count == 2)
+    }
+
+    @Test("A busy layout retries normally on the same desktop")
+    func sameDesktopRetry() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.layout.setMode(.applyingLayout)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "B")
+        scene.layout.setMode(.idle)
+        for _ in 0..<100 where scene.writes.isEmpty {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(scene.layout.state(forScreenID: scene.screenID).spaceID == "B")
+        #expect(scene.writes.count == 2)
+    }
+
+    @Test("A generic refresh cannot replace a queued saved desktop on the same display")
+    func keepSavedDesktop() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.pauseUntilSpaceSettles(nanoseconds: 0)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "B")
+        scene.service.redistributeNow(forScreenID: scene.screenID)
+        try await scene.settle()
+        #expect(scene.layout.state(forScreenID: scene.screenID).spaceID == "B")
+        #expect(scene.writes.count == 2)
+    }
+
+    @Test("A retry from an earlier visit is stale even when the screen returns to the same desktop")
+    func previousVisit() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.layout.setMode(.applyingLayout)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "B")
+        scene.switchTo("A")
+        scene.switchTo("B")
+        scene.layout.setMode(.idle)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        #expect(scene.writes.isEmpty)
+    }
+
+    @Test("Stopping one screen invalidates its busy retry while the service keeps running elsewhere")
+    func stopAndRestart() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.startDynamic(forScreenID: "other-screen", skipInitialRedistribute: true)
+        scene.layout.setMode(.applyingLayout)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "B")
+        scene.service.stop(forScreenID: scene.screenID)
+        scene.service.startDynamic(forScreenID: scene.screenID, skipInitialRedistribute: true)
+        scene.layout.setMode(.idle)
+        try await Task.sleep(nanoseconds: 450_000_000)
+        #expect(scene.writes.isEmpty)
+    }
+}

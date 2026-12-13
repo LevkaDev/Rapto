@@ -1523,13 +1523,7 @@ extension AppState {
                     
                     accessibilityService.setWindowPosition(newWindow, position: cgFrame.origin)
                     
-                    // AutoTilingService will pick it up - trigger redistribution after a short delay
-                    let capturedPauseGen = pauseGeneration
-                    Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: 200_000_000) // 0.2 sec
-                        guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
-                        self.autoTilingService?.redistributeNow(forScreenID: targetScreenID)
-                    }
+                    scheduleAutoTilingAfterMove(forScreenID: targetScreenID, delay: .milliseconds(200))
                 }
             }
             

@@ -1360,6 +1360,7 @@ extension AppState {
             // Redistribute after the Space transition animation completes.
             // savedSpaceID restores the window order from the saved layout, so windows keep their slots on the first return to the Space.
             let capturedSpaceID = currentSpaceID
+            let desktop = autoTilingService?.desktopGeneration(forScreenID: screenID)
             let capturedPauseGen = pauseGeneration
             Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 600_000_000) // 0.6 sec - after Space animation
@@ -1368,7 +1369,11 @@ extension AppState {
                 // Query macOS live space before deciding: activeSpaceDidChangeNotification can trail
                 // the actual desktop switch during a Desktops Bar move by ~50–100 ms.
                 self.spaceManager.catchUpWithDesktopChange()
-                let currentSpace = self.spaceID(for: screen)
+                guard self.autoTilingService?.desktopGeneration(forScreenID: screenID) == desktop else { return }
+                // The service waits for confirmation if this display is absent from the snapshot.
+                let currentSpace = self.spaceManager.authoritativeSpaceID(
+                    forDisplayID: self.screenManager.displayIdentifier(for: screen)
+                ) ?? capturedSpaceID
                 let currentMode = self.configuration(forSpaceID: currentSpace, screenID: screenID).mode
                 let isActive = self.autoTilingService?.isActive(forScreenID: screenID) ?? false
 

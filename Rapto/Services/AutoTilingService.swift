@@ -72,8 +72,25 @@ class AutoTilingService: ObservableObject {
     /// Using per-screen cache prevents cross-monitor redistribution when windows change on one screen
     private var knownWindowIDsPerScreen: [String: Set<CGWindowID>] = [:]
 
-    /// Redistributions asked for while a Space change settles (screen → saved Space), run when it ends
-    private var redistributionsAfterSpaceChange: [String: String?] = [:]
+    /// One request per screen while the animation settles or macOS omits a display.
+    /// A nil value requests a live refresh without a saved layout.
+    private var pendingRedistributions: [String: String?] = [:]
+
+    /// Two visits to the same desktop can have different layouts. Only invalidate the
+    /// screen that switched, even though the animation timer is shared by all screens.
+    private var desktopGenerations: [String: UInt64] = [:]
+    var currentSpaceIDForScreen: ((String) -> String?)?
+    var syncSpacesBeforeRedistribution: (() -> Bool)?
+
+    func desktopGeneration(forScreenID screenID: String) -> UInt64 {
+        desktopGenerations[screenID, default: 0]
+    }
+
+    func invalidateDesktopWork(forScreenID screenID: String) {
+        desktopGenerations[screenID, default: 0] &+= 1
+        pendingRedistributions.removeValue(forKey: screenID)
+        redistributeWorkItems.removeValue(forKey: screenID)?.cancel()
+    }
 
     /// Visible area (CG coordinates) each screen's slots were laid out for
     private var slotsVisibleFrame: [String: CGRect] = [:]
@@ -268,6 +285,7 @@ class AutoTilingService: ObservableObject {
         redistributeWorkItems.removeAll()
         
         for screenID in activeScreens {
+            invalidateDesktopWork(forScreenID: screenID)
             layoutManager?.clearLayout(forScreenID: screenID)
         }
         if layoutManager?.operationMode == .redistributing {
@@ -277,7 +295,7 @@ class AutoTilingService: ObservableObject {
         activeTemplate = nil
         screenTemplates.removeAll()
         knownWindowIDsPerScreen.removeAll()
-        redistributionsAfterSpaceChange.removeAll()
+        pendingRedistributions.removeAll()
         spaceChangeInProgress = false
         _ = nextSpaceChangeGeneration()
         slotsVisibleFrame.removeAll()
@@ -296,12 +314,10 @@ class AutoTilingService: ObservableObject {
         activeScreens.remove(screenID)
         screenTemplates.removeValue(forKey: screenID)
         knownWindowIDsPerScreen.removeValue(forKey: screenID)
-        redistributionsAfterSpaceChange.removeValue(forKey: screenID)
+        invalidateDesktopWork(forScreenID: screenID)
         slotsVisibleFrame.removeValue(forKey: screenID)
         slotsGaps.removeValue(forKey: screenID)
         // Intentionally preserve pendingSavedGapsByDesktop across desktop mode switches (e.g. Auto A -> None B -> Auto A).
-        redistributeWorkItems[screenID]?.cancel()
-        redistributeWorkItems.removeValue(forKey: screenID)
         layoutManager?.clearLayout(forScreenID: screenID)
         
         if activeScreens.isEmpty {
@@ -529,12 +545,14 @@ class AutoTilingService: ObservableObject {
     }
 
     /// Runs work that met another layout operation once that one is done. Gives up after 3 seconds
-    private func retryWhenLayoutIsFree(_ work: @escaping @MainActor () -> Void) {
+    private func retryWhenLayoutIsFree(forScreenID screenID: String, _ work: @escaping @MainActor () -> Void) {
         let capturedGen = lifecycleGeneration
+        let desktop = desktopGeneration(forScreenID: screenID)
         Task { @MainActor [weak self] in
             for _ in 0..<15 {
                 try? await Task.sleep(nanoseconds: 200_000_000)
-                guard let self, self.isActive, self.lifecycleGeneration == capturedGen else { return }
+                guard let self, self.lifecycleGeneration == capturedGen, self.activeScreens.contains(screenID),
+                      self.desktopGeneration(forScreenID: screenID) == desktop else { return }
                 if self.layoutManager?.canPerform(operation: .redistributing) == true {
                     work()
                     return
@@ -546,12 +564,18 @@ class AutoTilingService: ObservableObject {
     /// End of a Space change pause: refresh the known windows and run what was asked for meanwhile
     private func finishSpaceChangePause() {
         spaceChangeInProgress = false
-        let pending = redistributionsAfterSpaceChange
-        redistributionsAfterSpaceChange.removeAll()
         guard isActive else { return }
         updateKnownWindowsWithoutRedistribute(onlyLaidOut: true)
+        runPendingRedistributions()
+    }
+
+    func runPendingRedistributions() {
+        guard !spaceChangeInProgress, !pendingRedistributions.isEmpty else { return }
+        // A sync can deliver another switch synchronously and invalidate pending work.
+        guard syncSpacesBeforeRedistribution?() != false, isActive, !spaceChangeInProgress else { return }
+        let pending = pendingRedistributions
+        pendingRedistributions.removeAll()
         for (screenID, savedSpaceID) in pending {
-            debugLog("AutoTiling", " Space change settled, redistributing screen \(screenID) as asked during it")
             redistributeWindows(forScreenID: screenID, savedSpaceID: savedSpaceID)
         }
     }
@@ -759,7 +783,10 @@ class AutoTilingService: ObservableObject {
             return
         }
         isCheckingWindows = true
-        await compareWindowsWithKnown(verifyDelay: verifyDelay)
+        runPendingRedistributions()
+        if isActive && !spaceChangeInProgress {
+            await compareWindowsWithKnown(verifyDelay: verifyDelay)
+        }
         isCheckingWindows = false
         if recheckRequested {
             recheckRequested = false
@@ -774,7 +801,8 @@ class AutoTilingService: ObservableObject {
         let filteredWindows = self.filterEligibleWindows(currentWindows)
         
         for screenID in self.activeScreens {
-            guard let screen = self.screenManager.screen(for: screenID) else { continue }
+            guard pendingRedistributions[screenID] == nil,
+                  let screen = self.screenManager.screen(for: screenID) else { continue }
             
             let preservedIDs = self.preservedWindowIDs(forScreenID: screenID)
             let windowsOnScreen = self.filterWindowsOnScreen(filteredWindows, screen: screen)
@@ -789,11 +817,14 @@ class AutoTilingService: ObservableObject {
             if currentIDs != knownIDs {
                 logger.debug("Window count changed on screen \(screenID) (\(knownIDs.count) -> \(currentIDs.count)), verifying...")
                 let capturedGen = self.lifecycleGeneration
+                let desktop = desktopGeneration(forScreenID: screenID)
                 
                 try? await Task.sleep(nanoseconds: UInt64(verifyDelay * 1_000_000_000))
                 
                 guard self.isActive, self.lifecycleGeneration == capturedGen, !self.spaceChangeInProgress, NSEvent.pressedMouseButtons & 1 == 0 else { return }
                 guard self.activeScreens.contains(screenID),
+                      self.desktopGeneration(forScreenID: screenID) == desktop,
+                      self.pendingRedistributions[screenID] == nil,
                       let verifyScreen = self.screenManager.screen(for: screenID) else { continue }
                 
                 let verifyPreservedIDs = self.preservedWindowIDs(forScreenID: screenID)
@@ -1111,7 +1142,7 @@ class AutoTilingService: ObservableObject {
         
         guard layoutManager.canPerform(operation: .redistributing) else {
             debugLog("AutoTiling", " Screen \(screenID) waits for \(layoutManager.operationMode.description) to finish before updating after a removed window")
-            retryWhenLayoutIsFree { [weak self] in
+            retryWhenLayoutIsFree(forScreenID: screenID) { [weak self] in
                 guard let self else { return }
                 self.syncLayoutAfterWindowRemovalForScreen(screenID: screenID, visibleWindowIDs: self.knownWindowIDsPerScreen[screenID] ?? visibleWindowIDs)
             }
@@ -1338,10 +1369,11 @@ class AutoTilingService: ObservableObject {
         
         redistributeWorkItems[screenID]?.cancel()
         
+        let desktop = desktopGeneration(forScreenID: screenID)
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.desktopGeneration(forScreenID: screenID) == desktop else { return }
                 guard !self.spaceChangeInProgress, UserSession.isActive else {
                     logger.debug("Skipping redistribution for screen \(screenID) after debounce - Space change in progress")
                     return
@@ -1372,12 +1404,19 @@ class AutoTilingService: ObservableObject {
     /// If savedSpaceID is provided, tries to restore saved layout first (preserves window order on Space return)
     func redistributeWindows(forScreenID screenID: String, savedSpaceID: String? = nil) {
         logger.info("redistributeWindows called for screen \(screenID), savedSpaceID: \(savedSpaceID ?? "nil")")
-        
-        // Check Space change flag to prevent incorrect redistribution
-        // During Space animation, CGWindowListCopyWindowInfo may return windows from multiple Spaces
-        guard !spaceChangeInProgress else {
-            redistributionsAfterSpaceChange[screenID] = savedSpaceID
-            debugLog("AutoTiling", " Space change in progress, redistributing screen \(screenID) once it settles")
+
+        guard activeScreens.contains(screenID) else { return }
+        let currentSpaceID = currentSpaceIDForScreen?(screenID)
+        if let savedSpaceID, let currentSpaceID, currentSpaceID != savedSpaceID { return }
+
+        // During the animation a window list can contain windows from both desktops.
+        // Retry incomplete snapshots on the existing window check timer.
+        if spaceChangeInProgress || (currentSpaceIDForScreen != nil && currentSpaceID == nil)
+            || pendingRedistributions[screenID] != nil {
+            // A live refresh must not replace a saved layout requested for this same visit.
+            if savedSpaceID != nil || pendingRedistributions[screenID] == nil {
+                pendingRedistributions.updateValue(savedSpaceID, forKey: screenID)
+            }
             return
         }
 
@@ -1395,14 +1434,9 @@ class AutoTilingService: ObservableObject {
         
         guard layoutManager.canPerform(operation: .redistributing) else {
             debugLog("AutoTiling", " Screen \(screenID) waits for \(layoutManager.operationMode.description) to finish before redistributing")
-            retryWhenLayoutIsFree { [weak self] in
+            retryWhenLayoutIsFree(forScreenID: screenID) { [weak self] in
                 self?.redistributeWindows(forScreenID: screenID, savedSpaceID: savedSpaceID)
             }
-            return
-        }
-        
-        guard activeScreens.contains(screenID) else {
-            logger.debug("Screen \(screenID) is not active for auto-tiling")
             return
         }
         
