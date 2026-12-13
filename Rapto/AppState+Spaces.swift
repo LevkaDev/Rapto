@@ -286,7 +286,8 @@ extension AppState {
             return
         }
         logger.info("Desktops bar: '\(window.ownerName, privacy: .public)' leaves slot \(slotIndex + 1) of '\(spaceKey, privacy: .public)'")
-        spaceBarSlotMemory[windowID, default: [:]][spaceKey] = slotIndex
+        let layoutKey = ConfigurationKey.make(spaceID: spaceKey, screenID: screenID)
+        spaceBarSlotMemory[windowID, default: [:]][layoutKey] = slotIndex
         var saved = layoutManager.storageDefaults.dictionary(forKey: Self.spaceBarSlotMemoryKey) as? [String: Int] ?? [:]
         saved[Self.spaceBarSlotKey(for: window, spaceKey: spaceKey, screenID: screenID)] = slotIndex
         layoutManager.storageDefaults.set(saved, forKey: Self.spaceBarSlotMemoryKey)
@@ -312,7 +313,8 @@ extension AppState {
     /// `isFromThisSession`: this very window left that slot since Rapto was started. Otherwise
     /// the slot is what was stored for its app some time ago, maybe days.
     private func rememberedSpaceBarSlot(for window: WindowInfo, spaceKey: String, screenID: String) -> (slot: Int, isFromThisSession: Bool)? {
-        if let slot = spaceBarSlotMemory[window.windowID]?[spaceKey] {
+        let layoutKey = ConfigurationKey.make(spaceID: spaceKey, screenID: screenID)
+        if let slot = spaceBarSlotMemory[window.windowID]?[layoutKey] {
             return (slot, true)
         }
         let saved = layoutManager.storageDefaults.dictionary(forKey: Self.spaceBarSlotMemoryKey) as? [String: Int]
@@ -351,7 +353,8 @@ extension AppState {
         guard let screen = screenManager.screen(forDisplayID: displayID) else { return }
         let screenID = screenManager.identifier(for: screen)
         guard configuration(forSpaceID: spaceKey, screenID: screenID).mode == .manualAssignment else { return }
-        spaceBarPendingPlacements[spaceKey, default: []].insert(windowID)
+        let layoutKey = ConfigurationKey.make(spaceID: spaceKey, screenID: screenID)
+        spaceBarPendingPlacements[layoutKey, default: []].insert(windowID)
         let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
@@ -361,12 +364,13 @@ extension AppState {
 
     private func placeSpaceBarMovedWindows(onSpaceKey spaceKey: String, displayID: String) {
         guard !isPaused else { return }
-        guard var pending = spaceBarPendingPlacements[spaceKey], !pending.isEmpty,
-              let screen = screenManager.screen(forDisplayID: displayID),
-              spaceID(for: screen) == spaceKey else { return }
+        guard let screen = screenManager.screen(forDisplayID: displayID) else { return }
         let screenID = screenManager.identifier(for: screen)
+        let layoutKey = ConfigurationKey.make(spaceID: spaceKey, screenID: screenID)
+        guard var pending = spaceBarPendingPlacements[layoutKey], !pending.isEmpty,
+              spaceID(for: screen) == spaceKey else { return }
         guard configuration(forSpaceID: spaceKey, screenID: screenID).mode == .manualAssignment else {
-            spaceBarPendingPlacements[spaceKey] = nil
+            spaceBarPendingPlacements[layoutKey] = nil
             return
         }
         let windows = windowManager.enumerateWindows()
@@ -382,7 +386,7 @@ extension AppState {
             pending.remove(windowID)
             placeSpaceBarMovedWindow(window, spaceKey: spaceKey, screenID: screenID)
         }
-        spaceBarPendingPlacements[spaceKey] = pending.isEmpty ? nil : pending
+        spaceBarPendingPlacements[layoutKey] = pending.isEmpty ? nil : pending
         layoutManager.saveLayoutInfo(forSpaceID: spaceKey, screenID: screenID)
         groupIndicatorManager?.updateIndicators()
     }

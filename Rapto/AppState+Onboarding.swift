@@ -55,7 +55,7 @@ extension AppState {
     /// Number of regular macOS desktops currently on `screen`.
     func desktopCount(on screen: NSScreen) -> Int {
         let displayID = screenManager.displayIdentifier(for: screen)
-        if let display = spaceBarController.displays.first(where: { $0.id == displayID }) {
+        if let display = spaceBarController.barDisplay(for: displayID, in: spaceBarController.displays) {
             return max(1, display.spaces.filter { !$0.isFullScreen }.count)
         }
         return 1
@@ -225,7 +225,7 @@ extension AppState {
     var hasRealAppWindowsOnActiveScreen: Bool {
         let screen = screenManager.activeScreen()
         let displayID = screenManager.displayIdentifier(for: screen)
-        if let display = spaceBarController.displays.first(where: { $0.id == displayID }),
+        if let display = spaceBarController.barDisplay(for: displayID, in: spaceBarController.displays),
            display.spaces.contains(where: { !$0.glyphs.isEmpty }) {
             return true
         }

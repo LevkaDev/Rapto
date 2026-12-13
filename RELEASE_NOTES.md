@@ -9,6 +9,7 @@
 - 
 
 ### Fixes
+- The Desktops Bar now appears on your primary display even when “Displays have separate Spaces” is turned off in Mission Control.
 - Windows in a group now keep their order when you switch desktops and come back.
 - With window animations enabled, windows could resize but stay in the wrong place. Rapto now handles this when you swap windows, apply a layout, or switch desktops.
 - Installing or removing the `rapto` command in Settings now leaves any existing file, folder, or other command at that location untouched and lets you know about the conflict.
