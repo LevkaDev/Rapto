@@ -126,9 +126,20 @@ class FloatingWindowService {
     private var floatingWindows: [CGWindowID: WindowInfo] = [:]
 
     /// Floating windows that were closed, minimized or went full screen, kept until they come back
-    private var pendingReturns: [CGWindowID: FloatingWindowOrigin] = [:]
+    private struct PendingReturn {
+        let ownerPID: pid_t
+        let origin: FloatingWindowOrigin
+    }
+    private var pendingReturns: [CGWindowID: PendingReturn] = [:]
+
+    /// A floating window has already left its slot when layout observers are rebuilt.
+    var dockObserverPIDs: Set<pid_t> {
+        Set(floatingWindowPIDs.values).union(pendingReturns.values.map(\.ownerPID))
+    }
+    var onDockObserversChanged: (() -> Void)?
     
     private var appActivationObserver: Any?
+    private var appTerminationObserver: Any?
     
     // MARK: - Double-tap Detection
     
@@ -172,6 +183,9 @@ class FloatingWindowService {
     
     deinit {
         if let observer = appActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        if let observer = appTerminationObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
         if let monitor = mouseDownMonitor {
@@ -228,8 +242,23 @@ class FloatingWindowService {
                 self?.handleAppActivated(app: app)
             }
         }
+        appTerminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            let pid = app.processIdentifier
+            MainActor.assumeIsolated { self?.forgetTerminatedApp(pid) }
+        }
     }
-    
+
+    func forgetTerminatedApp(_ pid: pid_t) {
+        guard dockObserverPIDs.contains(pid) else { return }
+        let active = floatingWindowPIDs.filter { $0.value == pid }
+        for windowID in active.keys { forget(windowID) }
+        pendingReturns = pendingReturns.filter { $0.value.ownerPID != pid }
+        onDockObserversChanged?()
+    }
+
     private func handleAppActivated(app: NSRunningApplication?) {
         guard let activatedApp = app else { return }
         handleApplicationActivated(pid: activatedApp.processIdentifier)
@@ -310,6 +339,7 @@ class FloatingWindowService {
         floatingWindowIDs.insert(window.windowID)
         floatingWindowPIDs[window.windowID] = window.ownerPID
         floatingWindows[window.windowID] = window
+        onDockObserversChanged?()
         
         centerWindow(window)
 
@@ -334,6 +364,7 @@ class FloatingWindowService {
         logger.info("Unfloating window \(window.windowID) to slot \(origin?.slotIndex?.description ?? "none")")
         
         forget(window.windowID)
+        onDockObserversChanged?()
         if let origin {
             restore(window, to: origin)
         }
@@ -351,8 +382,13 @@ class FloatingWindowService {
             onFloatStateChanging?(windowID)
         }
         forget(windowID)
+        onDockObserversChanged?()
         logger.info("Stopped floating window \(windowID) without restoring old slot (wasFloating=\(wasFloating), hadPendingReturn=\(hadPendingReturn))")
         return wasFloating || hadPendingReturn
+    }
+
+    func hasPendingReturn(ownerPID: pid_t) -> Bool {
+        pendingReturns.values.contains { $0.ownerPID == ownerPID }
     }
 
     func hasPendingReturn(windowID: CGWindowID) -> Bool {
@@ -376,10 +412,18 @@ class FloatingWindowService {
     
     /// Stops floating, keeping the way back for when the window comes back
     private func leaveUntilWindowReturns(_ windowID: CGWindowID) {
-        if let origin = originalStates[windowID] {
-            pendingReturns[windowID] = origin
+        if let origin = originalStates[windowID], let pid = floatingWindowPIDs[windowID] {
+            pendingReturns[windowID] = PendingReturn(ownerPID: pid, origin: origin)
         }
         forget(windowID)
+    }
+
+    /// The app can already be visible again by the time the delayed AX scan runs.
+    /// Record the notification now, without changing the frame during the animation.
+    func windowDidMinimize(_ windowID: CGWindowID, ownerPID: pid_t) {
+        guard !isPaused, floatingWindowPIDs[windowID] == ownerPID else { return }
+        leaveUntilWindowReturns(windowID)
+        debugLog("FloatingWindowService", "Floating window \(windowID) minimized, waiting for Dock return")
     }
 
     /// Stops floating windows that were minimized or went full screen. Returns whether any did.
@@ -413,9 +457,18 @@ class FloatingWindowService {
         let excluded = excludingScreenIDs.union(excludedPendingReturnScreenIDs?() ?? [])
         let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
         let isFullScreen: (WindowInfo) -> Bool = isWindowFullScreenChecker ?? { self.accessibilityService.isWindowFullScreen($0) }
+        let isMinimized = isWindowMinimizedChecker ?? { self.accessibilityService.isWindowMinimized($0) }
+        let countBefore = pendingReturns.count
+        defer {
+            if pendingReturns.count != countBefore { onDockObserversChanged?() }
+        }
         for window in currentWindows {
-            guard let origin = pendingReturns[window.windowID],
-                  !isFullScreen(window) else { continue }
+            guard let pending = pendingReturns[window.windowID] else { continue }
+            guard pending.ownerPID == window.ownerPID else {
+                pendingReturns.removeValue(forKey: window.windowID)
+                continue
+            }
+            let origin = pending.origin
             if !excluded.isEmpty {
                 if let originScreenID = origin.screenID, excluded.contains(originScreenID) {
                     continue
@@ -425,6 +478,8 @@ class FloatingWindowService {
                     continue
                 }
             }
+            // WindowServer can still list a window during its trip into the Dock.
+            guard !isMinimized(window), !isFullScreen(window) else { continue }
             pendingReturns.removeValue(forKey: window.windowID)
             debugLog("FloatingWindowService", "Window \(window.windowID) is back, returning it safely")
             restore(window, to: origin)

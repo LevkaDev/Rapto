@@ -336,6 +336,9 @@ extension AppState {
     
     /// Wires FloatingWindowService callbacks without starting global event monitors.
     func wireFloatingWindowCallbacks() {
+        floatingWindowService?.onDockObserversChanged = { [weak self] in
+            self?.syncFloatingDockObservers()
+        }
         floatingWindowService?.onFloatStateChanging = { [weak self] windowID in
             self?.focusModeService?.forgetWindow(windowID)
         }
@@ -541,7 +544,9 @@ extension AppState {
             layoutManager.assignWindow(window, to: slotIndex, forScreenID: screenID)
             if startsServices {
                 positionWindowInZone(window, zoneIndex: slotIndex, forScreenID: screenID)
-                setupAXObserver(for: window.ownerPID)
+                if isGroupingEnabled && autoGroupSameApp {
+                    setupAXObserver(for: window.ownerPID)
+                }
             }
             layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
             windowResizeService?.setManagedLayout(windows: layoutManager.state(forScreenID: screenID).allWindows)
@@ -555,7 +560,9 @@ extension AppState {
             layoutManager.setActiveWindow(window.windowID, in: slotIndex, forScreenID: screenID)
             if startsServices {
                 positionWindowInZone(window, zoneIndex: slotIndex, forScreenID: screenID)
-                setupAXObserver(for: window.ownerPID)
+                if isGroupingEnabled && autoGroupSameApp {
+                    setupAXObserver(for: window.ownerPID)
+                }
             }
             layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
             windowResizeService?.setManagedLayout(windows: layoutManager.state(forScreenID: screenID).allWindows)
