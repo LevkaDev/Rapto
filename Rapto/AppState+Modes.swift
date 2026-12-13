@@ -375,6 +375,7 @@ extension AppState {
         guard !isPaused else { return }
         let excluded = excludingScreenIDs ?? pendingResumeScreenIDs
         let visibleIDs = visibleWindowIDs ?? Set(windowManager.enumerateWindows().map(\.windowID))
+        syncFloatingDockObservers()
         _ = floatingWindowService?.cleanupClosedWindows()
         _ = focusModeService?.endIfFocusedWindowClosed()
         focusModeService?.endIfFocusedWindowHidden(visibleWindowIDs: visibleIDs, excludingScreenIDs: excluded)

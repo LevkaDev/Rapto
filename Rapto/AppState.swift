@@ -1125,6 +1125,7 @@ class AppState: ObservableObject {
     
     /// AX observers for window creation (keyed by PID)
     var axObservers: [pid_t: AXObserver] = [:]
+    var dockOnlyObserverPIDs: Set<pid_t> = []
     
     /// Last known window IDs (to detect new windows)
     var lastKnownWindowIDs: Set<CGWindowID> = []

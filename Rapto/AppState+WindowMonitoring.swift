@@ -288,9 +288,28 @@ extension AppState {
         scheduleNewWindowCheck()
     }
     
-    func setupAXObserver(for pid: pid_t) {
-        guard startsServices else { return }
-        guard axObservers[pid] == nil else { return }
+    /// Keep just the two Dock notifications when grouping is off or no slot owns the app.
+    func syncFloatingDockObservers() {
+        guard startsServices, !isPaused else { return }
+        let needed = floatingWindowService?.dockObserverPIDs ?? []
+        for pid in dockOnlyObserverPIDs.subtracting(needed) {
+            removeDockOnlyObserver(for: pid)
+        }
+        for pid in needed where axObservers[pid] == nil {
+            setupAXObserver(for: pid, dockOnly: true)
+        }
+    }
+
+    private func removeDockOnlyObserver(for pid: pid_t) {
+        guard dockOnlyObserverPIDs.remove(pid) != nil,
+              let observer = axObservers.removeValue(forKey: pid) else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+    }
+
+    func setupAXObserver(for pid: pid_t, dockOnly: Bool = false) {
+        guard startsServices, !isPaused else { return }
+        let upgrading = !dockOnly && dockOnlyObserverPIDs.contains(pid)
+        guard axObservers[pid] == nil || upgrading else { return }
         // It is watched once it answers again (see appIsRespondingAgain)
         guard AppResponsiveness.isResponding(pid) else { return }
         
@@ -299,6 +318,25 @@ extension AppState {
             guard let refcon = refcon else { return }
             let appState = Unmanaged<AppState>.fromOpaque(refcon).takeUnretainedValue()
             let notificationName = notification as String
+
+            // Installed on the main run loop below. Capture the precise window before
+            // yielding to a restore, a new float or an explicit placement.
+            if notificationName == kAXWindowMiniaturizedNotification as String ||
+                notificationName == kAXWindowDeminiaturizedNotification as String {
+                MainActor.assumeIsolated {
+                    guard !appState.isPaused else { return }
+                    var pid: pid_t = 0
+                    if AXUIElementGetPid(element, &pid) != .success { pid = 0 }
+                    if notificationName == kAXWindowMiniaturizedNotification as String {
+                        let tracked = appState.floatingWindowService?.dockObserverPIDs.contains(pid) == true
+                        let id = tracked ? appState.accessibilityService.axWindowID(of: element) : nil
+                        appState.handleWindowMinimized(windowID: id, ownerPID: pid)
+                    } else {
+                        appState.handleWindowRestored(ownerPID: pid)
+                    }
+                }
+                return
+            }
 
             // During a slot resize these are the echo of Rapto's own moves. The final moves after
             // mouse up come through again and schedule the one check that is needed.
@@ -312,13 +350,8 @@ extension AppState {
                 
                 if notificationName == kAXWindowCreatedNotification as String {
                     appState.handleWindowCreated()
-                } else if notificationName == kAXWindowMiniaturizedNotification as String {
-                    // Window minimized - preserve slot assignment, just update tracking
-                    appState.handleWindowMinimized()
                 } else if notificationName == kAXUIElementDestroyedNotification as String {
                     appState.handleWindowClosed()
-                } else if notificationName == kAXWindowDeminiaturizedNotification as String {
-                    appState.handleWindowRestored()
                 } else if notificationName == kAXWindowMovedNotification as String ||
                           notificationName == kAXWindowResizedNotification as String {
                     // Window moved/resized - could be exiting fullscreen or cross-screen drag
@@ -337,28 +370,27 @@ extension AppState {
         let appElement = AXUIElementCreateApplication(pid)
         
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        // Each of the six requests below waits for the app. If the first one never comes back,
-        // the others would not either
-        AppResponsiveness.shared.ask(pid) {
-            AXObserverAddNotification(observer, appElement, kAXWindowCreatedNotification as CFString, refcon)
+        var notifications = [kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification]
+        if !dockOnly {
+            notifications += [kAXWindowCreatedNotification, kAXUIElementDestroyedNotification,
+                              kAXWindowMovedNotification, kAXWindowResizedNotification]
         }
-        guard AppResponsiveness.isResponding(pid) else {
-            debugLog("AppState"," PID \(pid) is not responding, not watching it for now")
-            return
+        // Each request waits for the app. Stop when one times out and keep any
+        // working Dock observer until its replacement has successfully subscribed.
+        let added = notifications.filter { notification in
+            guard AppResponsiveness.isResponding(pid) else { return false }
+            return AppResponsiveness.shared.ask(pid) {
+                AXObserverAddNotification(observer, appElement, notification as CFString, refcon)
+            } == .success
         }
-        AXObserverAddNotification(observer, appElement, kAXWindowMiniaturizedNotification as CFString, refcon)
-        AXObserverAddNotification(observer, appElement, kAXUIElementDestroyedNotification as CFString, refcon)
-        AXObserverAddNotification(observer, appElement, kAXWindowDeminiaturizedNotification as CFString, refcon)
-        // Track window move/resize to detect exit from fullscreen
-        AXObserverAddNotification(observer, appElement, kAXWindowMovedNotification as CFString, refcon)
-        AXObserverAddNotification(observer, appElement, kAXWindowResizedNotification as CFString, refcon)
-        
+        guard !added.isEmpty, AppResponsiveness.isResponding(pid) else { return }
+        if upgrading { removeDockOnlyObserver(for: pid) }
+        if dockOnly { dockOnlyObserverPIDs.insert(pid) }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-        
         axObservers[pid] = observer
-        debugLog("AppState"," AXObserver set up for PID \(pid) (created, minimized, destroyed, deminiaturized, moved, resized)")
+        debugLog("AppState", "AXObserver set up for PID \(pid), Dock only: \(dockOnly)")
     }
-    
+
     // MARK: - Apps That Stop Responding
 
     /// Called once per hang, when the first request to the app timed out.
@@ -388,6 +420,8 @@ extension AppState {
         }
         if isInLayout, !manualModeObservers.isEmpty {
             setupAXObserver(for: pid)
+        } else if floatingWindowService?.dockObserverPIDs.contains(pid) == true {
+            setupAXObserver(for: pid, dockOnly: true)
         }
         scheduleNewWindowCheck()
         // The app has only just answered; give it a moment before it is asked to move windows
@@ -430,44 +464,49 @@ extension AppState {
             || abs(windowFrame.width - slotFrame.width) > tolerance || abs(windowFrame.height - slotFrame.height) > tolerance
     }
 
-    /// Handle window restored from dock - check if slot needs to be freed
-    private func handleWindowRestored() {
+    /// The restore event can precede both the end of the animation and layout availability.
+    func handleWindowRestored(ownerPID: pid_t, retries: Int = 3) {
         guard !isPaused else { return }
-        debugLog("AppState"," Window restored from dock")
+        let dockOnly = dockOnlyObserverPIDs.contains(ownerPID)
         let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen else { return }
-            
-            guard self.layoutManager.canPerform(operation: .idle) else {
-                debugLog("AppState"," handleWindowRestored blocked by mode: \(self.layoutManager.operationMode.description)")
-                return
+            guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen, UserSession.isActive else { return }
+            if self.layoutManager.canPerform(operation: .idle) {
+                // Leave lastKnownWindowIDs alone so a following creation is still detected.
+                if !dockOnly { self.focusModeService?.returnPendingWindows() }
+                self.floatingWindowService?.returnPendingWindows()
+                self.groupIndicatorManager?.updateIndicators()
             }
-            
-            // Do NOT update lastKnownWindowIDs here!
-            // handleWindowCreated may be called right after this, and updating
-            // lastKnownWindowIDs would prevent new window detection.
-            // New windows will be detected via handleWindowCreated -> scheduleNewWindowCheck
-
-            self.focusModeService?.returnPendingWindows()
-            self.floatingWindowService?.returnPendingWindows()
-
-            self.groupIndicatorManager?.updateIndicators()
+            if retries > 0, self.floatingWindowService?.hasPendingReturn(ownerPID: ownerPID) == true {
+                self.handleWindowRestored(ownerPID: ownerPID, retries: retries - 1)
+            }
         }
     }
-    
+
     private func handleWindowCreated() {
         scheduleNewWindowCheck(delay: 0.2)
     }
     
     /// Preserves window in slot so it can be restored to the same position
-    private func handleWindowMinimized() {
+    func handleWindowMinimized(windowID: CGWindowID?, ownerPID: pid_t) {
         guard !isPaused else { return }
+        if let windowID {
+            floatingWindowService?.windowDidMinimize(windowID, ownerPID: ownerPID)
+        }
         debugLog("AppState"," Window minimized - preserving slot assignment")
+        guard startsServices else { return }
+        let dockOnly = dockOnlyObserverPIDs.contains(ownerPID)
         // Small delay for window state to settle
         let capturedPauseGen = pauseGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGen, UserSession.isActive else { return }
             
+            // Some apps report only their application element. Keep the delayed scan
+            // as a fallback without enabling grouping for a Dock-only observer.
+            if dockOnly {
+                if windowID == nil { self.floatingWindowService?.endForHiddenWindows() }
+                return
+            }
             let currentWindows = self.windowManager.enumerateWindows()
             let currentWindowIDs = Set(currentWindows.map { $0.windowID })
             
@@ -798,6 +837,8 @@ extension AppState {
             debugLog("AppState"," Removed AXObserver for PID \(pid)")
         }
         axObservers.removeAll()
+        dockOnlyObserverPIDs.removeAll()
+        syncFloatingDockObservers()
         
         lastKnownWindowIDs.removeAll()
         deferredNewWindowRetries.removeAll()

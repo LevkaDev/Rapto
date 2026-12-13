@@ -1330,7 +1330,7 @@ class AccessibilityService {
     
     /// Reads the `CGWindowID` of an `AXUIElement` via `_AXUIElementGetWindow` (works for Electron apps)
     /// with fallback to the `_AXWindowID` attribute.
-    private func axWindowID(of axWindow: AXUIElement) -> CGWindowID? {
+    func axWindowID(of axWindow: AXUIElement) -> CGWindowID? {
         var wid: CGWindowID = 0
         if AccessibilityAXGetWindow(axWindow, &wid) == .success, wid != 0 {
             return wid

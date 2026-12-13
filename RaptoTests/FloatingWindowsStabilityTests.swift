@@ -580,6 +580,134 @@ struct FloatingWindowsStabilityTests {
         #expect(restoredFrames[0].1 == originalFrameA)
     }
 
+    private func dockService(_ app: AppState) -> FloatingWindowService {
+        let service = FloatingWindowService(
+            accessibilityService: app.accessibilityService,
+            windowManager: app.windowManager, screenManager: app.screenManager,
+            observeAppActivation: false, observeMouseEvents: false
+        )
+        service.raiseWindowHandler = { _, _ in true }
+        service.isWindowMinimizedChecker = { _ in false }
+        service.isWindowFullScreenChecker = { _ in false }
+        app.floatingWindowService = service
+        return service
+    }
+
+    @Test("A quick Dock return keeps the exact window and origin before the delayed scan",
+          arguments: [false, true])
+    func fastDockReturn(grouped: Bool) {
+        let app = AppState(startServices: false)
+        let service = dockService(app)
+        let a = makeWindow(501, pid: 7101, app: "Same")
+        let b = makeWindow(502, pid: 7101, app: "Same")
+        service.enumerateWindowsProvider = { [b, a] }
+        var returned: [CGWindowID] = []
+        service.onRestoreWindow = { window, origin in
+            returned.append(window.windowID)
+            #expect(origin.frame == a.frame)
+            #expect(origin.slotIndex == 1)
+            #expect(origin.wasGrouped == grouped)
+            #expect(origin.screenID == "display")
+            #expect(origin.spaceID == "desktop")
+            return true
+        }
+        service.float(window: a, slotIndex: 1, wasGrouped: grouped, screenID: "display", spaceID: "desktop")
+        service.float(window: b, slotIndex: 0)
+        app.handleWindowMinimized(windowID: nil, ownerPID: a.ownerPID)
+        app.handleWindowMinimized(windowID: a.windowID, ownerPID: a.ownerPID + 1)
+        #expect(service.isFloating(windowID: a.windowID))
+        app.handleWindowMinimized(windowID: a.windowID, ownerPID: a.ownerPID)
+        app.handleWindowMinimized(windowID: a.windowID, ownerPID: a.ownerPID)
+        #expect(service.hasPendingReturn(windowID: a.windowID))
+        #expect(!service.isFloating(windowID: a.windowID))
+        #expect(service.isFloating(windowID: b.windowID))
+        // The window is already visible again when the normal delayed scan runs.
+        #expect(!service.endForHiddenWindows())
+        service.returnPendingWindows()
+        service.returnPendingWindows()
+        #expect(returned == [a.windowID])
+        #expect(!service.hasPendingReturn(windowID: a.windowID))
+    }
+
+    @Test("The Dock animation and Pause keep a return pending until the window is ready")
+    func dockReturnWaitsForRestore() {
+        let app = AppState(startServices: false)
+        let service = dockService(app)
+        let window = makeWindow(503, pid: 7102, app: "Test")
+        service.enumerateWindowsProvider = { [window] }
+        var returned = 0
+        service.onRestoreWindow = { _, _ in returned += 1; return true }
+        service.float(window: window, slotIndex: 0)
+        app.handleWindowMinimized(windowID: window.windowID, ownerPID: window.ownerPID)
+        service.isWindowMinimizedChecker = { _ in true }
+        service.returnPendingWindows()
+        #expect(service.hasPendingReturn(windowID: window.windowID))
+        service.setPaused(true)
+        service.isWindowMinimizedChecker = { _ in false }
+        service.returnPendingWindows()
+        #expect(returned == 0)
+        service.setPaused(false)
+        service.returnPendingWindows()
+        #expect(returned == 1)
+    }
+
+    @Test("An explicit placement or a reused ID cancels the old Dock return", arguments: [false, true])
+    func staleDockReturn(explicitPlacement: Bool) {
+        let app = AppState(startServices: false)
+        let service = dockService(app)
+        let window = makeWindow(504, pid: 7103, app: "Test")
+        let other = makeWindow(504, pid: 7104, app: "Test")
+        service.enumerateWindowsProvider = { [explicitPlacement ? window : other] }
+        service.onRestoreWindow = { _, _ in Issue.record("Stale Dock return"); return true }
+        service.float(window: window, slotIndex: 0)
+        app.handleWindowMinimized(windowID: window.windowID, ownerPID: window.ownerPID)
+        #expect(service.hasPendingReturn(windowID: window.windowID))
+        if explicitPlacement {
+            #expect(service.unfloatWithoutRestoring(windowID: window.windowID))
+        }
+        service.returnPendingWindows()
+        #expect(!service.hasPendingReturn(windowID: window.windowID))
+    }
+
+    @Test("A busy layout retries a Dock return and respects later explicit placement", arguments: [false, true])
+    func dockRestoreDuringLayout(explicitPlacement: Bool) async throws {
+        let app = AppState(startServices: false)
+        let service = dockService(app)
+        let window = makeWindow(505, pid: 7105, app: "Test")
+        service.enumerateWindowsProvider = { [window] }
+        var returned = 0
+        service.onRestoreWindow = { _, _ in returned += 1; return true }
+        service.float(window: window, slotIndex: 0)
+        app.handleWindowMinimized(windowID: window.windowID, ownerPID: window.ownerPID)
+        app.layoutManager.setMode(.applyingLayout)
+        app.handleWindowRestored(ownerPID: window.ownerPID)
+        try await Task.sleep(for: .milliseconds(420))
+        #expect(returned == 0)
+        if explicitPlacement {
+            #expect(service.unfloatWithoutRestoring(windowID: window.windowID))
+        }
+        app.layoutManager.setMode(.idle)
+        try await Task.sleep(for: .milliseconds(420))
+        #expect(returned == (explicitPlacement ? 0 : 1))
+        #expect(service.dockObserverPIDs.isEmpty)
+    }
+
+    @Test("A terminated app drops its floating and pending windows only")
+    func floatingAppTerminates() {
+        let app = AppState(startServices: false)
+        let service = dockService(app)
+        let a = makeWindow(506, pid: 7106, app: "One")
+        let b = makeWindow(507, pid: 7106, app: "One")
+        let c = makeWindow(508, pid: 7107, app: "Two")
+        for window in [a, b, c] { service.float(window: window) }
+        app.handleWindowMinimized(windowID: a.windowID, ownerPID: a.ownerPID)
+        #expect(service.dockObserverPIDs == [a.ownerPID, c.ownerPID])
+        service.forgetTerminatedApp(a.ownerPID)
+        #expect(service.getFloatingAndPendingReturnWindowIDs() == [c.windowID])
+        #expect(service.dockObserverPIDs == [c.ownerPID])
+        #expect(app.axObservers.isEmpty)
+    }
+
     @Test("Pending Dock return is skipped by tryAutoGroupWindow and never displaces a live minimized same-title sibling")
     func pendingReturnSkipsTryAutoGroupAndPreservesMinimizedSameTitleOccupant() {
         let (defaults, suiteName) = makeIsolatedDefaults()
@@ -606,6 +734,7 @@ struct FloatingWindowsStabilityTests {
         floatingService.windowExistsChecker = { existingIDs.contains($0) }
         floatingService.enumerateWindowsProvider = { visibleWindows }
         floatingService.isWindowFullScreenChecker = { _ in false }
+        floatingService.isWindowMinimizedChecker = { _ in false }
         appState.floatingWindowService = floatingService
         appState.wireFloatingWindowCallbacks()
 
@@ -841,6 +970,7 @@ struct FloatingWindowsStabilityTests {
 
         floatingService.enumerateWindowsProvider = { [win] }
         floatingService.isWindowFullScreenChecker = { _ in false }
+        floatingService.isWindowMinimizedChecker = { _ in false }
 
         let clearedPending = appState.unfloatWindowWithoutRestoring(401)
         #expect(clearedPending)
