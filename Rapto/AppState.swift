@@ -1287,6 +1287,9 @@ class AppState: ObservableObject {
             guard let self, let screen = self.screenManager.screen(for: screenID) else { return nil }
             return self.spaceID(for: screen)
         }
+        self.dragSnapService?.onDidSnapWindow = { [weak self] windowID in
+            self?.focusModeService?.endFocusForSnap(windowID)
+        }
         
         self.autoTilingService = AutoTilingService(
             accessibilityService: accessibilityService,

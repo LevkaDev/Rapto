@@ -842,7 +842,7 @@ class AccessibilityService {
             measure: {
                 usleep(20_000)
                 return getWindowFrameFromCGWindowList(for: id)
-            }, retry: {}
+            }, retry: { _ in }
         )
     }
 
@@ -859,26 +859,36 @@ class AccessibilityService {
               AppResponsiveness.isResponding(pid),
               axWindowID(of: axWindow).map({ $0 == windowID }) ?? true else { return false }
         let expected = expectedFrame(frame, windowID: windowID)
-        var current = getWindowFrameFromCGWindowList(for: windowID) ?? WindowFrameWriter.frame(of: axWindow)
-        if let current, Self.framesMatch(current, expected, tolerance: 0.99) { return true }
+        let initial = getWindowFrameFromCGWindowList(for: windowID) ?? WindowFrameWriter.frame(of: axWindow)
+        if let initial, Self.framesMatch(initial, expected, tolerance: 0.99) { return true }
+        var current = initial
         debugLog("AccessibilityService", "setWindowFrame windowID=\(windowID) from=\(String(describing: current)) target=\(frame)")
 
-        func write() -> Bool {
+        func write(retryBounds: CGRect? = nil) -> Bool {
             let result = WindowFrameWriter.withoutAnimations(pid: pid) {
-                WindowFrameWriter.write(axWindow, from: current, to: frame)
+                WindowFrameWriter.write(axWindow, from: current, to: frame, retryBounds: retryBounds)
             }
             return result.position && result.size
         }
         var accepted = write()
+        lazy var displayBounds = Self.displayBounds(containing: CGPoint(x: frame.midX, y: frame.midY))
         return verifyFrameAfterWrite(
             frame, windowID: windowID, windowTitle: windowTitle, writesSucceeded: accepted,
+            initial: initial, displayBounds: { displayBounds },
             measure: {
                 usleep(20_000)
                 current = getWindowFrameFromCGWindowList(for: windowID) ?? WindowFrameWriter.frame(of: axWindow)
                 return current
             },
-            retry: { accepted = write() }
+            retry: { accepted = write(retryBounds: $0) }
         )
+    }
+
+    private static func displayBounds(containing point: CGPoint) -> CGRect? {
+        var display = CGDirectDisplayID()
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(point, 1, &display, &count) == .success, count == 1 else { return nil }
+        return CGDisplayBounds(display)
     }
 
     /// Single and batch moves use the same criteria. Only a stable, larger frame
@@ -912,20 +922,31 @@ class AccessibilityService {
     /// takes precedence even if the window disappears from the next on-screen list.
     func verifyFrameAfterWrite(
         _ frame: CGRect, windowID: CGWindowID, windowTitle: String = "", writesSucceeded: @autoclosure () -> Bool,
-        learnMinimum: Bool = true, measure: () -> CGRect?, retry: () -> Void
+        learnMinimum: Bool = true, initial: CGRect? = nil, displayBounds: () -> CGRect? = { nil },
+        measure: () -> CGRect?, retry: (CGRect?) -> Void
     ) -> Bool {
         var lastMismatch: CGRect?
+        var retriedEdge = false
         for attempt in 1...3 {
             guard let actual = measure() else { continue }
-            if verifiedPlacement(actual, target: frame, windowID: windowID,
-                                 previous: learnMinimum && writesSucceeded() && attempt == 3 ? lastMismatch : nil) {
+            // A missed 4 pt gap on each edge fits the usual 10 pt tolerance.
+            // A pinned edge is also insufficient evidence of an app minimum.
+            let pinned = WindowFrameWriter.pinnedDisplayBounds(
+                initial: initial, actual: actual, target: frame, expected: expectedFrame(frame, windowID: windowID),
+                displayBounds: displayBounds
+            )
+            if pinned == nil, verifiedPlacement(
+                actual, target: frame, windowID: windowID,
+                previous: learnMinimum && writesSucceeded() && attempt == 3 ? lastMismatch : nil
+            ) {
                 debugLog("AccessibilityService", "✅ VERIFIED '\(windowTitle)' windowID=\(windowID) (attempt \(attempt))")
                 return true
             }
             lastMismatch = actual
             if attempt < 3 {
                 debugLog("AccessibilityService", "Mismatch \(attempt) windowID=\(windowID) actual=\(actual) target=\(frame)")
-                retry()
+                retry(retriedEdge ? nil : pinned)
+                if pinned != nil { retriedEdge = true }
             }
         }
         if let lastMismatch {

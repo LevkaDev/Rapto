@@ -395,6 +395,14 @@ class FocusModeService: ObservableObject {
         }
     }
 
+    /// Keep the pre-focus size for dragging out of the new zone, even when the
+    /// snap overtook the delayed restore or an earlier restore failed.
+    func endFocusForSnap(_ windowID: CGWindowID) -> CGSize? {
+        let original = focusedWindows[windowID] ?? pendingReturns[windowID]
+        forgetWindow(windowID)
+        return original?.slotFrame.size
+    }
+
     /// Leaves focus mode without moving the window, when something else takes over its frame (floating, an Auto Tiling layout change).
     func forgetWindow(_ windowID: CGWindowID) {
         let removedFocused = focusedWindows.removeValue(forKey: windowID) != nil

@@ -58,14 +58,33 @@ nonisolated enum WindowFrameWriter {
         return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value) == .success
     }
 
+    /// Only intervene for a failed resize at a display edge. An app already at
+    /// its real minimum elsewhere must still count as placed after settling.
+    static func pinnedDisplayBounds(
+        initial: CGRect?, actual: CGRect, target: CGRect, expected: CGRect, displayBounds: () -> CGRect?
+    ) -> CGRect? {
+        guard let initial else { return nil }
+        let missedWidth = abs(actual.width - target.width) >= 1 && abs(actual.width - expected.width) >= 1
+        let missedHeight = abs(actual.height - target.height) >= 1 && abs(actual.height - expected.height) >= 1
+        guard missedWidth || missedHeight, let bounds = displayBounds(),
+              target.width <= bounds.width, target.height <= bounds.height else { return nil }
+        if !bounds.contains(target) { return bounds }
+
+        // AppKit can leave the right or bottom edge pinned within 24 points of a seam.
+        let pinnedWidth = missedWidth && abs(actual.width - initial.width) < 1 && abs(actual.maxX - bounds.maxX) <= 24
+        let pinnedHeight = missedHeight && abs(actual.height - initial.height) < 1 && abs(actual.maxY - bounds.maxY) <= 24
+        return pinnedWidth || pinnedHeight ? bounds : nil
+    }
+
     /// The caller suspends animations once per app, even for a batch of windows.
     @discardableResult
     static func write(
-        _ window: AXUIElement, from current: CGRect?, to target: CGRect, retryingGapChange: Bool = false
+        _ window: AXUIElement, from current: CGRect?, to target: CGRect,
+        retryingGapChange: Bool = false, retryBounds: CGRect? = nil
     ) -> (position: Bool, size: Bool) {
         var moved = true
         var resized = true
-        apply(from: current, to: target, retryingGapChange: retryingGapChange,
+        apply(from: current, to: target, retryingGapChange: retryingGapChange, retryBounds: retryBounds,
               position: { moved = setPosition($0, of: window) },
               size: { resized = setSize($0, of: window) })
         return (moved, resized)
@@ -73,11 +92,26 @@ nonisolated enum WindowFrameWriter {
 
     static func apply(
         from current: CGRect?, to target: CGRect, threshold: CGFloat = 1, retryingGapChange: Bool = false,
-        position: (CGPoint) -> Void, size: (CGSize) -> Void
+        retryBounds: CGRect? = nil, position: (CGPoint) -> Void, size: (CGSize) -> Void
     ) {
         guard let current else {
             position(target.origin)
             size(target.size)
+            return
+        }
+
+        // MARK: - Workaround: Restoring a window that was partly off screen
+        // Cause: AppKit can refuse even a horizontal resize if the bottom edge
+        // would extend past the display. Repeating the same size has no effect.
+        // Context: Only after a measured failure, size where the window fits,
+        // then put it back at the user's original position.
+        if let bounds = retryBounds, !bounds.contains(target),
+           target.width <= bounds.width, target.height <= bounds.height {
+            let origin = CGPoint(x: max(bounds.minX, min(target.minX, bounds.maxX - target.width)),
+                                 y: max(bounds.minY, min(target.minY, bounds.maxY - target.height)))
+            position(origin)
+            size(target.size)
+            position(target.origin)
             return
         }
 
@@ -88,7 +122,7 @@ nonisolated enum WindowFrameWriter {
         // Cause: AppKit can acknowledge a shrink but keep the edge pinned within 24 points of a seam.
         // Context: On the first retry only, pull the affected edge clear before growing to the target.
         // Leave small windows at least half their requested size during the two synchronous writes.
-        if retryingGapChange {
+        if retryingGapChange || retryBounds != nil {
             if current.width - target.width >= threshold {
                 interim.width -= min(32, target.width / 2)
             }

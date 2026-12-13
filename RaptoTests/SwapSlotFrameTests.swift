@@ -80,7 +80,7 @@ struct SwapSlotFrameTests {
         var retries = 0
         let placed = service.verifyFrameAfterWrite(
             slotFrame, windowID: 7, writesSucceeded: true,
-            measure: { frames.removeFirst() }, retry: { retries += 1 }
+            measure: { frames.removeFirst() }, retry: { _ in retries += 1 }
         )
         #expect(!placed)
         #expect(frames.isEmpty)
@@ -94,7 +94,7 @@ struct SwapSlotFrameTests {
         var frames: [CGRect?] = [slotFrame.offsetBy(dx: 20, dy: 0), nil, nil]
         let placed = service.verifyFrameAfterWrite(
             slotFrame, windowID: 7, writesSucceeded: true,
-            measure: { frames.removeFirst() }, retry: {}
+            measure: { frames.removeFirst() }, retry: { _ in }
         )
         #expect(!placed)
     }
@@ -104,7 +104,7 @@ struct SwapSlotFrameTests {
         let service = AccessibilityService(configureSystemTimeout: false)
         let larger = CGRect(x: 8, y: 34, width: 1342, height: 800)
         let placed = service.verifyFrameAfterWrite(
-            slotFrame, windowID: 7, writesSucceeded: true, measure: { larger }, retry: {}
+            slotFrame, windowID: 7, writesSucceeded: true, measure: { larger }, retry: { _ in }
         )
         #expect(placed)
         #expect(service.expectedFrame(slotFrame, windowID: 7) == larger)
@@ -205,7 +205,7 @@ struct SwapSlotFrameTests {
         let larger = CGRect(x: 8, y: 34, width: 1342, height: 920)
         let placed = access.verifyFrameAfterWrite(
             slotFrame, windowID: 7, writesSucceeded: true, learnMinimum: false,
-            measure: { larger }, retry: {}
+            measure: { larger }, retry: { _ in }
         )
         #expect(!placed)
         #expect(access.expectedFrame(slotFrame, windowID: 7) == slotFrame)
@@ -342,12 +342,12 @@ struct SwapSlotFrameTests {
         let access = AccessibilityService(configureSystemTimeout: false)
         let larger = CGRect(x: 8, y: 34, width: 1400, height: 950)
         let placed = access.verifyFrameAfterWrite(
-            slotFrame, windowID: 7, writesSucceeded: false, measure: { larger }, retry: {}
+            slotFrame, windowID: 7, writesSucceeded: false, measure: { larger }, retry: { _ in }
         )
         #expect(!placed)
         #expect(access.expectedFrame(slotFrame, windowID: 7) == slotFrame)
         #expect(access.verifyFrameAfterWrite(
-            slotFrame, windowID: 7, writesSucceeded: false, measure: { slotFrame }, retry: {}
+            slotFrame, windowID: 7, writesSucceeded: false, measure: { slotFrame }, retry: { _ in }
         ))
     }
 
