@@ -71,7 +71,7 @@ class WindowResizeService: ObservableObject {
     /// Frames the hidden group windows of each slot were given while following the drag
     private var hiddenFrames: [Int: CGRect] = [:]
 
-    private let mover = WindowMover()
+    private let mover: WindowMover
 
     /// Accessibility elements of the windows moved during this drag
     private var axElements: [CGWindowID: AXUIElement] = [:]
@@ -115,10 +115,12 @@ class WindowResizeService: ObservableObject {
     
     // MARK: - Initialization
     
-    init(accessibilityService: AccessibilityService, windowManager: WindowManager, screenManager: ScreenManager? = nil) {
+    init(accessibilityService: AccessibilityService, windowManager: WindowManager, screenManager: ScreenManager? = nil,
+         mover: WindowMover = WindowMover()) {
         self.accessibilityService = accessibilityService
         self.windowManager = windowManager
         self.screenManager = screenManager
+        self.mover = mover
     }
     
     // MARK: - Public Methods
@@ -472,11 +474,19 @@ class WindowResizeService: ObservableObject {
     /// `position`, slots on its far side start `gap` after it.
     private struct Divider {
         let isVertical: Bool
+        let originalPosition: CGFloat
         var position: CGFloat
         /// The space the border had before the drag; layouts can have their own on top of the gap setting
         let gap: CGFloat
         let nearSlots: [Int]
         let farSlots: [Int]
+
+        // An oversized group member must never push the divider past its starting point.
+        mutating func limitTravel(toward requested: CGFloat) {
+            let start = min(originalPosition, requested)
+            let end = max(originalPosition, requested)
+            position = min(end, max(start, position))
+        }
     }
 
     /// The widest space between two slots still taken as one border
@@ -505,9 +515,11 @@ class WindowResizeService: ObservableObject {
             let gap = otherSide.values.map(space).filter { $0 >= 0 }.min() ?? 0
             let near = resizedIsNear ? sameSide : otherSide
             let far = resizedIsNear ? otherSide : sameSide
+            let requested = resizedIsNear ? to : to - gap
             var result = Divider(
                 isVertical: isVertical,
-                position: resizedIsNear ? to : to - gap,
+                originalPosition: resizedIsNear ? from : from - gap,
+                position: requested,
                 gap: gap,
                 nearSlots: Array(near.keys),
                 farSlots: Array(far.keys)
@@ -518,6 +530,7 @@ class WindowResizeService: ObservableObject {
             for (index, frame) in far {
                 result.position = min(result.position, maxEdge(frame, isVertical) - gap - minimumLength(ofSlot: index, isVertical: isVertical))
             }
+            result.limitTravel(toward: requested)
             return result
         }
 
@@ -629,7 +642,7 @@ class WindowResizeService: ObservableObject {
         }
     }
 
-    /// `from` is the frame the window is taken to have now; without it both position and size are set
+    /// Live steps supply a frame. Final placement reads the window after queued steps finish.
     /// The move starts with the next `mover.flush()`. `first` puts it before the app's other windows.
     private func move(_ window: WindowInfo, to frame: CGRect, from previous: CGRect? = nil, first: Bool = false) {
         if TourSandboxWindows.contains(window.windowID) {
@@ -652,93 +665,121 @@ class WindowResizeService: ObservableObject {
         mover.flush()
     }
 
-    /// Apps with a minimum size don't shrink as far as asked. Moves the dividers so every window
-    /// of the slots on them fits, hidden group windows too, and remembers those sizes.
-    /// Returns whether any divider moved.
-    private func fitDividersToWindows(_ dividers: inout [Divider], targets: [Int: CGRect], resizedWindowID: CGWindowID) -> Bool {
-        var moved = false
-
-        /// The size the window kept when it was asked to fit `target`, or nil when it fits
-        func refusedSize(_ window: WindowInfo, target: CGRect) -> CGSize? {
-            guard window.windowID != resizedWindowID,
-                  let actual = accessibilityService.getWindowFrame(window),
-                  actual.width > target.width + 1 || actual.height > target.height + 1 else { return nil }
-            let known = minimumSizes[window.windowID] ?? .zero
-            minimumSizes[window.windowID] = CGSize(
-                width: actual.width > target.width + 1 ? max(known.width, actual.width) : known.width,
-                height: actual.height > target.height + 1 ? max(known.height, actual.height) : known.height
-            )
-            debugLog("WindowResizeService", " Window \(window.windowID) keeps \(Int(actual.width))x\(Int(actual.height)) instead of \(Int(target.width))x\(Int(target.height))")
-            return actual.size
+    /// An app can acknowledge a write while still reporting its previous frame.
+    /// Retry misplaced windows together, including smaller hidden group members.
+    private func verifyPlacement(_ targets: [Int: CGRect], except skippedID: CGWindowID,
+                                 visibleWindowIDs: Set<CGWindowID>, canAdjust: Bool) -> [CGWindowID: CGSize] {
+        var retries: [(window: WindowInfo, target: CGRect, first: CGRect)] = []
+        for (index, target) in targets {
+            for window in slotWindows[index] ?? [] {
+                guard window.windowID != skippedID, visibleWindowIDs.contains(window.windowID),
+                      let first = accessibilityService.getWindowFrame(window),
+                      !AccessibilityService.framesMatch(first, target, tolerance: 1) else { continue }
+                retries.append((window, target, first))
+                move(window, to: target)
+            }
         }
+        guard !retries.isEmpty else { return [:] }
+        mover.waitUntilDone()
+        guard canAdjust else { return [:] }
+        // Allow one settle interval for the batch, regardless of the number of neighbours.
+        usleep(20_000)
 
+        var refused: [CGWindowID: CGSize] = [:]
+        for (window, target, first) in retries {
+            guard let actual = accessibilityService.getWindowFrame(window),
+                  actual.width > target.width + 1 || actual.height > target.height + 1 else { continue }
+            refused[window.windowID] = actual.size
+            // An unchanged size can be an ignored write. Respect it for this gesture,
+            // but only remember a stable limit reached after a partial shrink.
+            guard AccessibilityService.framesMatch(first, actual, tolerance: 1),
+                  abs(actual.minX - target.minX) <= 1, abs(actual.minY - target.minY) <= 1 else { continue }
+            var minimum = minimumSizes[window.windowID] ?? .zero
+            if actual.width > target.width + 1, actual.width < window.frame.width - 1 {
+                minimum.width = actual.width
+            }
+            if actual.height > target.height + 1, actual.height < window.frame.height - 1 {
+                minimum.height = actual.height
+            }
+            if minimum != .zero { minimumSizes[window.windowID] = minimum }
+        }
+        return refused
+    }
+
+    /// Keep every member of a group inside its slot, including the windows behind the front one.
+    private func fitDividersToWindows(_ dividers: inout [Divider], targets: [Int: CGRect],
+                                      refused: [CGWindowID: CGSize]) -> Bool {
+        var moved = false
         for i in dividers.indices {
+            let requested = dividers[i].position
             let isVertical = dividers[i].isVertical
             for index in dividers[i].nearSlots {
                 guard let target = targets[index] else { continue }
                 for window in slotWindows[index] ?? [] {
-                    guard let size = refusedSize(window, target: target) else { continue }
+                    guard let size = refused[window.windowID] else { continue }
                     let end = isVertical ? target.minX + size.width : target.minY + size.height
                     if end > dividers[i].position + 1 {
                         dividers[i].position = end
-                        moved = true
                     }
                 }
             }
             for index in dividers[i].farSlots {
                 guard let target = targets[index] else { continue }
                 for window in slotWindows[index] ?? [] {
-                    guard let size = refusedSize(window, target: target) else { continue }
+                    guard let size = refused[window.windowID] else { continue }
                     let start = isVertical ? target.maxX - size.width : target.maxY - size.height
                     if start - dividers[i].gap < dividers[i].position - 1 {
                         dividers[i].position = start - dividers[i].gap
-                        moved = true
                     }
                 }
             }
+            dividers[i].limitTravel(toward: requested)
+            if dividers[i].position != requested { moved = true }
         }
         return moved
     }
 
     /// Apply resize adjustment using slot frames (not individual window frames)
+    @discardableResult
     private func applyResizeAdjustment(
         resizedSlotIndex: Int,
         originalSlotFrame: CGRect,
         newSlotFrame: CGRect,
         windowID: CGWindowID,
         savedSlotSnapshots: [Int: CGRect]
-    ) {
+    ) -> Bool {
         guard let layoutManager = layoutManager,
-              let screenID = resizingScreenID else { return }
+              let screenID = resizingScreenID else { return false }
 
         var dividers = movedDividers(originalSlotFrame: originalSlotFrame, newSlotFrame: newSlotFrame, slotFrames: savedSlotSnapshots)
         var targets = targetFrames(dividers: dividers, resizedSlotIndex: resizedSlotIndex, newSlotFrame: newSlotFrame, slotFrames: savedSlotSnapshots)
         debugLog("WindowResizeService", " Slot \(resizedSlotIndex) resized: \(dividers.count) borders moved, \(targets.count - 1) neighbouring slots follow")
 
         let visibleWindowIDs = Set(windowManager.enumerateWindows().map(\.windowID))
-        func place() {
+        // A shortcut has no live frames. Its first placement can still move a
+        // neighbour that drops out of targets when the divider returns to its start.
+        let touchedSlots = Set(targets.keys).union(liveFrames.keys)
+        func place(canAdjust: Bool) -> [CGWindowID: CGSize] {
             var frames = targets
-            frames[resizedSlotIndex] = nil
-            // Slots that followed the drag but don't move in the end go back
-            for (index, _) in liveFrames where targets[index] == nil {
+            for index in touchedSlots where frames[index] == nil {
                 frames[index] = savedSlotSnapshots[index]
             }
-            placeSlotWindows(frames, except: windowID, visibleWindowIDs: visibleWindowIDs)
-            // The resized slot's other windows, and the dragged window when its border was held back
-            if let resizedFrame = targets[resizedSlotIndex] {
-                placeSlotWindows([resizedSlotIndex: resizedFrame], except: resizedFrame == newSlotFrame ? windowID : 0, visibleWindowIDs: visibleWindowIDs)
-            }
+            // Only reposition the window under the pointer if the divider held it back.
+            let skippedID = frames[resizedSlotIndex] == newSlotFrame ? windowID : 0
+            placeSlotWindows(frames, except: skippedID, visibleWindowIDs: visibleWindowIDs)
             mover.waitUntilDone()
+            // Some apps finish resizing a moment after they answer.
+            if canAdjust { usleep(50_000) }
+            return verifyPlacement(frames, except: skippedID, visibleWindowIDs: visibleWindowIDs, canAdjust: canAdjust)
         }
-        place()
-        // Some apps finish resizing a moment after they answer
-        usleep(50_000)
-        if fitDividersToWindows(&dividers, targets: targets, resizedWindowID: windowID) {
+        let refused = place(canAdjust: true)
+        if fitDividersToWindows(&dividers, targets: targets, refused: refused) {
             targets = targetFrames(dividers: dividers, resizedSlotIndex: resizedSlotIndex, newSlotFrame: newSlotFrame, slotFrames: savedSlotSnapshots)
             debugLog("WindowResizeService", " A window can't get that small, moved the border to fit it")
-            place()
+            _ = place(canAdjust: false)
         }
 
+        guard targets.contains(where: { $0.value != savedSlotSnapshots[$0.key] }) else { return false }
         for (index, frame) in targets {
             layoutManager.updateSlotFrame(index, frame: frame, forScreenID: screenID)
             debugLog("WindowResizeService", " Updated slot \(index): pos=(\(Int(frame.origin.x)),\(Int(frame.origin.y))) size=\(Int(frame.width))x\(Int(frame.height))")
@@ -751,6 +792,7 @@ class WindowResizeService: ObservableObject {
         NotificationCenter.default.post(name: .raptoTourDidResizeSlot, object: nil)
 
         logger.info("Slot-based resize adjustment completed, updated \(targets.count) slots, marked as manually modified")
+        return true
     }
 
     // MARK: - Resizing by Shortcut
@@ -833,14 +875,13 @@ class WindowResizeService: ObservableObject {
         resizingScreenID = screenID
         ResizeEchoGate.shared.isClosed = true
         // No window is held by the pointer, so every window of the slot is placed: window 0 doesn't exist
-        applyResizeAdjustment(
+        return applyResizeAdjustment(
             resizedSlotIndex: slotIndex,
             originalSlotFrame: slot.frame,
             newSlotFrame: newFrame,
             windowID: 0,
             savedSlotSnapshots: snapshots
         )
-        return true
     }
 
     // MARK: - State Reset
@@ -919,13 +960,14 @@ nonisolated final class WindowMover: @unchecked Sendable {
         let windowID: CGWindowID
         let app: pid_t
         let frame: CGRect
-        /// The frame the window is taken to have; nil sets both position and size
+        /// A live step's starting frame. A final step has to measure the window.
         let from: CGRect?
         let first: Bool
     }
 
     /// Test seam overriding AX writes in `apply(_:appliedGeneration:cancelGeneration:)` as a single step when set.
     var applyHandler: ((CGWindowID, CGRect) -> Void)?
+    var frameHandler: ((CGWindowID) -> CGRect?)?
     /// Optional test seams overriding individual AX position/size writes in `apply(...)` when set.
     var setPositionHandler: ((CGWindowID, CGPoint) -> Void)?
     var setSizeHandler: ((CGWindowID, CGSize) -> Void)?
@@ -1065,7 +1107,7 @@ nonisolated final class WindowMover: @unchecked Sendable {
             state.unlock()
             return
         }
-        let known = job.from == nil ? nil : (applied[job.windowID] ?? job.from)
+        let liveFrame = job.from.map { applied[job.windowID] ?? $0 }
         state.unlock()
 
         if let applyHandler {
@@ -1073,21 +1115,41 @@ nonisolated final class WindowMover: @unchecked Sendable {
         } else {
             // The drag owns the app's animation setting until finish/cancel. Don't
             // toggle it per frame, and keep checking for Pause before every write.
-            WindowFrameWriter.apply(from: known, to: job.frame, threshold: .leastNonzeroMagnitude, position: { origin in
+            func setPosition(_ origin: CGPoint) {
                 guard isCancelGenerationCurrent(cancelGeneration) else { return }
                 if let setPositionHandler {
                     setPositionHandler(job.windowID, origin)
                 } else {
                     WindowFrameWriter.setPosition(origin, of: job.element)
                 }
-            }, size: { size in
+            }
+            func setSize(_ size: CGSize) {
                 guard isCancelGenerationCurrent(cancelGeneration) else { return }
                 if let setSizeHandler {
                     setSizeHandler(job.windowID, size)
                 } else {
                     WindowFrameWriter.setSize(size, of: job.element)
                 }
-            })
+            }
+
+            // MARK: - Workaround: Resizing at a display edge
+            // Cause: Moving a wide window across the edge can make macOS silently ignore the shrink.
+            // Context: Measure final moves on the app's queue, after any live writes. A requested
+            // frame in 'applied' might never have reached the window. Keep live steps free of reads.
+            let current: CGRect?
+            if let liveFrame {
+                current = liveFrame
+            } else if let frameHandler {
+                current = frameHandler(job.windowID)
+            } else {
+                current = WindowFrameWriter.frame(of: job.element)
+            }
+            if current == nil {
+                // Without a measurement, allow a shrink before moving and a grow afterwards.
+                setSize(job.frame.size)
+            }
+            WindowFrameWriter.apply(from: current, to: job.frame, threshold: .leastNonzeroMagnitude,
+                                    position: setPosition, size: setSize)
         }
 
         state.lock()

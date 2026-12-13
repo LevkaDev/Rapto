@@ -9,6 +9,7 @@
 - 
 
 ### Fixes
+- When you resize a slot near the edge of a display, neighboring windows now resize with it and stay on the correct display.
 - Windows in a group now keep their order when you switch desktops and come back.
 - With window animations enabled, windows could resize but stay in the wrong place. Rapto now handles this when you swap windows, apply a layout, or switch desktops.
 - Installing or removing the `rapto` command in Settings now leaves any existing file, folder, or other command at that location untouched and lets you know about the conflict.
