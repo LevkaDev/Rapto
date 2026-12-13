@@ -66,6 +66,7 @@ struct GroupedResizeTests {
                 Slot(id: template.zones[2].id, index: 2, frame: right, windows: [behind, front])
             ], forScreenID: screenID, spaceID: "original")
             service.setLayoutManager(layout)
+            service.isLeftMouseButtonDown = { false }
             service.onResizeCompleted = { [weak self] frames, _ in self?.result = frames }
         }
 
@@ -438,5 +439,117 @@ struct GroupedResizeTests {
         f.dragLeft(1)
         f.service.checkForResizeAndAdjust()
         #expect(f.result.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func pauseBeforeResizeDetectionPreservesBothSidesOfTheDivider(gaveUp: Bool) {
+        let f = Fixture()
+        let app = AppState(startServices: false)
+        let display = f.screens.displayIdentifier(for: f.screens.activeScreen())
+        let desktop = "original"
+        let info = DisplaySpaceInfo(displayID: display, spaceIDs: [desktop], currentSpaceID: desktop, currentSpaceIndex: 1)
+        app.spaceManager.snapshotProvider = { SpaceSnapshot(displayOrder: [display], displaySpaces: [display: info]) }
+        _ = app.spaceManager.syncSpacesResult()
+        let slots = f.layout.state(forScreenID: f.screenID).slots
+        app.layoutManager.setLayoutWithSlots(template: PredefinedTemplates.onePlusTwoRight, slots: slots,
+                                             forScreenID: f.screenID, spaceID: desktop)
+        f.service.setLayoutManager(app.layoutManager)
+        app.windowResizeService = f.service
+        app.pauseSnapshotWindowsProvider = { f.windows.visible }
+        app.pauseSnapshotShownAtRealFrame = { _ in true }
+
+        let left = f.windows.visible[2]
+        f.service.captureStateOnMouseDown(at: CGPoint(x: left.frame.maxX - 1, y: left.frame.midY), frontPID: left.ownerPID)
+        // The drag can cross the detection threshold before the app reports its first size change.
+        if gaveUp { f.service.checkForResizeDuringDrag { _ in true } }
+        var partial = left.frame
+        partial.size.width += 93
+        f.windows.visible[2] = left.with(frame: partial)
+        #expect(!f.service.resizeInProgress)
+        app.isPaused = true
+        let saved = app.layoutManager.loadSavedLayoutInfo(forSpaceID: desktop, screenID: f.screenID)
+        #expect(saved?.slots.map(\.frame) == slots.map(\.frame))
+        #expect(f.service.needsRealignAfterAbort(forScreenID: f.screenID, spaceID: desktop))
+        #expect(!f.service.needsRealignAfterAbort(forScreenID: f.screenID, spaceID: "different"))
+        f.service.checkForResizeAndAdjust()
+        #expect(f.result.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func stoppingDuringGroupResizeKeepsTheOriginalDesktop(live: Bool) {
+        let f = Fixture()
+        f.service.captureStateOnMouseDown(at: f.edge, frontPID: 101)
+        f.dragLeft(1)
+        if live { f.service.checkForResizeDuringDrag() }
+        #expect(f.service.resizeInProgress == live)
+        f.service.stop()
+        #expect(!f.service.resizeInProgress)
+        #expect(f.service.consumeNeedsRealignAfterAbort(forScreenID: f.screenID, spaceID: "original"))
+        #expect(!f.service.consumeNeedsRealignAfterAbort(forScreenID: f.screenID, spaceID: "original"))
+    }
+
+    @Test
+    func resumeWhileHoldingAnEdgeWaitsForReleaseOnlyOnTheInterruptedDisplay() {
+        let f = Fixture()
+        var held = true
+        f.service.isLeftMouseButtonDown = { held }
+        f.service.captureStateOnMouseDown(at: f.edge, frontPID: 101)
+        // Pause before the first size change. AppKit can keep resizing after this point.
+        f.service.stop()
+        let app = AppState(startServices: false)
+        app.windowResizeService = f.service
+        let screen = f.screens.activeScreen()
+        let display = f.screens.displayIdentifier(for: screen)
+        let info = DisplaySpaceInfo(displayID: display, spaceIDs: ["original"], currentSpaceID: "original", currentSpaceIndex: 1)
+        app.spaceManager.snapshotProvider = { SpaceSnapshot(displayOrder: [display], displaySpaces: [display: info]) }
+        _ = app.spaceManager.syncSpacesResult()
+        app.layoutManager.setLayoutWithSlots(template: PredefinedTemplates.onePlusTwoRight,
+                                             slots: f.layout.state(forScreenID: f.screenID).slots,
+                                             forScreenID: f.screenID, spaceID: "original")
+        var restored: [String] = []
+        let entries = [f.screenID, "other"].map {
+            AppState.PauseResumeScreenEntry(screenID: $0, displayID: $0, visibleFrame: f.right, screen: nil)
+        }
+        let actions = AppState.PauseResumeActions(
+            syncSpaces: { .unchanged }, screens: { entries }, authoritativeSpaceID: { _ in "original" },
+            modeForScreen: { _, _ in .manualAssignment },
+            applyModeForScreen: { _, _, _ in },
+            reapplyManualGaps: { _, _ in }, deferAutoTilingGaps: { _, _, _ in }, reapplyDragSnapGaps: { _ in },
+            flushDragSnapVisibleAreaRescale: { _, _, _ in }, evictIgnoredApp: { _, _ in },
+            promoteGroupedWindowsOnManualScreen: { _, _ in }, reconcileFocusModeState: {},
+            reconcileFloatingAndFocus: {}, handleScreensChanged: {}, setupGlobalServices: {}, finalizeResume: {},
+            realignResizedGroupWindows: { restored.append($0) }
+        )
+        let first = app.performResumeFromPause(actions: actions)
+        #expect(first.readyScreens.map(\.screenID) == ["other"])
+        #expect(app.pendingResumeScreenIDs == [f.screenID])
+        app.handleModeChange(to: .none, for: screen)
+        #expect(app.layoutManager.state(forScreenID: f.screenID).isActive)
+        #expect(restored.isEmpty)
+        held = false
+        app.performResumeFromPause(onlyScreenIDs: app.pendingResumeScreenIDs, actions: actions)
+        #expect(app.pendingResumeScreenIDs.isEmpty)
+        #expect(restored == [f.screenID])
+        #expect(!f.service.needsRealignAfterAbort(forScreenID: f.screenID, spaceID: "original"))
+    }
+
+    @Test(arguments: [false, true])
+    func pauseIgnoresOrdinaryMovesAndStaleCaptures(nearTopEdge: Bool) {
+        let f = Fixture()
+        f.service.isLeftMouseButtonDown = { true }
+        let pointer = CGPoint(x: f.right.midX, y: nearTopEdge ? f.right.minY + 5 : f.right.midY)
+        f.service.captureStateOnMouseDown(at: pointer, frontPID: 101)
+        f.windows.visible[0] = f.windows.visible[0].with(frame: f.right.offsetBy(dx: 80, dy: 0))
+        f.service.stop()
+        #expect(f.service.desktopsNeedingRealignAfterAbort.isEmpty)
+
+        f.windows.visible[0] = f.windows.visible[0].with(frame: f.right)
+        f.service.captureStateOnMouseDown(at: f.edge, frontPID: 101)
+        let slots = f.layout.state(forScreenID: f.screenID).slots
+        f.layout.setLayoutWithSlots(template: PredefinedTemplates.onePlusTwoRight, slots: slots,
+                                    forScreenID: f.screenID, spaceID: "different")
+        f.dragLeft(0)
+        f.service.stop()
+        #expect(f.service.desktopsNeedingRealignAfterAbort.isEmpty)
     }
 }

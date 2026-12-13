@@ -44,7 +44,8 @@ extension AppState {
     nonisolated static func planPauseResume(
         syncResult: SpaceManager.SyncResult,
         screens: [(screenID: String, displayID: String)],
-        authoritativeSpaceID: (String) -> String?
+        authoritativeSpaceID: (String) -> String?,
+        waitingForRelease: (String, String) -> Bool = { _, _ in false }
     ) -> PauseResumePlan {
         guard syncResult != .unavailable else {
             return PauseResumePlan(
@@ -56,7 +57,8 @@ extension AppState {
         var ready: [ReadyResumeScreen] = []
         var deferred: Set<String> = []
         for entry in screens {
-            if let authSpaceID = authoritativeSpaceID(entry.displayID) {
+            if let authSpaceID = authoritativeSpaceID(entry.displayID),
+               !waitingForRelease(entry.screenID, authSpaceID) {
                 ready.append(ReadyResumeScreen(screenID: entry.screenID, displayID: entry.displayID, spaceID: authSpaceID))
             } else {
                 deferred.insert(entry.screenID)
@@ -191,8 +193,7 @@ extension AppState {
             groupIndicatorManager?.hideAll()
             // Cancel in-flight neighbor resize writes BEFORE snapshotting live slot frames,
             // and save active layouts (including Auto Tiling) BEFORE autoTilingService.stop() clears them.
-            windowResizeService?.stop()
-            let abortedResizeScreenID = windowResizeService?.consumeLastAbortedResizeScreenID()
+            let abortedResizeScreenID = windowResizeService?.stop()
             if startsServices || layoutManager.storageDefaults !== UserDefaults.standard {
                 snapshotActiveLayoutsForPause(abortedResizeScreenID: abortedResizeScreenID)
             }
@@ -459,7 +460,14 @@ extension AppState {
         let plan = Self.planPauseResume(
             syncResult: syncResult,
             screens: targetEntries.map { ($0.screenID, $0.displayID) },
-            authoritativeSpaceID: actions.authoritativeSpaceID
+            authoritativeSpaceID: actions.authoritativeSpaceID,
+            waitingForRelease: { screenID, spaceID in
+                // AppKit still owns a held divider. Retry just this desktop after
+                // release so the last drag event cannot undo the restored layout.
+                guard let resize = self.windowResizeService else { return false }
+                return resize.needsRealignAfterAbort(forScreenID: screenID, spaceID: spaceID)
+                    && resize.isLeftMouseButtonDown()
+            }
         )
 
         if onlyScreenIDs == nil {
@@ -473,7 +481,7 @@ extension AppState {
             || !pendingResumeScreenIDs.isEmpty
 
         if plan.shouldDeferAll {
-            debugLog("AppState", " Resume deferred until authoritative Spaces snapshot is available (result=\(plan.syncResult), deferred=\(plan.deferredScreenIDs.count))")
+            debugLog("AppState", " Resume waiting for Spaces or resize release (result=\(plan.syncResult), deferred=\(plan.deferredScreenIDs.count))")
             if startsServices && !fromRetryTask {
                 schedulePendingResumeRetryIfNeeded()
             }
@@ -1142,6 +1150,12 @@ extension AppState {
             return
         }
         let screenID = screenManager.identifier(for: screen)
+        // A mode command can arrive between Resume and mouse up. The retry
+        // will apply the latest saved mode once this display is ready.
+        if pendingResumeScreenIDs.contains(screenID),
+           windowResizeService?.needsRealignAfterAbort(forScreenID: screenID, spaceID: spaceID(for: screen)) == true {
+            return
+        }
         windowSwapService?.cancelPendingMove(forScreenID: screenID)
         let screenName = screenManager.displayName(for: screen)
         logger.info("Tiling mode changed to: \(mode.displayName) for screen: \(screenName) (ID: \(screenID))")

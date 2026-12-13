@@ -2408,8 +2408,7 @@ struct PauseEnforcementTests {
         #expect(saved?.slots.count == 2)
         #expect(saved?.slots[1].frame == cleanRight, "Saved slot frame must stay consistent instead of recording half-written intermediate resize geometry")
 
-        // Resume gets .unavailable -> Pause #2 (where one-shot lastAbortedResizeScreenID is now nil,
-        // while desktopsNeedingRealignAfterAbort still holds spaceA) MUST still preserve cleanRight!
+        // A second Pause before Spaces are available must still preserve the original slot frames.
         appState.pauseResumeActionsOverride = AppState.PauseResumeActions(
             syncSpaces: { .unavailable },
             screens: { [AppState.PauseResumeScreenEntry(screenID: screenID, displayID: displayID, visibleFrame: CGRect(x: 0, y: 0, width: 1600, height: 1000), screen: screen)] },

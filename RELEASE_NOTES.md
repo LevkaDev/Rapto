@@ -9,6 +9,7 @@
 - 
 
 ### Fixes
+- If you pause Rapto while dragging a divider, neighboring windows no longer overlap when you resume.
 - The `rapto space` and `rapto move-to-space` commands now report success only after Rapto confirms the desktop change or window move.
 - Floating a window now keeps it on its own display.
 - The layout panel and CLI now use the display with the focused window when your displays share desktops.
