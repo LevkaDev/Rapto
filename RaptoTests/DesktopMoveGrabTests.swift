@@ -59,6 +59,89 @@ struct DesktopMoveGrabTests {
         #expect(SpaceBarController.isProbeShift(from: origin, to: CGPoint(x: 1374, y: 30)))
     }
 
+    @Test func edgeDriftOnPrimaryDisplayIsUndone() {
+        let start = CGRect(x: 6, y: 790, width: 1343, height: 786)
+        let landed = start.offsetBy(dx: 2, dy: -20)
+        let screen = CGRect(x: 0, y: 0, width: 3840, height: 1620)
+        #expect(SpaceBarController.shouldRestoreMovePosition(
+            original: start, dropped: landed, current: landed, screen: screen, mode: .dragSnap
+        ))
+    }
+
+    @Test func edgeDriftOnOffsetDisplayIsUndone() {
+        let start = CGRect(x: 3844, y: 122, width: 3364, height: 1432)
+        let landed = start.offsetBy(dx: 25, dy: 4)
+        let screen = CGRect(x: 3840, y: 118, width: 3440, height: 1440)
+        #expect(SpaceBarController.shouldRestoreMovePosition(
+            original: start, dropped: landed, current: landed, screen: screen, mode: .dragSnap
+        ))
+    }
+
+    @Test func edgeDriftUsesRightAndBottomEdgesOnNegativeDisplays() {
+        let screen = CGRect(x: -1920, y: -1080, width: 1920, height: 1080)
+        let right = CGRect(x: -508, y: -800, width: 500, height: 400)
+        let bottom = CGRect(x: -1400, y: -406, width: 500, height: 400)
+        for (start, landed) in [(right, right.offsetBy(dx: -2, dy: 24)), (bottom, bottom.offsetBy(dx: -23, dy: -2))] {
+            #expect(SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: landed, current: landed, screen: screen, mode: TilingMode.none
+            ))
+        }
+    }
+
+    @Test func edgeCorrectionDoesNotOverrideLayoutOrUnconfirmedDrop() {
+        let start = CGRect(x: 6, y: 790, width: 1343, height: 786)
+        let landed = start.offsetBy(dx: 2, dy: -20)
+        let screen = CGRect(x: 0, y: 0, width: 3840, height: 1620)
+        for mode: TilingMode? in [.manualAssignment, .autoTiling, nil] {
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: landed, current: landed, screen: screen, mode: mode
+            ))
+        }
+        for earlier: CGRect? in [nil, start, landed.offsetBy(dx: 0, dy: 5)] {
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: earlier, current: landed, screen: screen, mode: .dragSnap
+            ))
+        }
+    }
+
+    @Test func changedSizeOrUnrelatedPositionIsLeftAlone() {
+        let screen = CGRect(x: 0, y: 0, width: 3840, height: 1620)
+        let start = CGRect(x: 6, y: 790, width: 1343, height: 786)
+        for landed in [start, start.offsetBy(dx: 0, dy: -100), start.offsetBy(dx: 24, dy: -2),
+                       start.offsetBy(dx: -9, dy: -20), start.insetBy(dx: 3, dy: 0)] {
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: landed, current: landed, screen: screen, mode: .dragSnap
+            ))
+        }
+        let middle = CGRect(x: 1374, y: 34, width: 640, height: 720)
+        let placed = middle.offsetBy(dx: 20, dy: 0)
+        #expect(!SpaceBarController.shouldRestoreMovePosition(
+            original: middle, dropped: placed, current: placed, screen: screen, mode: .dragSnap
+        ))
+    }
+
+    @Test func smallIntentionalMoveAfterDropIsPreserved() {
+        let start = CGRect(x: 6, y: 790, width: 1343, height: 786)
+        let placed = start.offsetBy(dx: 8, dy: 0)
+        let screen = CGRect(x: 0, y: 0, width: 3840, height: 1620)
+        #expect(!SpaceBarController.shouldRestoreMovePosition(
+            original: start, dropped: start, current: placed, screen: screen, mode: .dragSnap
+        ))
+        for mode: TilingMode? in [.manualAssignment, .autoTiling, nil] {
+            #expect(!SpaceBarController.shouldRestoreMovePosition(
+                original: start, dropped: placed, current: placed, screen: screen, mode: mode
+            ))
+        }
+    }
+
+    @Test func smallProbeShiftStillWorksWithoutAnEarlySample() {
+        let start = CGRect(x: 1374, y: 34, width: 640, height: 720)
+        #expect(SpaceBarController.shouldRestoreMovePosition(
+            original: start, dropped: nil, current: start.offsetBy(dx: 5, dy: 5),
+            screen: CGRect(x: 0, y: 0, width: 3840, height: 1620), mode: .dragSnap
+        ))
+    }
+
     @Test func windowInItsPlaceOrPlacedElsewhereIsLeftAlone() {
         let origin = CGPoint(x: 1374, y: 34)
         #expect(!SpaceBarController.isProbeShift(from: origin, to: origin))

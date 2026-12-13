@@ -12,6 +12,7 @@
 - The `rapto space` and `rapto move-to-space` commands now report success only after Rapto confirms the desktop change or window move.
 - Floating a window now keeps it on its own display.
 - The layout panel and CLI now use the display with the focused window when your displays share desktops.
+- Windows near the edge of a display now keep their position when you move them to another desktop.
 - The Desktops Bar now appears on your primary display even when “Displays have separate Spaces” is turned off in Mission Control.
 - When you resize a slot near the edge of a display, neighboring windows now resize with it and stay on the correct display.
 - Windows no longer get stuck at their Focus Mode size when you restore them or drag them to fill a display.

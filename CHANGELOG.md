@@ -17,6 +17,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Wait for the requested desktop or window move before replying to the CLI. Return an error if the action fails, is cancelled, or leaves the wrong desktop active.
 - Center floating windows in their physical display’s visible area and preserve their original return slot.
 - Resolve the focused window’s display for commands on shared desktops and keep the layout panel on its opening display through assignment and editing.
+- Restore the original position after a desktop move leaves an unchanged window slightly displaced along a display edge.
 - Resolve the shared macOS "Main" display to the primary screen for the Desktops Bar and desktop navigation. Keep layouts, window moves and Window Flow tied to each physical screen.
 - Measure the final frame before resizing neighboring windows, retry oversized windows before learning a minimum, and restore every affected slot when a divider cannot move.
 - Retry a stalled resize at the display edge when leaving Focus Mode or snapping a window. A successful snap cancels the previous Focus Mode restore.

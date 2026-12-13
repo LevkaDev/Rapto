@@ -624,6 +624,8 @@ final class SpaceBarController: ObservableObject {
     private var isShowingMenu = false
     /// A window is about to leave this desktop (its key) on a display. The desktop is on screen.
     var onWillMoveWindow: ((CGWindowID, String, String) -> Void)?
+    /// Mode of the destination desktop on the physical display, even after returning home.
+    var moveDestinationMode: ((_ spaceKey: String, _ displayID: String) -> TilingMode?)?
     /// A window has landed on this desktop (its key) on a display.
     var onDidMoveWindow: ((CGWindowID, String, String) -> Void)?
     /// When the desktop id last changed. Focusing during the switch animation does nothing.
@@ -2698,7 +2700,7 @@ final class SpaceBarController: ObservableObject {
         var move = WindowMove(
             token: grab.token,
             window: grab.window, appKey: grab.appKey, axWindow: grab.axWindow,
-            origin: grab.frame.origin, frame: grab.frame, buttonFrame: grab.buttonFrame,
+            frame: grab.frame, screenBounds: grab.screenBounds, buttonFrame: grab.buttonFrame,
             targetID: grab.targetID, targetKey: grab.targetKey, displayID: grab.displayID,
             home: grab.home, grab: point, cursor: grab.cursor, source: grab.source,
             phaseStarted: Date(), confirmedDrag: grab.confirmedDrag
@@ -2722,8 +2724,8 @@ final class SpaceBarController: ObservableObject {
         let appKey: String
         let axWindow: AXUIElement?
         /// Where the window was before it was grabbed
-        let origin: CGPoint
         let frame: CGRect
+        let screenBounds: CGRect?
         let buttonFrame: CGRect?
         let targetID: UInt64
         let targetKey: String?
@@ -2839,6 +2841,15 @@ final class SpaceBarController: ObservableObject {
         moveLifecycle.noteHotKeyRestored(for: move.token)
         moveLifecycle.finishActiveMove(move.token)
         isMovingWindow = false
+        // Sample after mouse-up but before the 40 ms return swipe. A window that
+        // changes position again before the final check may have been placed deliberately.
+        var dropFrame: CGRect?
+        if moved {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                guard let self, self.canCheckDrop(move) else { return }
+                dropFrame = self.cgWindowFrame(windowID: window.windowID)
+            }
+        }
         // The release above reaches the watchers a moment later
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, !self.isMovingWindow else { return }
@@ -2882,7 +2893,7 @@ final class SpaceBarController: ObservableObject {
                 self.grabMemory.clearRejections(for: move.appKey)
                 self.pendingTeachRequests.removeValue(forKey: move.appKey)
                 self.persistGrabMemory()
-                self.undoProbeShift(move)
+                self.undoProbeShift(move, dropFrame: dropFrame)
                 if let targetKey = move.targetKey {
                     self.onDidMoveWindow?(window.windowID, targetKey, move.displayID)
                 }
@@ -2910,25 +2921,63 @@ final class SpaceBarController: ObservableObject {
         }
     }
 
-    /// A window that follows the mouse with a delay can arrive a few points off, by the length
-    /// of the probe drag. It is put where it was; a window that is anywhere else was placed
-    /// there on purpose and is left alone.
-    private func undoProbeShift(_ move: WindowMove) {
-        let axWin = move.axWindow ?? quickAXWindow(pid: move.window.pid, windowID: move.window.windowID, timeout: 0.1)
-        guard let now = cgWindowOrigin(windowID: move.window.windowID) ?? axWin.flatMap({ frame(of: $0)?.origin }),
-              SpaceBarController.isProbeShift(from: move.origin, to: now),
-              let axWin else { return }
-        logger.notice("Move: putting the window back from \(String(describing: now), privacy: .public) to \(String(describing: move.origin), privacy: .public)")
+    private func canCheckDrop(_ move: WindowMove) -> Bool {
+        guard !isPaused, moveLifecycle.isPauseEpochCurrent(move.token) else { return false }
+        // A second synthetic drag of a different window can overlap the first drop.
+        if isMovingWindow { return Self.movingWindowID != move.window.windowID }
+        return NSEvent.pressedMouseButtons & 1 == 0
+    }
+
+    private func undoProbeShift(_ move: WindowMove, dropFrame: CGRect?) {
+        guard canCheckDrop(move),
+              let axWin = move.axWindow ?? quickAXWindow(pid: move.window.pid, windowID: move.window.windowID, timeout: 0.1),
+              let now = cgWindowFrame(windowID: move.window.windowID) ?? frame(of: axWin) else { return }
+        let bounds = screen(forDisplayID: move.displayID).map { axRect(of: $0.frame) }
+        guard let bounds, bounds == move.screenBounds else { return }
+        let mode = move.targetKey.flatMap { moveDestinationMode?($0, move.displayID) }
+        guard Self.shouldRestoreMovePosition(
+            original: move.frame, dropped: dropFrame, current: now, screen: bounds, mode: mode
+        ) else { return }
+        let origin = move.frame.origin
+        logger.notice("Move: putting the window back from \(String(describing: now.origin), privacy: .public) to \(String(describing: origin), privacy: .public)")
         _ = WindowFrameWriter.withoutAnimations(pid: move.window.pid, timeout: 0.1) {
-            WindowFrameWriter.setPosition(move.origin, of: axWin)
+            WindowFrameWriter.setPosition(origin, of: axWin)
         }
     }
+
+    nonisolated static func shouldRestoreMovePosition(
+        original: CGRect, dropped: CGRect?, current: CGRect, screen: CGRect, mode: TilingMode?
+    ) -> Bool {
+        // Manual and Auto Tiling own the position on the destination desktop.
+        guard let mode, mode == .dragSnap || mode == .none,
+              current.origin != original.origin, current.size == original.size,
+              screen.contains(original), screen.contains(current) else { return false }
+        if let dropped, dropped != current { return false }
+        if isProbeShift(from: original.origin, to: current.origin) { return true }
+
+        // Near an edge, dragging out and back can leave up to two probe lengths
+        // of drift. Require a matching early sample for this wider correction.
+        guard dropped != nil else { return false }
+        let dx = abs(current.minX - original.minX)
+        let dy = abs(current.minY - original.minY)
+        let limit = 2 * probeTolerance
+        guard dx <= limit, dy <= limit else { return false }
+
+        // Both frames must hug the same edge. Compare display-relative coordinates
+        // so the rule works on displays above or to the left of the primary one too.
+        return (max(original.minX, current.minX) - screen.minX <= probeTolerance)
+            || (screen.maxX - min(original.maxX, current.maxX) <= probeTolerance)
+            || (max(original.minY, current.minY) - screen.minY <= probeTolerance)
+            || (screen.maxY - min(original.maxY, current.maxY) <= probeTolerance)
+    }
+
+    private nonisolated static let probeTolerance: CGFloat = 18
 
     /// Whether a window ended up off its place by no more than a probe drag and a little.
     nonisolated static func isProbeShift(from origin: CGPoint, to now: CGPoint) -> Bool {
         let dx = abs(now.x - origin.x)
         let dy = abs(now.y - origin.y)
-        return (dx > 0 || dy > 0) && dx <= 18 && dy <= 18
+        return (dx > 0 || dy > 0) && dx <= probeTolerance && dy <= probeTolerance
     }
 
     private func postMouse(_ type: CGEventType, at point: CGPoint, source: CGEventSource?) {
