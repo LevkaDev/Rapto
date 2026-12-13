@@ -185,6 +185,8 @@ class DragSnapService: ObservableObject {
     /// deterministically and opposite directions are exact inverses even though raising only moves a window to z-index 0.
     private var groupCycleOrders: [String: [CGWindowID]] = [:]
     var spaceIDForScreen: ((String) -> String?)?
+    /// A successful snap takes over the original size from Focus Mode.
+    var onDidSnapWindow: ((CGWindowID) -> CGSize?)?
     private var pendingGroupCycles: [String: (fromWindowID: CGWindowID, toWindowID: CGWindowID, date: Date)] = [:]
     nonisolated static let pendingCycleLifetime: TimeInterval = 0.35
     
@@ -1250,8 +1252,9 @@ class DragSnapService: ObservableObject {
             return
         }
         
-        let sizeBefore = sizeBeforeSnap ?? pressedWindow?.frame.size ?? window.frame.size
         guard accessibilityService.setWindowFrame(axWindow: axWindow, frame: cgFrame, windowID: window.windowID) else { return }
+        let beforeFocus = onDidSnapWindow?(window.windowID)
+        let sizeBefore = sizeBeforeSnap ?? beforeFocus ?? pressedWindow?.frame.size ?? window.frame.size
         
         let actualFrame = frame(of: axWindow) ?? cgFrame
         let snapped = SnappedWindow(
@@ -1288,11 +1291,12 @@ class DragSnapService: ObservableObject {
             return false
         }
 
-        let sizeBefore = snappedWindows[window.windowID]?.sizeBefore ?? window.frame.size
         guard accessibilityService.setWindowFrame(axWindow: axWindow, frame: cgFrame, windowID: window.windowID) else {
             logger.warning("Failed to snap window programmatically: AX frame update failed")
             return false
         }
+        let beforeFocus = onDidSnapWindow?(window.windowID)
+        let sizeBefore = snappedWindows[window.windowID]?.sizeBefore ?? beforeFocus ?? window.frame.size
 
         let actualFrame = frame(of: axWindow) ?? cgFrame
         let snapped = SnappedWindow(

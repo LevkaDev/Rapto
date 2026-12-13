@@ -18,6 +18,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Resolve the focused window’s display for commands on shared desktops and keep the layout panel on its opening display through assignment and editing.
 - Resolve the shared macOS "Main" display to the primary screen for the Desktops Bar and desktop navigation. Keep layouts, window moves and Window Flow tied to each physical screen.
 - Measure the final frame before resizing neighboring windows, retry oversized windows before learning a minimum, and restore every affected slot when a divider cannot move.
+- Retry a stalled resize at the display edge when leaving Focus Mode or snapping a window. A successful snap cancels the previous Focus Mode restore.
 - Restore Manual and Auto Tiling groups in saved window order on desktop return. Keep indicator icons and Drag to Snap cycling order stable per desktop.
 - Use the same animation-aware move and resize order across window placement paths. Verify slot changes by window ID, retry misplaced drops, and restore both slots after a partial swap without reordering groups.
 - Cancel stale Auto Tiling redistributions and retries per display on desktop changes. Keep saved slot proportions when returning before a desktop switch finishes.
