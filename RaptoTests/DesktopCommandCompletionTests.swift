@@ -1,0 +1,252 @@
+import AppKit
+import Testing
+@testable import Rapto
+
+@MainActor
+struct DesktopCommandCompletionTests {
+    @MainActor private final class Fixture {
+        let state = AppState(startServices: false)
+        var bar: SpaceBarController { state.spaceBarController }
+        let displayID: String
+        let window = SpaceBarWindowRef(windowID: 601, pid: 960, title: "", ownerName: "Example")
+        var requests: [UInt64] = []
+        var current = 1 { didSet { updateDisplay() } }
+        var source = 1
+
+        init() {
+            displayID = state.screenManager.displayIdentifier(for: state.screenManager.activeScreen())
+            updateDisplay()
+            bar.snapshotProvider = { [unowned self] in
+                let glyph = SpaceBarGlyph(pid: window.pid, appName: window.ownerName, icon: NSImage(), windows: [window])
+                let spaces = (1...3).map { n in
+                    SpaceBarSpace(id: UInt64(100 + n), key: "space-\(n)", number: n,
+                                  isCurrent: n == current, isFullScreen: false, glyphs: n == source ? [glyph] : [])
+                }
+                return [SpaceBarDisplay(id: displayID, spaces: spaces)]
+            }
+            bar.frontmostPIDProvider = { [window] in window.pid }
+            bar.focusedWindowIDProvider = { [window] _ in window.windowID }
+            bar.accessibilityTrustedProvider = { true }
+            bar.isOnAllDesktopsProvider = { _ in false }
+            bar.liveWindowResolver = { window, _, _, _ in window }
+            bar.switchInitiator = { [weak self] id, _ in self?.requests.append(id) }
+            bar.windowSpaceIDsProvider = { [weak self] _ in
+                guard let self else { return [] }
+                return [UInt64(100 + source)]
+            }
+            bar.moveInitiator = { [weak self] _, id, _, _, finish in
+                self?.requests.append(id)
+                DispatchQueue.main.async { finish(false) }
+            }
+        }
+
+        func updateDisplay() {
+            let mapping = SpaceDisplayMapping(displayIDs: [displayID, "Other"], screensHaveSeparateSpaces: false)
+            let raw: [String: Any] = [
+                "Display Identifier": "Main", "Current Space": ["id64": 100 + current],
+                "Spaces": (1...3).map { ["id64": 100 + $0, "type": 0, "uuid": "space-\($0)"] as [String: Any] }
+            ]
+            bar.managedDisplaysOverride = (mapping, [raw])
+        }
+
+        func run(_ args: String...) async -> RaptoControlResponse {
+            await RaptoCommandExecutor.handleCLI(arguments: args, appState: state)
+        }
+    }
+
+    @Test
+    func switchWaitsForTheRequestedDesktop() async {
+        let f = Fixture()
+        f.bar.switchInitiator = { [weak f] id, _ in
+            f?.requests.append(id)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { f?.current = 2 }
+        }
+        let reply = await f.run("space", "next")
+        #expect(f.current == 2)
+        #expect(f.requests == [102])
+        #expect(reply == .success("Switched to Desktop 2\n"))
+    }
+
+    @Test
+    func switchInterruptedByPauseFails() async {
+        let f = Fixture()
+        f.bar.switchInitiator = { [weak f] _, _ in
+            DispatchQueue.main.async { f?.bar.setPaused(true) }
+        }
+        let reply = await f.run("desktop", "2")
+        #expect(!reply.ok && reply.exitCode == 1 && reply.stdout.isEmpty)
+    }
+
+    @Test
+    func moveInterruptedByPauseFails() async {
+        let f = Fixture()
+        f.bar.moveInitiator = { [weak f] _, _, _, _, _ in
+            DispatchQueue.main.async { f?.bar.setPaused(true) }
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!reply.ok && reply.exitCode == 1 && reply.stdout.isEmpty)
+    }
+
+    @Test
+    func losingTheChosenWindowDoesNotMoveItsSibling() async {
+        let f = Fixture()
+        f.bar.liveWindowResolver = { _, pid, _, _ in
+            SpaceBarWindowRef(windowID: 602, pid: pid, title: "", ownerName: "Example")
+        }
+        let reply = await f.run("move-to-desktop", "2", "--window", "601")
+        #expect(!reply.ok && reply.exitCode == 1)
+        #expect(f.requests.isEmpty)
+    }
+    @Test
+    func bothDroppedSwipesFailInBundledCLI() async throws {
+        let f = Fixture()
+        let path = "/tmp/rapto-space-\(UUID().uuidString).sock"
+        let server = RaptoControlServer(socketPath: path) { request in
+            await RaptoCommandExecutor.handleCLI(arguments: request.argv, appState: f.state)
+        }
+        try #require(server.start())
+        defer { server.stop() }
+        let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/rapto")
+        let result = try await Task.detached {
+            let process = Process()
+            process.executableURL = binary
+            process.arguments = ["space", "2"]
+            process.environment = ["RAPTO_SOCKET": path, "LLVM_PROFILE_FILE": "/dev/null"]
+            process.currentDirectoryURL = FileManager.default.temporaryDirectory
+            let output = Pipe()
+            let error = Pipe()
+            process.standardOutput = output
+            process.standardError = error
+            try process.run()
+            process.waitUntilExit()
+            return (process.terminationStatus, output.fileHandleForReading.readDataToEndOfFile(),
+                    String(decoding: error.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+        }.value
+        #expect(result.0 == 1 && result.1.isEmpty)
+        #expect(result.2.contains("desktop switch timed out"))
+        #expect(f.requests == [102, 102])
+    }
+
+    @Test
+    func movesWaitForWindowAndFinalDesktop() async {
+        let f = Fixture()
+        f.current = 3
+        f.bar.switchInitiator = { [weak f] id, _ in
+            f?.requests.append(id)
+            f?.current = Int(id) - 100
+        }
+        f.bar.moveInitiator = { [weak f] window, target, _, _, finish in
+            #expect(window.windowID == 601)
+            f?.requests.append(target)
+            DispatchQueue.main.async {
+                f?.current = Int(target) - 100
+                f?.source = Int(target) - 100
+                finish(true)
+            }
+        }
+        let stay = await f.run("move-to-desktop", "2", "--window", "601", "--stay")
+        #expect(stay == .success("Moved Example to Desktop 2\n"))
+        #expect(f.current == 3 && f.source == 2)
+        #expect(f.requests == [101, 102, 103])
+        f.current = 2
+        let follow = await f.run("move-to-space", "prev", "--follow")
+        #expect(follow == .success("Moved Example to Desktop 1\n"))
+        #expect(f.current == 1 && f.source == 1)
+    }
+
+    @Test
+    func refusedDragAndUnconfirmedMovesFail() async {
+        let f = Fixture()
+        let refused = await f.run("move-to-space", "2", "--follow")
+        #expect(!refused.ok && refused.stdout.isEmpty)
+        f.bar.moveInitiator = { _, _, _, _, finish in finish(true) }
+        let unchanged = await f.run("move-to-space", "2", "--follow")
+        #expect(!unchanged.ok && unchanged.stdout.isEmpty)
+        f.bar.windowSpaceIDsProvider = { _ in [101, 102] }
+        let sticky = await f.run("move-to-space", "2", "--follow")
+        #expect(!sticky.ok)
+        f.bar.windowSpaceIDsProvider = { _ in [102] }
+        let notFollowed = await f.run("move-to-space", "2", "--follow")
+        #expect(!notFollowed.ok && notFollowed.stderr.contains("follow"))
+    }
+
+    @Test
+    func failedReturnReportsPartialSuccess() async {
+        let f = Fixture()
+        f.bar.moveInitiator = { [weak f] _, _, _, _, finish in
+            f?.source = 2
+            f?.current = 2
+            f?.bar.accessibilityTrustedProvider = { false }
+            finish(true)
+        }
+        let reply = await f.run("move-to-space", "2", "--stay")
+        #expect(!reply.ok && reply.stderr.contains("return to the original desktop"))
+    }
+
+    @Test
+    func timeoutCancelsOnlyThePendingMoveAndAllowsRetry() async throws {
+        let f = Fixture()
+        f.bar.moveInitiator = { [weak f] _, id, _, _, _ in f?.requests.append(id) }
+        let path = "/tmp/rapto-move-\(UUID().uuidString).sock"
+        let server = RaptoControlServer(socketPath: path, handlerTimeout: 0.3) { request in
+            await RaptoCommandExecutor.handleCLI(arguments: request.argv, appState: f.state)
+        }
+        try #require(server.start())
+        defer { server.stop() }
+        let reply = await Task.detached {
+            RaptoControlClient.send(arguments: ["move-to-space", "2", "--follow"], to: .explicitSocket(path))
+        }.value
+        #expect(!reply.ok && reply.stderr.contains("Timed out"))
+        await Task.yield()
+        f.bar.moveInitiator = { [weak f] _, id, _, _, finish in
+            f?.requests.append(id)
+            f?.current = 2
+            f?.source = 2
+            finish(true)
+        }
+        let retry = await f.run("move-to-space", "2", "--follow")
+        #expect(retry.ok && f.requests == [102, 102])
+    }
+
+    @Test
+    func noOpAndInvalidTargetsDoNotStartGestures() async {
+        let f = Fixture()
+        let same = await f.run("desktop", "1")
+        let sameWindow = await f.run("move-to-space", "1", "--window", "601")
+        let missing = await f.run("space", "8")
+        #expect(same.ok && sameWindow.ok && !missing.ok)
+        #expect(f.requests.isEmpty)
+        #expect(RaptoControlRequest(argv: ["space", "next"]).additionalWait == 0)
+        #expect(RaptoControlRequest(argv: ["move-to-desktop", "2"]).additionalWait >= 10)
+    }
+
+    @Test
+    func followAlreadyPlacedWindowSwitchesWithoutDragging() async {
+        let f = Fixture()
+        f.current = 3
+        f.bar.switchInitiator = { [weak f] id, _ in
+            f?.requests.append(id)
+            f?.current = Int(id) - 100
+        }
+        let stay = await f.run("move-to-space", "1", "--window", "601", "--stay")
+        #expect(stay.ok && f.current == 3 && f.requests.isEmpty)
+        let follow = await f.run("move-to-space", "1", "--window", "601", "--follow")
+        #expect(follow.ok && f.current == 1 && f.requests == [101])
+    }
+
+    @Test
+    func losingWindowOnRemoteDesktopReturnsHomeWithoutMovingItsSibling() async {
+        let f = Fixture()
+        f.current = 3
+        f.bar.switchInitiator = { [weak f] id, _ in
+            f?.requests.append(id)
+            f?.current = Int(id) - 100
+        }
+        f.bar.liveWindowResolver = { [weak f] preferred, pid, _, _ in
+            guard f?.current == 1 else { return preferred }
+            return SpaceBarWindowRef(windowID: 602, pid: pid, title: "", ownerName: "Example")
+        }
+        let result = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!result.ok && f.current == 3 && f.requests == [101, 103])
+    }
+}

@@ -14,7 +14,7 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
     typealias Handler = @MainActor @Sendable (RaptoControlRequest) async -> RaptoControlResponse
 
     let socketPath: String
-    let handlerTimeout: TimeInterval
+    let handlerTimeout: TimeInterval?
 
     private let queue = DispatchQueue(label: "app.rapto.control-server")
     private let handler: Handler
@@ -29,11 +29,11 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
 
     init(
         socketPath: String = RaptoControlPaths.socketPath(),
-        handlerTimeout: TimeInterval = RaptoControlServer.defaultHandlerTimeoutSeconds,
+        handlerTimeout: TimeInterval? = nil,
         handler: @escaping Handler
     ) {
         self.socketPath = socketPath
-        self.handlerTimeout = max(0.05, handlerTimeout)
+        self.handlerTimeout = handlerTimeout.map { max(0.05, $0) }
         self.handler = handler
     }
 
@@ -149,7 +149,7 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
         }
     }
 
-    private static func serveClient(fd: Int32, handler: @escaping Handler, handlerTimeout: TimeInterval) {
+    private static func serveClient(fd: Int32, handler: @escaping Handler, handlerTimeout: TimeInterval?) {
         guard let requestData = readLine(from: fd) else {
             send(response: .failure("Empty or invalid request."), to: fd)
             close(fd)
@@ -190,16 +190,19 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
 
         let semaphore = DispatchSemaphore(value: 0)
         let replySlot = ReplySlot()
-        Task { @MainActor in
+        let task = Task { @MainActor in
+            guard !Task.isCancelled else { return }
             replySlot.store(await handler(request))
             semaphore.signal()
         }
 
+        let handlerTimeout = handlerTimeout ?? (defaultHandlerTimeoutSeconds + request.additionalWait)
         let waitResult = semaphore.wait(timeout: .now() + handlerTimeout)
         let response: RaptoControlResponse
         if let reply = replySlot.takeOrMarkTimedOut() {
             response = reply
         } else if waitResult == .timedOut {
+            task.cancel()
             response = .failure("Timed out waiting for Rapto to finish the command.")
         } else {
             response = .failure("Internal error.")

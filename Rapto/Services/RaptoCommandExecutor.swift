@@ -37,11 +37,16 @@ enum RaptoCommandExecutor {
         case .failure(let error):
             return .failure(error.message, exitCode: error.exitCode)
         case .success(let command):
-            var windows: [WindowSwitcherEntry]?
-            if case .listWindows = command {
-                windows = await Scripting.listWindows(in: appState)
+            switch command {
+            case .switchSpace, .moveWindowToSpace:
+                let reply = DesktopCommandReply()
+                return await reply.run { execute(command, appState: appState, desktopReply: reply) }
+            case .listWindows:
+                let windows = await Scripting.listWindows(in: appState)
+                return execute(command, appState: appState, windows: windows)
+            default:
+                return execute(command, appState: appState)
             }
-            return execute(command, appState: appState, windows: windows)
         }
     }
 
@@ -61,7 +66,8 @@ enum RaptoCommandExecutor {
     nonisolated static let pausedErrorMessage = "Rapto is paused. Resume Rapto before running this command."
 
     static func execute(
-        _ command: RaptoCommand, appState: AppState, windows: [WindowSwitcherEntry]? = nil
+        _ command: RaptoCommand, appState: AppState, windows: [WindowSwitcherEntry]? = nil,
+        desktopReply: DesktopCommandReply? = nil
     ) -> RaptoControlResponse {
         if appState.isPaused && !command.isAllowedWhilePaused {
             return .failure(pausedErrorMessage)
@@ -150,7 +156,9 @@ enum RaptoCommandExecutor {
         case .switchSpace(let target):
             let screen = appState.screenForAction()
             let displayID = appState.screenManager.displayIdentifier(for: screen)
-            switch appState.spaceBarController.switchDesktopResult(to: target.spaceBarTarget, onDisplayID: displayID) {
+            switch appState.spaceBarController.switchDesktopResult(
+                to: target.spaceBarTarget, onDisplayID: displayID, reply: desktopReply
+            ) {
             case .success(let message):
                 return .success("\(message)\n")
             case .failure(let error):
@@ -164,12 +172,12 @@ enum RaptoCommandExecutor {
                     matchingApp: app,
                     windowID: windowID.map { CGWindowID($0) },
                     to: target.spaceBarTarget,
-                    followOverride: follow
+                    followOverride: follow, reply: desktopReply
                 )
             } else {
                 moveResult = appState.spaceBarController.moveFrontWindowResult(
                     to: target.spaceBarTarget,
-                    followOverride: follow
+                    followOverride: follow, reply: desktopReply
                 )
             }
             switch moveResult {

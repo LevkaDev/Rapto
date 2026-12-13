@@ -629,6 +629,7 @@ final class SpaceBarController: ObservableObject {
     /// When the desktop id last changed. Focusing during the switch animation does nothing.
     private var spaceBecameCurrent: [String: (id: UInt64, at: Date)] = [:]
     private var isMovingWindow = false
+    private var pendingCommandMove: DesktopMoveConfirmation?
 
     /// Optional test seams for deterministic CLI / URL desktop action testing without live CG/AX calls.
     var managedDisplaysOverride: (mapping: SpaceDisplayMapping, displays: [[String: Any]])?
@@ -638,7 +639,8 @@ final class SpaceBarController: ObservableObject {
     var frontmostPIDProvider: (() -> pid_t?)?
     var focusedWindowIDProvider: ((pid_t) -> CGWindowID?)?
     var liveWindowResolver: ((SpaceBarWindowRef?, pid_t, UInt64, String) -> SpaceBarWindowRef?)?
-    var moveInitiator: ((SpaceBarWindowRef, UInt64, String, UInt64?) -> Void)?
+    var moveInitiator: ((SpaceBarWindowRef, UInt64, String, UInt64?, @escaping (Bool) -> Void) -> Void)?
+    var windowSpaceIDsProvider: ((CGWindowID) -> [UInt64])?
     var switchInitiator: ((UInt64, String) -> Void)?
     var focusInitiator: ((SpaceBarWindowRef, UInt64, String) -> Void)?
 
@@ -847,6 +849,9 @@ final class SpaceBarController: ObservableObject {
         if paused {
             endGlyphDrag()
             abortActiveMove()
+            if let move = pendingCommandMove {
+                finishCommandMove(move, .failure("Desktop move cancelled because Rapto was paused."))
+            }
             clearPendingAction(notify: .cancelled)
             let cancelled = navigationTracker.cancelAll()
             if cancelled.shouldCloseMissionControl {
@@ -897,7 +902,8 @@ final class SpaceBarController: ObservableObject {
     /// error when paused, missing Accessibility permission, or targeting a nonexistent desktop.
     func switchDesktopResult(
         to target: SpaceBarMoveTarget,
-        onDisplayID displayID: String
+        onDisplayID displayID: String,
+        reply: DesktopCommandReply? = nil
     ) -> Result<String, RaptoCommandError> {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
@@ -927,12 +933,29 @@ final class SpaceBarController: ObservableObject {
             askForSwitchPermissionIfNeeded()
             return .failure(RaptoCommandError("Cannot switch desktops: Accessibility permission is turned off.", exitCode: 1))
         }
-        if let switchInitiator {
+        if let reply {
+            guard !isMovingWindow, pendingCommandMove == nil else {
+                return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
+            }
+            onUserUsedDesktopsBar?()
+            let handle = allocateNavigationHandle()
+            reply.waitForResult { [weak self] in self?.cancelDesktopNavigation(handle) }
+            perform(on: destination.id, displayID: display.id, handle: handle) { outcome in
+                switch outcome {
+                case .completed:
+                    reply.finish(.success("Switched to Desktop \(destination.number)\n"))
+                case .failed(let reason):
+                    reply.finish(.failure("Could not switch to Desktop \(destination.number): \(reason)."))
+                case .cancelled:
+                    reply.finish(.failure("Switch to Desktop \(destination.number) cancelled."))
+                }
+            }
+        } else if let switchInitiator {
             switchInitiator(destination.id, display.id)
         } else {
             switchTo(spaceID: destination.id, displayID: display.id)
         }
-        return .success("Switched to Desktop \(destination.number)")
+        return .success("Switching to Desktop \(destination.number)")
     }
 
     /// Toggles Window Flow for the display owning this bar.
@@ -995,7 +1018,7 @@ final class SpaceBarController: ObservableObject {
             finish(.completed(spaceKey: spaceKey(forDesktopID: spaceID, on: displayID)))
             return
         }
-        guard AXIsProcessTrusted() else {
+        guard isAccessibilityTrusted() else {
             askForSwitchPermissionIfNeeded()
             finish(.failed(reason: "accessibility permission required"))
             return
@@ -1088,7 +1111,8 @@ final class SpaceBarController: ObservableObject {
 
     func moveFrontWindowResult(
         to target: SpaceBarMoveTarget,
-        followOverride: Bool?
+        followOverride: Bool?,
+        reply: DesktopCommandReply? = nil
     ) -> Result<String, RaptoCommandError> {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
@@ -1143,7 +1167,7 @@ final class SpaceBarController: ObservableObject {
             to: destination.id,
             displayID: found.display.id,
             follow: followOverride ?? movesFollowWindow,
-            spaces: found.display.spaces
+            spaces: found.display.spaces, reply: reply
         )
     }
 
@@ -1153,7 +1177,8 @@ final class SpaceBarController: ObservableObject {
         matchingApp appQuery: String?,
         windowID: CGWindowID?,
         to target: SpaceBarMoveTarget,
-        followOverride: Bool?
+        followOverride: Bool?,
+        reply: DesktopCommandReply? = nil
     ) -> Result<String, RaptoCommandError> {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
@@ -1253,7 +1278,7 @@ final class SpaceBarController: ObservableObject {
             to: destination.id,
             displayID: found.display.id,
             follow: followOverride ?? movesFollowWindow,
-            spaces: found.display.spaces
+            spaces: found.display.spaces, reply: reply
         )
     }
 
@@ -1320,15 +1345,16 @@ final class SpaceBarController: ObservableObject {
     @discardableResult
     private func move(
         _ glyph: SpaceBarGlyph, from sourceID: UInt64, to targetID: UInt64, displayID: String, follow: Bool,
-        spaces: [SpaceBarSpace]
+        spaces: [SpaceBarSpace], reply: DesktopCommandReply? = nil
     ) -> Result<String, RaptoCommandError> {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
         }
-        guard !isMovingWindow else {
+        guard !isMovingWindow, pendingCommandMove == nil else {
             return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
         }
-        guard let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID) else {
+        guard let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID),
+              reply == nil || window.windowID == glyph.windows.first?.windowID else {
             return .failure(RaptoCommandError("\(glyph.appName) is no longer open on that desktop.", exitCode: 1))
         }
         // A window assigned to All Desktops in the Dock is on every desktop already and cannot be moved to one
@@ -1336,7 +1362,10 @@ final class SpaceBarController: ObservableObject {
             return .failure(RaptoCommandError("\(glyph.appName) is assigned to All Desktops and cannot be moved to a single desktop.", exitCode: 1))
         }
         let targetDesktopNumber = spaces.first { $0.id == targetID }?.number
-        if sourceID == targetID {
+        let current = spaces.first(where: \.isCurrent)?.id
+            ?? desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
+        // --follow still has work to do if the window is already on a hidden destination.
+        if sourceID == targetID, reply == nil || !follow || current == targetID {
             let label = targetDesktopNumber.map { "Desktop \($0)" } ?? "that desktop"
             return .success("\(glyph.appName) is already on \(label)")
         }
@@ -1346,35 +1375,143 @@ final class SpaceBarController: ObservableObject {
             return .failure(RaptoCommandError("Cannot move windows between desktops: Accessibility permission is turned off.", exitCode: 1))
         }
         logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) from \(sourceID) to \(targetID), follow \(follow)")
-        let current = spaces.first(where: \.isCurrent)?.id
-            ?? desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
         let home = follow ? targetID : current
         let destinationLabel = targetDesktopNumber.map { "Desktop \($0)" } ?? "the requested desktop"
-        if let moveInitiator {
-            moveInitiator(window, targetID, displayID, home)
-            return .success("Moving \(glyph.appName) to \(destinationLabel)")
+        if let reply {
+            guard let home else {
+                return .failure(RaptoCommandError("Cannot determine the desktop to return to.", exitCode: 1))
+            }
+            let command = DesktopMoveConfirmation(
+                reply: reply, handle: allocateNavigationHandle(), window: window, displayID: displayID,
+                target: targetID, home: home, destination: destinationLabel
+            )
+            if !follow, current != sourceID { command.remoteSource = sourceID }
+            pendingCommandMove = command
+            reply.waitForResult { [weak self, weak command] in
+                guard let self, let command, self.pendingCommandMove === command else { return }
+                self.pendingCommandMove = nil
+                self.cancelDesktopNavigation(command.handle)
+                if let token = command.token, self.moveLifecycle.isActiveMove(token) {
+                    self.abortActiveMove()
+                }
+            }
         }
+        let command = pendingCommandMove
         let keys = (
             source: spaces.first { $0.id == sourceID }?.key,
             target: spaces.first { $0.id == targetID }?.key
         )
-        if current == sourceID, self.window(window.windowID, isOn: sourceID) {
+        if let moveInitiator, reply == nil {
+            moveInitiator(window, targetID, displayID, home) { _ in }
+            return .success("Moving \(glyph.appName) to \(destinationLabel)")
+        }
+        if current == sourceID, moveInitiator != nil || self.window(window.windowID, isOn: sourceID) {
             clearPendingAction(notify: .cancelled)
             beginMove(window, to: targetID, displayID: displayID, home: home, keys: keys)
             return .success("Moving \(glyph.appName) to \(destinationLabel)")
         }
         // Pull an App-Napped app on the background desktop awake while macOS runs the desktop switch
-        preWakeApp(pid: window.pid)
-        whenOnScreen(sourceID, displayID: displayID) { [weak self] in
+        if moveInitiator == nil, sourceID != targetID { preWakeApp(pid: window.pid) }
+        whenOnScreen(sourceID, displayID: displayID, handle: command?.handle, onAbort: { [weak self] outcome in
+            guard let command else { return }
+            if outcome == .cancelled {
+                self?.finishCommandMove(command, .failure("Desktop move cancelled."))
+            } else {
+                self?.failBeforeCarry(command, "Could not reach the window on its desktop.")
+            }
+        }) { [weak self] in
             guard let self else { return false }
+            command?.sourceGeneration = self.navigationTracker.switchGeneration
             guard let live = self.resolveLiveWindow(window, pid: glyph.pid, on: sourceID, displayID: displayID) else {
                 logger.notice("Move: window \(window.windowID) is not on desktop \(sourceID) yet")
                 return false
+            }
+            if let command {
+                // Relinquish this navigation before a possible immediate return to the original desktop.
+                self.clearPendingAction(notify: nil)
+                guard live.windowID == window.windowID else {
+                    self.failBeforeCarry(command, "The requested window is no longer on its desktop.")
+                    return true
+                }
+                if sourceID == targetID {
+                    let ids = self.windowSpaceIDsProvider?(live.windowID) ?? self.windowSpaceIDs(live.windowID)
+                    self.finishCommandMove(command, Set(ids) == [targetID]
+                        ? .success("\(glyph.appName) is already on \(destinationLabel)\n")
+                        : .failure("Could not confirm the window on \(destinationLabel)."))
+                    return true
+                }
             }
             self.beginMove(live, to: targetID, displayID: displayID, home: home, keys: keys)
             return true
         }
         return .success("Moving \(glyph.appName) to \(destinationLabel)")
+    }
+
+    private func finishCommandMove(_ command: DesktopMoveConfirmation, _ response: RaptoControlResponse) {
+        guard pendingCommandMove === command else { return }
+        pendingCommandMove = nil
+        command.reply.finish(response)
+    }
+
+    private func failCommandMove(_ token: SpaceBarMoveLifecycle.MoveToken, _ reason: String) {
+        guard let command = pendingCommandMove, command.token == token else { return }
+        failBeforeCarry(command, reason)
+    }
+
+    private func failBeforeCarry(_ command: DesktopMoveConfirmation, _ reason: String) {
+        guard pendingCommandMove === command else { return }
+        // A remote --stay can fail before mouse-down, without ever reaching release().
+        // Leave any newer user navigation alone.
+        guard let source = command.remoteSource, !isPaused, pendingAction == nil,
+              command.sourceGeneration == navigationTracker.switchGeneration,
+              spaceIsCurrent(source, on: command.displayID) else {
+            finishCommandMove(command, .failure(reason))
+            return
+        }
+        perform(on: command.home, displayID: command.displayID, handle: command.handle) { [weak self] outcome in
+            var error = reason
+            if case .failed = outcome { error += " Could not return to the original desktop." }
+            self?.finishCommandMove(command, .failure(error))
+        }
+    }
+
+    private func confirmCommandMove(_ command: DesktopMoveConfirmation) {
+        guard pendingCommandMove === command, let landed = command.landed, let returned = command.returnedHome else { return }
+        guard landed else {
+            finishCommandMove(command, .failure("Could not confirm the window move to \(command.destination)."))
+            return
+        }
+        // A window can disappear, become sticky or go back to its source during --stay.
+        let id = command.window.windowID
+        let spaces = windowSpaceIDsProvider?(id) ?? windowSpaceIDs(id)
+        guard Set(spaces) == [command.target] else {
+            finishCommandMove(command, .failure("Could not confirm window \(id) on \(command.destination)."))
+            return
+        }
+        guard returned, currentDesktopID(on: command.displayID) == command.home else {
+            let action = command.home == command.target ? "follow it" : "return to the original desktop"
+            finishCommandMove(command, .failure("Moved the window to \(command.destination), but could not \(action)."))
+            return
+        }
+        finishCommandMove(command, .success("Moved \(command.window.ownerName) to \(command.destination)\n"))
+    }
+
+    private func recordCommandLanding(_ command: DesktopMoveConfirmation, moved: Bool) {
+        guard pendingCommandMove === command else { return }
+        command.landed = moved
+        confirmCommandMove(command)
+    }
+
+    private func returnAfterCommandMove(_ command: DesktopMoveConfirmation) {
+        guard pendingCommandMove === command else { return }
+        perform(on: command.home, displayID: command.displayID, handle: command.handle) { [weak self] outcome in
+            if case .completed = outcome {
+                command.returnedHome = true
+            } else {
+                command.returnedHome = false
+            }
+            self?.confirmCommandMove(command)
+        }
     }
 
     private let hint = SpaceBarHint()
@@ -1941,13 +2078,26 @@ final class SpaceBarController: ObservableObject {
         keys: (source: String?, target: String?)
     ) {
         guard !isPaused else { return }
+        let command = pendingCommandMove
+        if let moveInitiator, let command {
+            moveInitiator(window, targetID, displayID, home) { [weak self] moved in
+                guard let self, self.pendingCommandMove === command else { return }
+                if command.home != command.target {
+                    self.returnAfterCommandMove(command)
+                }
+                self.recordCommandLanding(command, moved: moved)
+            }
+            return
+        }
         guard !AppResponsiveness.shared.notRespondingPIDs.contains(window.pid) else {
+            if let command { failBeforeCarry(command, "The application is not responding.") }
             logger.notice("Move: skipping \(window.ownerName, privacy: .public) window \(window.windowID) (app confirmed not responding)")
             NSSound.beep()
             return
         }
         cancelBackgroundAXWakeProbe()
         let token = moveLifecycle.beginMove()
+        command?.token = token
         let cgFrame = cgWindowFrame(windowID: window.windowID)
         // Mark the move active BEFORE waking/focusing the target window so WindowHighlightService,
         // SettingsWindowDetector, WindowUsageTracker and drag watchers stand down and never block
@@ -1968,6 +2118,7 @@ final class SpaceBarController: ObservableObject {
             logger.notice("Move: no accessibility or Core Graphics window for \(window.windowID)")
             moveLifecycle.finishActiveMove(token)
             endDrivingMouse()
+            failCommandMove(token, "Could not read the window frame.")
             NSSound.beep()
             return
         }
@@ -1999,7 +2150,7 @@ final class SpaceBarController: ObservableObject {
 
     private func abortActiveMove() {
         guard let cleanup = moveLifecycle.abortAllForPause() else { return }
-        logger.notice("Move: aborting in-flight desktop move due to Pause")
+        logger.notice("Move: aborting in-flight desktop move")
         if let safePoint = cleanup.safeDragBeforeReleasePoint {
             postMouse(.leftMouseDragged, at: safePoint, source: cleanup.mouseSource)
             postMouse(.leftMouseUp, at: safePoint, source: cleanup.mouseSource)
@@ -2105,6 +2256,7 @@ final class SpaceBarController: ObservableObject {
             logger.notice("Move: no free title bar spot in \(window.ownerName, privacy: .public), frame \(String(describing: liveFrame), privacy: .public)")
             moveLifecycle.finishActiveMove(token)
             endDrivingMouse()
+            failCommandMove(token, "Could not find a safe place to drag the window. Try dragging it manually first.")
             NSSound.beep()
             showTeachGrabPromptIfNeeded(
                 appKey: appKey,
@@ -2250,6 +2402,7 @@ final class SpaceBarController: ObservableObject {
         moveLifecycle.noteCursorRestored(for: grab.token)
         moveLifecycle.finishActiveMove(grab.token)
         endDrivingMouse()
+        failCommandMove(grab.token, "Could not safely drag the window. Try dragging it manually first.")
         NSSound.beep()
     }
 
@@ -2591,7 +2744,7 @@ final class SpaceBarController: ObservableObject {
         moveLifecycle.noteHotKeyRestore(move.restoreHotKey, for: move.token)
         if move.restoreHotKey == nil {
             logger.notice("Move: no desktop shortcut, falling back to the swipe")
-            _ = startSwitch(spaceID: move.targetID, displayID: move.displayID, handle: nil)
+            _ = startSwitch(spaceID: move.targetID, displayID: move.displayID, handle: pendingCommandMove?.handle)
         }
     }
 
@@ -2696,16 +2849,27 @@ final class SpaceBarController: ObservableObject {
 
         // The user moved the window out of the way, so stay where they were.
         // The swipe must come after the mouse-up, or the window rides back.
+        let command = pendingCommandMove.flatMap { $0.token == move.token ? $0 : nil }
+        if let command { cancelDesktopNavigation(command.handle) }
         let releaseNavGen = navigationTracker.switchGeneration
         let returnHome = move.home.flatMap { $0 == move.targetID ? nil : $0 }
         if let returnHome {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-                guard let self,
-                      !self.isPaused,
-                      !self.isMovingWindow,
+                guard let self else { return }
+                guard !self.isPaused, !self.isMovingWindow,
                       self.moveLifecycle.isLatestMove(move.token),
-                      self.navigationTracker.switchGeneration == releaseNavGen else { return }
-                self.startSwitch(spaceID: returnHome, displayID: move.displayID)
+                      self.navigationTracker.switchGeneration == releaseNavGen else {
+                    if let command {
+                        command.returnedHome = false
+                        self.confirmCommandMove(command)
+                    }
+                    return
+                }
+                if let command {
+                    self.returnAfterCommandMove(command)
+                } else {
+                    self.startSwitch(spaceID: returnHome, displayID: move.displayID)
+                }
             }
         }
 
@@ -2741,6 +2905,7 @@ final class SpaceBarController: ObservableObject {
                     displayID: move.displayID
                 )
             }
+            if let command { self.recordCommandLanding(command, moved: done) }
             self.refresh()
         }
     }
@@ -3284,7 +3449,11 @@ final class SpaceBarController: ObservableObject {
         let token = actionToken
         let settleDelay: TimeInterval = fastSettle ? 0.12 : 0.4
         let displayID = desktopOwner(for: displayID)
-        let startedSwitchGeneration: Int? = spaceIsCurrent(spaceID, on: displayID)
+        let alreadyCurrent = spaceIsCurrent(spaceID, on: displayID)
+        // The bar may have been hidden since the last visit to this desktop.
+        // Settle against the current switch, not the timestamp of that earlier visit.
+        if !alreadyCurrent { spaceBecameCurrent[displayID] = nil }
+        let startedSwitchGeneration = alreadyCurrent
             ? nil
             : startSwitch(spaceID: spaceID, displayID: displayID, handle: handle)
         pendingAction = (spaceID, displayID, token, handle, startedSwitchGeneration, false, settleDelay, run, onAbort)
@@ -3403,15 +3572,19 @@ final class SpaceBarController: ObservableObject {
             return
         }
         let before = layout.currentIndex
-        DockSpaceSwipe.post(towardHigherIndex: target > before, count: abs(target - before))
+        if let switchInitiator {
+            switchInitiator(spaceID, displayID)
+        } else {
+            DockSpaceSwipe.post(towardHigherIndex: target > before, count: abs(target - before))
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self, generation == self.navigationTracker.switchGeneration,
-                  let latest = self.desktopLayout(on: displayID), latest.currentIndex != target else { return }
+                  let latest = self.desktopLayout(on: displayID), latest.ids[latest.currentIndex] != spaceID else { return }
             // Right after Mission Control closes the Dock can drop the whole swipe. Send it
             // once more, never in a loop: a Dock that keeps ignoring swipes must be left alone.
             var resent = resentDropped
             if latest.currentIndex == before {
-                guard !resentDropped, !self.isMissionControlOpen else {
+                guard !resentDropped, self.switchInitiator != nil || !self.isMissionControlOpen else {
                     debugLog("SpaceBar", "Switch to desktop \(spaceID): swipe was dropped again, giving up")
                     return
                 }
@@ -3453,7 +3626,7 @@ final class SpaceBarController: ObservableObject {
             clearPendingAction(notify: .cancelled)
             return
         }
-        guard spaceHasSettled(pending.spaceID, on: pending.displayID, minAge: pending.settleDelay) else { return }
+        guard onTargetSpace, spaceHasSettled(pending.spaceID, on: pending.displayID, minAge: pending.settleDelay) else { return }
         guard pending.run() else { return }
         if pendingAction?.token == token {
             if let startedGen = pending.switchGeneration {

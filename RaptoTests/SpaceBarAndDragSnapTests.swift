@@ -136,7 +136,7 @@ struct SpaceBarAndDragSnapTests {
         controller.accessibilityTrustedProvider = { true }
         controller.isOnAllDesktopsProvider = { _ in false }
         controller.liveWindowResolver = { preferred, _, _, _ in preferred }
-        controller.moveInitiator = { window, _, _, _ in
+        controller.moveInitiator = { window, _, _, _, _ in
             movedWindowIDs.append(window.windowID)
         }
 
