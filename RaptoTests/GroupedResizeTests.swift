@@ -15,15 +15,17 @@ struct GroupedResizeTests {
     }
 
     private final class Accessibility: AccessibilityService {
+        var fakeElement: AXUIElement?
+        var measuredFrame: ((WindowInfo) -> CGRect?)?
         var lookups: [(CGWindowID, CGRect)] = []
 
         override func getAXWindow(for window: WindowInfo, overrideFrame: CGRect? = nil,
                                   excludeElements: Set<ObjectIdentifier>? = nil) -> AXUIElement? {
             if let overrideFrame { lookups.append((window.windowID, overrideFrame)) }
-            return nil
+            return fakeElement
         }
 
-        override func getWindowFrame(_ window: WindowInfo) -> CGRect? { nil }
+        override func getWindowFrame(_ window: WindowInfo) -> CGRect? { measuredFrame?(window) }
     }
 
     @MainActor
@@ -38,9 +40,9 @@ struct GroupedResizeTests {
         var edge: CGPoint { CGPoint(x: right.minX - 1, y: right.midY) }
         var result: [Int: CGRect] = [:]
 
-        init(sameApp: Bool = false) {
+        init(sameApp: Bool = false, mover: WindowMover = WindowMover()) {
             layout = WindowLayoutManager(screenManager: screens)
-            service = WindowResizeService(accessibilityService: ax, windowManager: windows, screenManager: screens)
+            service = WindowResizeService(accessibilityService: ax, windowManager: windows, screenManager: screens, mover: mover)
             let screen = screens.activeScreen()
             screenID = screens.identifier(for: screen)
             let area = screens.visibleCGFrame(for: screen).insetBy(dx: 20, dy: 20)
@@ -81,6 +83,141 @@ struct GroupedResizeTests {
             #expect(result[1]?.maxX == x - 8)
             #expect(layout.state(forScreenID: screenID).slots[2].windows.map(\.windowID) == [102, 101])
         }
+    }
+
+    @Test(arguments: [false, true])
+    func finalResizeDoesNotPushTheNeighbourAcrossTheDisplayEdge(measurementAvailable: Bool) {
+        let mover = WindowMover()
+        let pid: pid_t = 91_001
+        let element = AXUIElementCreateApplication(pid)
+        let start = CGRect(x: 1922, y: 34, width: 1914, height: 1582)
+        let target = CGRect(x: 1972, y: 34, width: 1864, height: 1582)
+        let lock = NSLock()
+        var frame = start
+        var crossedEdge = false
+        mover.disableEnhancedHandler = { _ in false }
+        mover.frameHandler = { _ in lock.withLock { measurementAvailable ? frame : nil } }
+        mover.setPositionHandler = { _, point in
+            lock.withLock {
+                frame.origin = point
+                crossedEdge = crossedEdge || frame.maxX > 3840
+            }
+        }
+        mover.setSizeHandler = { _, size in
+            lock.withLock {
+                // AppKit can silently refuse a shrink or clamp growth at the display edge.
+                if frame.maxX <= 3840 { frame.size.width = min(size.width, 3840 - frame.minX) }
+            }
+        }
+        for destination in [target, start] {
+            mover.move(element, windowID: 901, app: pid, to: destination)
+            mover.waitUntilDone()
+            let (crossed, result) = lock.withLock { (crossedEdge, frame) }
+            #expect(!crossed)
+            #expect(result == destination)
+        }
+    }
+
+    @Test
+    func finalResizeMeasuresAfterTheLastLiveWrite() {
+        let mover = WindowMover()
+        let pid: pid_t = 91_001
+        let element = AXUIElementCreateApplication(pid)
+        let start = CGRect(x: 4, y: 122, width: 400, height: 900)
+        let end = CGRect(x: 4, y: 172, width: 450, height: 850)
+        let lock = NSLock()
+        var steps: [String] = []
+        mover.disableEnhancedHandler = { _ in false }
+        mover.frameHandler = { _ in
+            lock.withLock { steps.append("read") }
+            return start
+        }
+        mover.setPositionHandler = { _, _ in lock.withLock { steps.append("move") } }
+        mover.setSizeHandler = { _, size in lock.withLock { steps.append("\(Int(size.width))x\(Int(size.height))") } }
+        // The app accepts the live writes but still reports the original frame on mouse up.
+        mover.move(element, windowID: 901, app: pid, to: end, from: start)
+        mover.waitUntilDone()
+        mover.move(element, windowID: 901, app: pid, to: end)
+        mover.waitUntilDone()
+        let recorded = lock.withLock { steps }
+        let expected = ["400x850", "move", "450x850"]
+        #expect(recorded == expected + ["read"] + expected)
+    }
+
+    @Test
+    func oneStaleMeasurementDoesNotLimitTheNextShortcut() {
+        let f = Fixture()
+        let right = f.right
+        var stale = true
+        f.ax.measuredFrame = { window in
+            guard window.windowID == 101 else { return nil }
+            defer { stale = false }
+            return stale ? right.offsetBy(dx: 50, dy: 0) : right.insetBy(dx: 25, dy: 0).offsetBy(dx: 25, dy: 0)
+        }
+        #expect(f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID))
+        f.expectDivider(at: f.right.minX + 50)
+        f.ax.measuredFrame = nil
+        #expect(f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID))
+        f.expectDivider(at: f.right.minX + 100)
+    }
+
+    @Test(arguments: [false, true])
+    func correctsAStaleFinalFrameEvenWhenTheWindowFits(wrongOrigin: Bool) {
+        let mover = WindowMover()
+        let f = Fixture(sameApp: true, mover: mover)
+        let lock = NSLock()
+        let right = f.right
+        let target = right.insetBy(dx: 25, dy: 0).offsetBy(dx: 25, dy: 0)
+        var requests: [CGRect] = []
+        mover.disableEnhancedHandler = { _ in false }
+        mover.applyHandler = { id, frame in
+            if id == 102 { lock.withLock { requests.append(frame) } }
+        }
+        f.ax.fakeElement = AXUIElementCreateApplication(91_001)
+        f.ax.measuredFrame = { window in
+            guard window.windowID == 102, lock.withLock({ requests.count == 1 }) else { return nil }
+            return wrongOrigin ? target.offsetBy(dx: 20, dy: 0) : target.insetBy(dx: 30, dy: 0)
+        }
+        #expect(f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID))
+        let actual = lock.withLock { requests }
+        #expect(actual == [target, target])
+        f.expectDivider(at: target.minX)
+    }
+
+    @Test(arguments: [-2, 0, 20])
+    func refusedShrinkRestoresTheWholeGroupAndOnlyLearnsAPartialLimit(shrink: Int) {
+        let mover = WindowMover()
+        let f = Fixture(sameApp: true, mover: mover)
+        let lock = NSLock()
+        var placed: [CGWindowID: [CGRect]] = [:]
+        mover.disableEnhancedHandler = { _ in false }
+        mover.applyHandler = { id, frame in lock.withLock { placed[id, default: []].append(frame) } }
+        f.ax.fakeElement = AXUIElementCreateApplication(91_001)
+        let right = f.right
+        f.ax.measuredFrame = { window in
+            guard window.windowID == 101 else { return nil }
+            if lock.withLock({ (placed[101]?.count ?? 0) >= 3 }) {
+                return lock.withLock { placed[101]?.last }
+            }
+            return CGRect(x: right.minX + 50, y: right.minY,
+                          width: right.width - CGFloat(shrink), height: right.height)
+        }
+        let moved = f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID)
+        #expect(moved == (shrink > 0))
+        let slots = f.layout.state(forScreenID: f.screenID).slots
+        #expect(slots[2].frame.minX == right.minX + CGFloat(max(0, shrink)))
+        #expect(slots[2].frame.maxX == right.maxX)
+        let actual = lock.withLock { placed }
+        #expect(actual[101]?.count == 3)
+        #expect(actual[102]?.count == 2)
+        for slot in slots {
+            for window in slot.windows {
+                #expect(actual[window.windowID]?.last == slot.frame)
+            }
+        }
+        f.ax.measuredFrame = nil
+        let canMoveAgain = f.service.resizeSlot(0, direction: .growWidth, step: 50, onScreen: f.screenID)
+        #expect(canMoveAgain == (shrink <= 0))
     }
 
     @Test(arguments: [false, true])

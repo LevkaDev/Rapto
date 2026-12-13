@@ -157,7 +157,7 @@ class SnapBackService: ObservableObject {
 
         let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
 
-        moveToSlots(on: activeScreenIDs, windows: currentWindows)
+        moveToSlots(on: activeScreenIDs, windows: currentWindows, isGapChange: true)
     }
 
     /// Puts the windows of a screen's layout into their slot frames as they are now.
@@ -166,7 +166,7 @@ class SnapBackService: ObservableObject {
         moveToSlots(on: [screenID], windows: enumerateWindowsProvider?() ?? windowManager.enumerateWindows())
     }
 
-    private func moveToSlots(on screens: [String], windows: [WindowInfo]) {
+    private func moveToSlots(on screens: [String], windows: [WindowInfo], isGapChange: Bool = false) {
         guard let layoutManager else { return }
         var targets: [AccessibilityService.BatchFrameTarget] = []
         for screenID in screens {
@@ -180,7 +180,7 @@ class SnapBackService: ObservableObject {
                     if let setFrameHandler {
                         _ = setFrameHandler(window, slot.frame)
                     } else {
-                        targets.append(.init(window: window, axWindow: nil, frame: slot.frame))
+                        targets.append(.init(window: window, axWindow: nil, frame: slot.frame, isGapChange: isGapChange))
                     }
                 }
             }
