@@ -33,7 +33,7 @@ class WindowResizeService: ObservableObject {
     /// Each possible target keeps its own mouse-down frame. Group members can differ by a few points.
     private var resizeTarget: WindowInfo?
     private var alternateTargets: [WindowInfo] = []
-    private var resizeContext: (spaceID: String?, templateID: UUID?, slotID: UUID)?
+    private var resizeContext: (spaceID: String?, templateID: UUID?, slotID: UUID, onHandle: Bool)?
     
     private var resizingSlotIndex: Int?
     
@@ -50,6 +50,7 @@ class WindowResizeService: ObservableObject {
     private var mouseUpMonitor: Any?
     
     private(set) var resizeInProgress: Bool = false
+    var isLeftMouseButtonDown: () -> Bool = { NSEvent.pressedMouseButtons & 1 != 0 }
     
     /// Pointer location at mouse down; nil once the drag is known not to be a resize
     private var mouseDownLocation: CGPoint?
@@ -138,13 +139,20 @@ class WindowResizeService: ObservableObject {
         isActive = true
     }
     
-    func stop() {
-        guard isActive else { return }
+    /// Return the interrupted display to the caller taking the Pause snapshot.
+    @discardableResult
+    func stop() -> String? {
+        guard isActive || resizeTarget != nil else { return nil }
         
         logger.info("Stopping WindowResizeService")
         removeEventMonitors()
+        let interrupted = interruptedResizeScreenID()
+        if let interrupted, let spaceID = resizeContext?.spaceID, !spaceID.isEmpty {
+            markDesktopNeedsRealignAfterAbort(screenID: interrupted, spaceID: spaceID)
+        }
         resetResizeState(cancelQueuedMoves: true)
         isActive = false
+        return interrupted
     }
     
     /// Does nothing: the service reads slots from layoutManager. Kept for existing callers
@@ -274,7 +282,9 @@ class WindowResizeService: ObservableObject {
             }
         }
         resizingScreenID = screenID
-        resizeContext = (screenState.spaceID, screenState.template?.id, screenState.slots[slotIndex].id)
+        let onHandle = target.frame.insetBy(dx: -resizeHandleWidth, dy: -resizeHandleWidth).contains(pointer)
+            && !target.frame.insetBy(dx: resizeHandleWidth, dy: resizeHandleWidth).contains(pointer)
+        resizeContext = (screenState.spaceID, screenState.template?.id, screenState.slots[slotIndex].id, onHandle)
         resizingSlotIndex = slotIndex
         track(target, currentFrame: target.frame, slotIndex: slotIndex)
         mouseDownLocation = screenManager.convertFromCGCoordinates(frame: CGRect(origin: pointer, size: .zero)).origin
@@ -298,13 +308,37 @@ class WindowResizeService: ObservableObject {
         abs(current.width - original.width) > minimumSizeChange || abs(current.height - original.height) > minimumSizeChange
     }
 
+    private func capturedSlot() -> Slot? {
+        guard let screenID = resizingScreenID, let index = resizingSlotIndex,
+              let context = resizeContext, let state = layoutManager?.state(forScreenID: screenID),
+              state.spaceID == context.spaceID, state.template?.id == context.templateID,
+              let slot = state.slot(at: index), slot.id == context.slotID else { return nil }
+        return slot
+    }
+
+    /// Pause can precede both the first live resize and the mouse-up size check.
+    /// Keep the committed slots even if drag detection gave up on a stale window list.
+    private func interruptedResizeScreenID() -> String? {
+        guard let target = resizeTarget, let screenID = resizingScreenID, let slot = capturedSlot() else { return nil }
+        if resizeInProgress { return screenID }
+        var heldEdge = resizeContext?.onHandle == true && isLeftMouseButtonDown()
+        for window in [target] + alternateTargets {
+            guard slot.contains(windowID: window.windowID), isWindowLocked?(window.windowID) != true,
+                  let frame = windowManager.frame(of: window.windowID) else { continue }
+            if sizeChanged(from: window.frame, to: frame) { return screenID }
+            // A title bar drag can start inside the top resize handle.
+            if frame.size == window.frame.size && frame.origin != window.frame.origin { heldEdge = false }
+        }
+        // The app may not report the first size change until after Pause.
+        guard heldEdge, slot.contains(windowID: target.windowID),
+              isWindowLocked?(target.windowID) != true else { return nil }
+        return screenID
+    }
+
     /// Until the first resize, let the actual size change settle an ambiguous hit. Once following
     /// starts, Rapto itself resizes hidden members and they must never take over the drag.
     private func resolveTarget(frameOf: (WindowInfo) -> CGRect?) -> (WindowInfo, CGRect)? {
-        guard let target = resizeTarget, let screenID = resizingScreenID, let index = resizingSlotIndex,
-              let context = resizeContext, let state = layoutManager?.state(forScreenID: screenID),
-              state.spaceID == context.spaceID, state.template?.id == context.templateID,
-              let slot = state.slot(at: index), slot.id == context.slotID,
+        guard let target = resizeTarget, let index = resizingSlotIndex, let slot = capturedSlot(),
               slot.contains(windowID: target.windowID), isWindowLocked?(target.windowID) != true,
               let frame = frameOf(target) else { return nil }
         if !resizeInProgress && !sizeChanged(from: target.frame, to: frame) {
@@ -364,7 +398,7 @@ class WindowResizeService: ObservableObject {
             MainActor.assumeIsolated {
                 // After the button is released the mouse-up handler places everything
                 guard let self, self.resizeInProgress, let windowID = self.resizeTarget?.windowID,
-                      NSEvent.pressedMouseButtons & 1 == 1 else { return }
+                      self.isLeftMouseButtonDown() else { return }
                 self.followResizeLive(windowID: windowID)
             }
         }
@@ -886,18 +920,9 @@ class WindowResizeService: ObservableObject {
 
     // MARK: - State Reset
     
-    /// Desktops (`"\(spaceID)|\(screenID)"`) where an active live resize was aborted by `stop()`,
+    /// Desktops (`"\(spaceID)|\(screenID)"`) where a resize was interrupted by `stop()`,
     /// so returning to that specific desktop realigns any half-resized neighbors or shrunk hidden group windows.
     private(set) var desktopsNeedingRealignAfterAbort: Set<String> = []
-
-    /// Screen ID whose active live resize was just aborted by `stop()` (consumed during Pause layout
-    /// snapshotting so inconsistent half-written neighbor frames are never saved over clean slot frames).
-    private(set) var lastAbortedResizeScreenID: String?
-
-    func consumeLastAbortedResizeScreenID() -> String? {
-        defer { lastAbortedResizeScreenID = nil }
-        return lastAbortedResizeScreenID
-    }
 
     static func desktopRealignKey(screenID: String, spaceID: String) -> String {
         "\(spaceID)|\(screenID)"
@@ -916,12 +941,6 @@ class WindowResizeService: ObservableObject {
     }
 
     private func resetResizeState(cancelQueuedMoves: Bool = false) {
-        if cancelQueuedMoves, resizeInProgress, let screenID = resizingScreenID {
-            lastAbortedResizeScreenID = screenID
-            if let spaceID = layoutManager?.state(forScreenID: screenID).spaceID, !spaceID.isEmpty {
-                markDesktopNeedsRealignAfterAbort(screenID: screenID, spaceID: spaceID)
-            }
-        }
         mouseDownLocation = nil
         groupSizeRetryDeadline = nil
         slotFramesOnMouseDown.removeAll()
