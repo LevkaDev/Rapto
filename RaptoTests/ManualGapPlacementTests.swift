@@ -22,7 +22,7 @@ struct ManualGapPlacementTests {
             let initial = frame
             let item = request(target)
             func write(retry: Bool) {
-                WindowFrameWriter.apply(from: frame, to: target, retryingGapChange: retry, position: { frame.origin = $0 }, size: { size in
+                WindowFrameWriter.apply(from: frame, to: target, retryingShrink: retry, position: { frame.origin = $0 }, size: { size in
                     // At the display seam, AppKit acknowledged small shrinks without changing the width.
                     if size.width >= frame.width || frame.minX + size.width <= 3840 - 24 {
                         frame.size.width = size.width
@@ -87,7 +87,7 @@ struct ManualGapPlacementTests {
         let actual = CGRect(x: 0, y: 0, width: 900, height: 900)
         let target = CGRect(x: 0, y: 0, width: 900, height: 896)
         var sizes: [CGSize] = []
-        WindowFrameWriter.apply(from: actual, to: target, retryingGapChange: true,
+        WindowFrameWriter.apply(from: actual, to: target, retryingShrink: true,
                                 position: { _ in Issue.record("Unexpected move") }, size: { sizes.append($0) })
         #expect(sizes.count == 2)
         #expect(sizes.first?.width == target.width)

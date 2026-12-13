@@ -76,9 +76,6 @@ class WindowResizeService: ObservableObject {
     /// Accessibility elements of the windows moved during this drag
     private var axElements: [CGWindowID: AXUIElement] = [:]
 
-    /// Smallest sizes windows turned out to accept; apps don't tell this in advance
-    private var minimumSizes: [CGWindowID: CGSize] = [:]
-    
     // MARK: - Configuration
     
     /// Minimum slot size (pixels)
@@ -524,11 +521,13 @@ class WindowResizeService: ObservableObject {
                 nearSlots: Array(near.keys),
                 farSlots: Array(far.keys)
             )
-            for (index, frame) in near {
-                result.position = max(result.position, minEdge(frame, isVertical) + minimumLength(ofSlot: index, isVertical: isVertical))
+            // Only the slot floor is known before placement. A window that stopped
+            // shrinking during an earlier drag may accept a smaller size now.
+            for frame in near.values {
+                result.position = max(result.position, minEdge(frame, isVertical) + minimumSlotSize)
             }
-            for (index, frame) in far {
-                result.position = min(result.position, maxEdge(frame, isVertical) - gap - minimumLength(ofSlot: index, isVertical: isVertical))
+            for frame in far.values {
+                result.position = min(result.position, maxEdge(frame, isVertical) - gap - minimumSlotSize)
             }
             result.limitTravel(toward: requested)
             return result
@@ -548,13 +547,6 @@ class WindowResizeService: ObservableObject {
             dividers.append(divider(isVertical: false, from: original.minY, to: new.minY, resizedIsNear: false))
         }
         return dividers.compactMap { $0 }
-    }
-
-    /// The smallest width (or height) a slot can get: what the biggest of its windows allows, as far as we've seen
-    private func minimumLength(ofSlot index: Int, isVertical: Bool) -> CGFloat {
-        let windowMinimums = (slotWindows[index] ?? []).compactMap { minimumSizes[$0.windowID] }
-            .map { isVertical ? $0.width : $0.height }
-        return max(minimumSlotSize, windowMinimums.max() ?? 0)
     }
 
     /// Where the slots go once the dividers moved: the resized slot and every slot that changed
@@ -644,14 +636,16 @@ class WindowResizeService: ObservableObject {
 
     /// Live steps supply a frame. Final placement reads the window after queued steps finish.
     /// The move starts with the next `mover.flush()`. `first` puts it before the app's other windows.
-    private func move(_ window: WindowInfo, to frame: CGRect, from previous: CGRect? = nil, first: Bool = false) {
+    private func move(_ window: WindowInfo, to frame: CGRect, from previous: CGRect? = nil,
+                      first: Bool = false, retryingShrink: Bool = false) {
         if TourSandboxWindows.contains(window.windowID) {
             _ = TourSandboxWindows.shared.setCGFrame(frame, for: window.windowID)
             return
         }
         guard let element = axElements[window.windowID] ?? accessibilityService.getAXWindow(for: window) else { return }
         axElements[window.windowID] = element
-        mover.move(element, windowID: window.windowID, app: window.ownerPID, to: frame, from: previous, first: first)
+        mover.move(element, windowID: window.windowID, app: window.ownerPID, to: frame,
+                   from: previous, first: first, retryingShrink: retryingShrink)
     }
 
     /// Moves every window of the given slots, hidden group windows too
@@ -669,14 +663,19 @@ class WindowResizeService: ObservableObject {
     /// Retry misplaced windows together, including smaller hidden group members.
     private func verifyPlacement(_ targets: [Int: CGRect], except skippedID: CGWindowID,
                                  visibleWindowIDs: Set<CGWindowID>, canAdjust: Bool) -> [CGWindowID: CGSize] {
-        var retries: [(window: WindowInfo, target: CGRect, first: CGRect)] = []
+        func oversized(_ frame: CGRect, for target: CGRect) -> Bool {
+            frame.width > target.width + 1 || frame.height > target.height + 1
+        }
+
+        var retries: [(window: WindowInfo, target: CGRect, beforeInset: CGRect?)] = []
         for (index, target) in targets {
             for window in slotWindows[index] ?? [] {
                 guard window.windowID != skippedID, visibleWindowIDs.contains(window.windowID),
                       let first = accessibilityService.getWindowFrame(window),
                       !AccessibilityService.framesMatch(first, target, tolerance: 1) else { continue }
-                retries.append((window, target, first))
-                move(window, to: target)
+                let retryShrink = canAdjust && oversized(first, for: target)
+                retries.append((window, target, retryShrink ? first : nil))
+                move(window, to: target, retryingShrink: retryShrink)
             }
         }
         guard !retries.isEmpty else { return [:] }
@@ -686,23 +685,24 @@ class WindowResizeService: ObservableObject {
         usleep(20_000)
 
         var refused: [CGWindowID: CGSize] = [:]
-        for (window, target, first) in retries {
-            guard let actual = accessibilityService.getWindowFrame(window),
-                  actual.width > target.width + 1 || actual.height > target.height + 1 else { continue }
-            refused[window.windowID] = actual.size
-            // An unchanged size can be an ignored write. Respect it for this gesture,
-            // but only remember a stable limit reached after a partial shrink.
-            guard AccessibilityService.framesMatch(first, actual, tolerance: 1),
-                  abs(actual.minX - target.minX) <= 1, abs(actual.minY - target.minY) <= 1 else { continue }
-            var minimum = minimumSizes[window.windowID] ?? .zero
-            if actual.width > target.width + 1, actual.width < window.frame.width - 1 {
-                minimum.width = actual.width
+        var needsFlush = false
+        for (window, target, beforeInset) in retries {
+            // If AX stops answering after a refused shrink, check the live bounds
+            // before giving the neighbour space the window may still occupy.
+            guard let actual = accessibilityService.getWindowFrame(window)
+                ?? beforeInset.map({ windowManager.frame(of: window.windowID) ?? $0 }) else { continue }
+            if oversized(actual, for: target) {
+                // A live drag can stop partway even when the app has no minimum there.
+                // Fit the whole group to this measurement for this adjustment only.
+                refused[window.windowID] = actual.size
+            } else if beforeInset != nil, !AccessibilityService.framesMatch(actual, target, tolerance: 1) {
+                // The app accepted the inset but missed the final grow. Restore
+                // the requested frame once, without another inset.
+                move(window, to: target)
+                needsFlush = true
             }
-            if actual.height > target.height + 1, actual.height < window.frame.height - 1 {
-                minimum.height = actual.height
-            }
-            if minimum != .zero { minimumSizes[window.windowID] = minimum }
         }
+        if needsFlush { mover.waitUntilDone() }
         return refused
     }
 
@@ -963,6 +963,7 @@ nonisolated final class WindowMover: @unchecked Sendable {
         /// A live step's starting frame. A final step has to measure the window.
         let from: CGRect?
         let first: Bool
+        let retryingShrink: Bool
     }
 
     /// Test seam overriding AX writes in `apply(_:appliedGeneration:cancelGeneration:)` as a single step when set.
@@ -1007,9 +1008,11 @@ nonisolated final class WindowMover: @unchecked Sendable {
     private static let enhancedAttribute = "AXEnhancedUserInterface" as CFString
 
     /// Asks for a window's frame; nothing moves until `flush`
-    func move(_ element: AXUIElement, windowID: CGWindowID, app pid: pid_t, to frame: CGRect, from: CGRect? = nil, first: Bool = false) {
+    func move(_ element: AXUIElement, windowID: CGWindowID, app pid: pid_t, to frame: CGRect,
+              from: CGRect? = nil, first: Bool = false, retryingShrink: Bool = false) {
         state.lock()
-        waiting[windowID] = Job(element: element, windowID: windowID, app: pid, frame: frame, from: from, first: first)
+        waiting[windowID] = Job(element: element, windowID: windowID, app: pid, frame: frame,
+                                from: from, first: first, retryingShrink: retryingShrink)
         state.unlock()
     }
 
@@ -1148,8 +1151,9 @@ nonisolated final class WindowMover: @unchecked Sendable {
                 // Without a measurement, allow a shrink before moving and a grow afterwards.
                 setSize(job.frame.size)
             }
-            WindowFrameWriter.apply(from: current, to: job.frame, threshold: .leastNonzeroMagnitude,
-                                    position: setPosition, size: setSize)
+            WindowFrameWriter.apply(from: current, to: job.frame,
+                                    threshold: job.retryingShrink ? 1 : .leastNonzeroMagnitude,
+                                    retryingShrink: job.retryingShrink, position: setPosition, size: setSize)
         }
 
         state.lock()

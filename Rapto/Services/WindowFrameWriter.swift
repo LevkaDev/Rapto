@@ -84,14 +84,14 @@ nonisolated enum WindowFrameWriter {
     ) -> (position: Bool, size: Bool) {
         var moved = true
         var resized = true
-        apply(from: current, to: target, retryingGapChange: retryingGapChange, retryBounds: retryBounds,
+        apply(from: current, to: target, retryingShrink: retryingGapChange, retryBounds: retryBounds,
               position: { moved = setPosition($0, of: window) },
               size: { resized = setSize($0, of: window) })
         return (moved, resized)
     }
 
     static func apply(
-        from current: CGRect?, to target: CGRect, threshold: CGFloat = 1, retryingGapChange: Bool = false,
+        from current: CGRect?, to target: CGRect, threshold: CGFloat = 1, retryingShrink: Bool = false,
         retryBounds: CGRect? = nil, position: (CGPoint) -> Void, size: (CGSize) -> Void
     ) {
         guard let current else {
@@ -118,11 +118,11 @@ nonisolated enum WindowFrameWriter {
         // Shrink before crossing an edge, grow only once the window has room.
         // CG rounds fractional slot bounds, so avoid restarting a completed resize.
         var interim = CGSize(width: min(current.width, target.width), height: min(current.height, target.height))
-        // MARK: - Workaround: Small gap changes at a display edge
+        // MARK: - Workaround: Small size changes at a display edge
         // Cause: AppKit can acknowledge a shrink but keep the edge pinned within 24 points of a seam.
         // Context: On the first retry only, pull the affected edge clear before growing to the target.
         // Leave small windows at least half their requested size during the two synchronous writes.
-        if retryingGapChange || retryBounds != nil {
+        if retryingShrink || retryBounds != nil {
             if current.width - target.width >= threshold {
                 interim.width -= min(32, target.width / 2)
             }
