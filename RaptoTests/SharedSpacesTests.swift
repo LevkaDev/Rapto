@@ -160,6 +160,49 @@ struct SharedSpacesTests {
         #expect(bar.currentDesktopID(on: "D1") == 13)
     }
 
+    @Test("Every swipe phase and companion targets the requested display on both event formats")
+    func swipeEventLocations() {
+        for modern in [false, true] {
+            for point in [CGPoint(x: -1700, y: 460), CGPoint(x: 5200, y: -640)] {
+                var events: [CGEvent] = []
+                DockSpaceSwipe.send(towardHigherIndex: modern, count: 2, at: point, modern: modern) {
+                    events.append($0)
+                }
+                #expect(events.count == 12)
+                #expect(events.allSatisfy { $0.location == point })
+            }
+        }
+    }
+
+    @Test("Do not retry after a neighbor switches or the target desktops change order", arguments: [false, true])
+    func stopAfterDesktopChange(reorder: Bool) async {
+        let bar = SpaceBarController()
+        let second: [String: Any] = [
+            "Display Identifier": "D2",
+            "Spaces": [["id64": 21, "type": 0], ["id64": 22, "type": 0]],
+            "Current Space": ["id64": 21]
+        ]
+        bar.managedDisplaysOverride = (separate, [display("D1"), second])
+        bar.accessibilityTrustedProvider = { true }
+        var attempts = 0
+        bar.switchInitiator = { [weak bar] id, target in
+            #expect(id == 22 && target == "D2")
+            attempts += 1
+            if reorder {
+                var changed = second
+                changed["Spaces"] = [["id64": 22, "type": 0], ["id64": 21, "type": 0]]
+                bar?.managedDisplaysOverride = (separate, [display("D1"), changed])
+            } else {
+                bar?.managedDisplaysOverride = (separate, [display("D1", current: 13), second])
+            }
+        }
+        let outcome = await withCheckedContinuation { continuation in
+            bar.perform(on: 22, displayID: "D2", handle: nil) { continuation.resume(returning: $0) }
+        }
+        #expect(outcome == .failed(reason: "desktop state changed during switch"))
+        #expect(attempts == 1)
+    }
+
     @Test("A partial snapshot with separate Spaces cannot redirect D2 commands to D1")
     func strictBarNavigation() {
         let bar = SpaceBarController()

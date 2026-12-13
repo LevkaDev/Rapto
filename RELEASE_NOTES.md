@@ -9,6 +9,7 @@
 - 
 
 ### Fixes
+- With separate desktops on each display, the CLI and Workspaces now switch desktops on the intended display even when the pointer is on another screen.
 - When you move a window to another display, Auto Tiling now rearranges the windows left behind.
 - Auto Tiling now waits until you finish dragging a window, even when you quickly move it back to the original display.
 - Windows moved to a smaller display now keep the bottom gap you chose in Auto Tiling.

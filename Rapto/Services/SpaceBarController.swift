@@ -3635,11 +3635,28 @@ final class SpaceBarController: ObservableObject {
         if let switchInitiator {
             switchInitiator(spaceID, displayID)
         } else {
-            DockSpaceSwipe.post(towardHigherIndex: target > before, count: abs(target - before))
+            var location: CGPoint?
+            if NSScreen.screensHaveSeparateSpaces {
+                guard let screen = screen(forDisplayID: displayID),
+                      let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+                else { return }
+                let bounds = CGDisplayBounds(number)
+                guard !bounds.isEmpty else { return }
+                location = CGPoint(x: bounds.midX, y: bounds.midY)
+            }
+            DockSpaceSwipe.post(towardHigherIndex: target > before, count: abs(target - before), at: location)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self, generation == self.navigationTracker.switchGeneration,
                   let latest = self.desktopLayout(on: displayID), latest.ids[latest.currentIndex] != spaceID else { return }
+            // If another display switched, repeating this gesture could move it a second time.
+            // A reordered desktop list also invalidates the original direction and distance.
+            guard latest.otherSpaces == layout.otherSpaces, latest.ids == layout.ids else {
+                if self.pendingAction?.switchGeneration == generation {
+                    self.clearPendingAction(notify: .failed(reason: "desktop state changed during switch"))
+                }
+                return
+            }
             // Right after Mission Control closes the Dock can drop the whole swipe. Send it
             // once more, never in a loop: a Dock that keeps ignoring swipes must be left alone.
             var resent = resentDropped
@@ -3818,7 +3835,13 @@ final class SpaceBarController: ObservableObject {
         desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
     }
 
-    private func desktopLayout(on displayID: String) -> (currentIndex: Int, ids: [UInt64])? {
+    private struct DesktopLayout {
+        let currentIndex: Int
+        let ids: [UInt64]
+        let otherSpaces: [String: UInt64]
+    }
+
+    private func desktopLayout(on displayID: String) -> DesktopLayout? {
         let connection = SpaceBarMainConnectionID()
         let displayID = desktopOwner(for: displayID)
         guard let rawDisplays = managedDisplays(connection: connection) else { return nil }
@@ -3836,7 +3859,14 @@ final class SpaceBarController: ObservableObject {
                 ids.append(sid)
             }
             guard let currentIndex else { return nil }
-            return (currentIndex, ids)
+            // Read the neighbors from the same snapshot as the target, before posting the swipe.
+            var otherSpaces: [String: UInt64] = [:]
+            for other in rawDisplays {
+                guard let name = other["Display Identifier"] as? String, name != displayID,
+                      let current = other["Current Space"] as? [String: Any] else { continue }
+                otherSpaces[name] = spaceID(from: current)
+            }
+            return DesktopLayout(currentIndex: currentIndex, ids: ids, otherSpaces: otherSpaces)
         }
         return nil
     }
