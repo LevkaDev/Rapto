@@ -1380,7 +1380,7 @@ extension AppState {
             return
         }
 
-        let initialActiveScreen = screenManager.activeScreen()
+        let initialActiveScreen = displayID.flatMap { screenManager.screen(forDisplayID: $0) } ?? screenForAction()
         let initialActiveScreenID = screenManager.identifier(for: initialActiveScreen)
         let initialActiveDisplayID = screenManager.displayIdentifier(for: initialActiveScreen)
         let initialActiveSpaceID = spaceManager.authoritativeSpaceID(forDisplayID: initialActiveDisplayID)
@@ -1408,7 +1408,7 @@ extension AppState {
 
         var includeUnplaced = false
         if !unplaced.isEmpty {
-            guard let choice = askAboutMissingDisplays(workspace, unplaced: unplaced) else { return }
+            guard let choice = askAboutMissingDisplays(workspace, unplaced: unplaced, on: initialActiveScreen) else { return }
             includeUnplaced = choice
             guard generation == workspaceOpenGeneration,
                   !isPaused,
@@ -1589,12 +1589,12 @@ extension AppState {
 
     /// Asks what to do with the apps saved for displays that are not connected.
     /// True opens them on the active display, false leaves them out, nil cancels.
-    private func askAboutMissingDisplays(_ workspace: Workspace, unplaced: [Workspace.Screen]) -> Bool? {
+    private func askAboutMissingDisplays(_ workspace: Workspace, unplaced: [Workspace.Screen], on screen: NSScreen) -> Bool? {
         var seen = Set<String>()
         let apps = unplaced.flatMap(\.slots).flatMap(\.apps).filter { seen.insert($0.key).inserted }.map(\.name)
         let names = unplaced.compactMap(\.displayName)
         let display = names.count == 1 ? "“\(names[0])”" : (unplaced.count == 1 ? "a display" : "\(unplaced.count) displays")
-        let thisDisplay = screenManager.activeScreen().localizedName
+        let thisDisplay = screen.localizedName
 
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -1880,8 +1880,8 @@ extension AppState {
                 targets.append(target)
             }
         }
-        if includeUnplaced {
-            let screen = screenManager.activeScreen()
+        if includeUnplaced, !unplaced.isEmpty {
+            let screen = screenForAction()
             for part in unplaced {
                 var loose = part
                 loose.templateID = nil
@@ -1965,7 +1965,7 @@ extension AppState {
     ) -> [(window: WindowInfo, frame: CGRect, screenID: String)] {
         var placed: [(window: WindowInfo, frame: CGRect, screenID: String)] = []
         var front: WindowInfo?
-        let activeScreenID = screenManager.identifier(for: screenManager.activeScreen())
+        let activeScreenID = screenManager.identifier(for: screenForAction())
 
         for (targetIndex, target) in targets.enumerated() {
             guard let screen = screenManager.screen(for: target.screenID) else {

@@ -92,15 +92,8 @@ extension AppState {
     
     private func toggleGroupForFrontmostWindow() {
         guard !isPaused, isGroupingEnabled else { return }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
-            logger.warning("toggleGroup: no focused app")
-            return
-        }
-        
-        let focusedPID = focusedApp.processIdentifier
-        
-        let windows = windowManager.enumerateWindows()
-        guard let focusedWindow = windows.first(where: { $0.ownerPID == focusedPID }) else {
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        guard let focusedWindow = resolveFocusedWindowForAction(in: windows) else {
             logger.warning("toggleGroup: no window found for frontmost app")
             return
         }
@@ -164,15 +157,26 @@ extension AppState {
             : accessibilityService.raiseWindow(window)
     }
 
-    private func resolveFocusedWindowForAction(in windows: [WindowInfo]) -> WindowInfo? {
+    func resolveFocusedWindowForAction(in windows: [WindowInfo]) -> WindowInfo? {
         guard let focusedPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
             return nil
         }
-        if let frontID = spaceBarController.frontmostWindowID(),
+        if startsServices || spaceBarController.focusedWindowIDProvider != nil,
+           let frontID = spaceBarController.frontmostWindowID(),
            let exact = windows.first(where: { $0.windowID == frontID && $0.ownerPID == focusedPID }) {
             return exact
         }
-        return windows.first(where: { $0.ownerPID == focusedPID })
+        // Some apps report a focused position but no window ID. The first
+        // window in stacking order can be on a different display.
+        let candidates = windows.filter { $0.ownerPID == focusedPID }
+        guard candidates.count > 1,
+              let position = focusedWindowPositionProvider?(focusedPID)
+                ?? (startsServices ? accessibilityService.getFocusedWindowPosition(for: focusedPID) : nil)
+        else { return candidates.first }
+        return candidates.min {
+            hypot($0.frame.minX - position.x, $0.frame.minY - position.y)
+                < hypot($1.frame.minX - position.x, $1.frame.minY - position.y)
+        }
     }
 
     @discardableResult
@@ -355,7 +359,7 @@ extension AppState {
         
         debugLog("AppState"," Focused window AX position: \(focusedPos)")
         
-        let focusedScreen = screenManager.screen(at: focusedPos) ?? screenManager.activeScreen()
+        let focusedScreen = screenManager.screen(at: focusedPos) ?? screenForAction()
         let screenID = screenManager.identifier(for: focusedScreen)
         let currentSpaceID = spaceID(for: focusedScreen)
         
@@ -507,7 +511,7 @@ extension AppState {
             return .failed("Could not determine the active window's position.")
         }
         
-        let focusedScreen = screenManager.screen(at: focusedPos) ?? screenManager.activeScreen()
+        let focusedScreen = screenManager.screen(at: focusedPos) ?? screenForAction()
         let screenID = screenManager.identifier(for: focusedScreen)
         let currentSpaceID = spaceID(for: focusedScreen)
         
@@ -709,7 +713,7 @@ extension AppState {
             logger.warning("Refusing to apply template '\(template.name)' with no valid zones")
             return
         }
-        let activeScreen = screenManager.activeScreen()
+        let activeScreen = screenForAction()
         if switchManualTemplate(to: template, screen: activeScreen) { return }
         
         if !accessibilityService.checkPermission() {
@@ -879,8 +883,9 @@ extension AppState {
             }
             self.windowResizeService?.setManagedLayout(windows: updatedWindows)
             
-            if self.isGroupingEnabled && self.autoGroupSameApp && self.currentMode == .manualAssignment {
-                self.setupManualModeGroupingObservers()
+            if self.isGroupingEnabled && self.autoGroupSameApp,
+               let screen = self.screenManager.screen(for: screenID), self.mode(for: screen) == .manualAssignment {
+                self.setupManualModeGroupingObservers(forScreenID: screenID)
             }
             
             self.setupSwapHotkeys()
@@ -1342,13 +1347,8 @@ extension AppState {
     
     private func resizeActiveSlot(direction: HotkeyManager.ResizeDirection) {
         guard !isPaused else { return }
-        guard let focusedApp = NSWorkspace.shared.frontmostApplication else {
-            debugLog("AppState", " Resize ignored - no frontmost application")
-            return
-        }
-        
-        let windows = windowManager.enumerateWindows()
-        guard let focusedWindow = windows.first(where: { $0.ownerPID == focusedApp.processIdentifier }) else {
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        guard let focusedWindow = resolveFocusedWindowForAction(in: windows) else {
             debugLog("AppState", " Resize ignored - no window found for frontmost app")
             return
         }
@@ -1362,10 +1362,13 @@ extension AppState {
             return
         }
         
-        // The slot of the focused window, not the first slot holding a window of its app
-        let focusedPos = accessibilityService.getFocusedWindowPosition(for: focusedApp.processIdentifier)
-        let slotAtFocus = focusedPos.flatMap { screenState.findSlotIndex(forPID: focusedApp.processIdentifier, windowOrigin: $0) }
-        guard let slotIndex = slotAtFocus ?? screenState.findSlotIndex(forPID: focusedApp.processIdentifier) else {
+        // An app can have windows on several displays and in several slots.
+        let pid = focusedWindow.ownerPID
+        let slotAtFocus = screenState.slotIndex(for: focusedWindow.windowID)
+            ?? accessibilityService.getFocusedWindowPosition(for: pid).flatMap {
+                screenState.findSlotIndex(forPID: pid, windowOrigin: $0)
+            }
+        guard let slotIndex = slotAtFocus ?? screenState.findSlotIndex(forPID: pid) else {
             debugLog("AppState", " Resize ignored - focused window not in layout on screen \(screenID)")
             return
         }
@@ -1444,7 +1447,7 @@ extension AppState {
         guard !isPaused else {
             return .failed(RaptoCommandExecutor.pausedErrorMessage)
         }
-        let activeScreen = screenManager.activeScreen()
+        let activeScreen = screenForAction()
         let screenID = screenManager.identifier(for: activeScreen)
         let currentSpaceID = spaceID(for: activeScreen)
         let screenState = layoutManager.state(forScreenID: screenID)
@@ -1553,9 +1556,9 @@ extension AppState {
     }
     
     /// Cycle through tiling modes (None → Manual → Auto → Drag → None)
-    func cycleMode() {
+    func cycleMode(on target: NSScreen? = nil) {
         guard !isPaused else { return }
-        let screen = screenManager.activeScreen()
+        let screen = target ?? screenForAction()
         let current = mode(for: screen)
         
         let nextMode: TilingMode
@@ -1576,21 +1579,21 @@ extension AppState {
     
     func switchToManualMode() {
         guard !isPaused else { return }
-        let screen = screenManager.activeScreen()
+        let screen = screenForAction()
         setMode(.manualAssignment, for: screen)
         debugLog("AppState", " Switched to Manual mode")
     }
     
     func switchToAutoMode() {
         guard !isPaused else { return }
-        let screen = screenManager.activeScreen()
+        let screen = screenForAction()
         setMode(.autoTiling, for: screen)
         debugLog("AppState", " Switched to Auto-tiling mode")
     }
     
     func switchToDragSnapMode() {
         guard !isPaused else { return }
-        let screen = screenManager.activeScreen()
+        let screen = screenForAction()
         setMode(.dragSnap, for: screen)
         debugLog("AppState", " Switched to Drag-to-Snap mode")
     }

@@ -8,6 +8,7 @@
 import SwiftUI
 
 struct OverlayView: View {
+    let screen: NSScreen
     @EnvironmentObject var appState: AppState
     @ObservedObject private var themeManager = ThemeManager.shared
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -50,7 +51,7 @@ struct OverlayView: View {
     private var normalModeView: some View {
         VStack(spacing: 16) {
             HStack(spacing: 0) {
-                let partitioned = appState.partitionedTemplates(for: appState.screenManager.activeScreen())
+                let partitioned = appState.partitionedTemplates(for: screen)
                 GridTemplatePicker(
                     templates: partitioned.primary,
                     selectedTemplate: $appState.selectedTemplate,
@@ -160,12 +161,12 @@ struct OverlayView: View {
     // MARK: - Custom Grid Creation View
     
     private var visibleScreenFrame: CGRect {
-        appState.screenManager.visibleFrame()
+        appState.screenManager.visibleFrame(for: screen)
     }
     
     private var customGridCreationView: some View {
         GeometryReader { geometry in
-            let screenFrame = NSScreen.main?.frame ?? .zero
+            let screenFrame = screen.frame
             let visibleFrame = visibleScreenFrame
             
             // visibleFrame is in AppKit coordinates (bottom-left origin)
@@ -456,10 +457,10 @@ struct OverlayView: View {
             .disabled(isShowingCustomDraft)
             .help(isShowingCustomDraft ? "Place or close the active draft zone first" : "Add another zone (or click any empty area)")
 
-            if appState.canPopulateTempZonesFromWindows(on: NSScreen.main) {
+            if appState.canPopulateTempZonesFromWindows(on: screen) {
                 Button(action: {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
-                        let count = appState.populateTempZonesFromOpenWindows(on: NSScreen.main)
+                        let count = appState.populateTempZonesFromOpenWindows(on: screen)
                         if count > 0 {
                             isShowingCustomDraft = false
                             if appState.customTemplateName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -749,7 +750,7 @@ struct OverlayView: View {
     
     private var focusZoneCreationView: some View {
         GeometryReader { geometry in
-            let screenFrame = NSScreen.main?.frame ?? .zero
+            let screenFrame = screen.frame
             let visibleFrame = visibleScreenFrame
             
             let offset = Self.visibleAreaOffset(screenFrame: screenFrame, visibleFrame: visibleFrame)
@@ -1056,8 +1057,9 @@ extension OverlayView {
 #if DEBUG
 struct OverlayView_Previews: PreviewProvider {
     static var previews: some View {
-        OverlayView()
-            .environmentObject(AppState())
+        let appState = AppState(startServices: false)
+        OverlayView(screen: appState.screenManager.activeScreen())
+            .environmentObject(appState)
             .frame(width: 800, height: 600)
     }
 }

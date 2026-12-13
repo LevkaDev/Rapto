@@ -33,7 +33,7 @@ class OverlayWindowController: NSWindowController {
     
     convenience init(contentView: NSView) {
         let panel = OverlayPanel(
-            contentRect: NSScreen.main?.frame ?? .zero,
+            contentRect: .zero,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -57,12 +57,9 @@ class OverlayWindowController: NSWindowController {
     
     // MARK: - Show/Hide Methods
     
-    /// Show the overlay on the active screen
-    func show() {
-        guard let panel = window else { return }
-        
-        let screenFrame = NSScreen.main?.frame ?? .zero
-        panel.setFrame(screenFrame, display: true)
+    func show(on screen: NSScreen? = NSScreen.main) {
+        guard let panel = window, let screen else { return }
+        panel.setFrame(screen.frame, display: true)
         
         // Order front without making key (to avoid stealing focus)
         panel.orderFrontRegardless()

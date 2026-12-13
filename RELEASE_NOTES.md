@@ -9,6 +9,8 @@
 - 
 
 ### Fixes
+- Floating a window now keeps it on its own display.
+- The layout panel and CLI now use the display with the focused window when your displays share desktops.
 - The Desktops Bar now appears on your primary display even when “Displays have separate Spaces” is turned off in Mission Control.
 - When you resize a slot near the edge of a display, neighboring windows now resize with it and stay on the correct display.
 - Windows in a group now keep their order when you switch desktops and come back.

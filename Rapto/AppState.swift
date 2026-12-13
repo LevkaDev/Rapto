@@ -17,8 +17,16 @@ private let logger = Logger(subsystem: "app.rapto.mac", category: "AppState")
 class AppState: ObservableObject {
     // MARK: - Published Properties
     
+    /// Capture the physical display before showing the panel. Focus may change
+    /// while assigning windows, including windows from another display.
+    var overlayScreenID: String?
+    var overlayScreen: NSScreen? {
+        overlayScreenID.flatMap { screenManager.screen(for: $0) }
+    }
+
     @Published var isOverlayVisible: Bool = false {
         didSet {
+            if !isOverlayVisible { overlayScreenID = nil }
             // Suppress mouse events in services when overlay or Window Flow is visible
             // This prevents accidental window dragging while drawing custom zones or browsing
             let suppress = isOverlayVisible || isWindowFlowOpen

@@ -111,10 +111,20 @@ enum Scripting {
         }
     }
 
-    /// The desktop on screen now, on the active display (`NSScreen.main`).
+    /// AppleScript's desktop info command targets the display under the pointer.
+    /// Use the same display for the layout and mode commands paired with it.
+    private static func scriptingScreen(_ appState: AppState) -> NSScreen {
+        let screens = appState.screenManager
+        guard appState.startsServices, MacOSSeparateSpaces.hasActiveConflict() else { return screens.activeScreen() }
+        return screens.screenAppKit(at: NSEvent.mouseLocation) ?? screens.activeScreen()
+    }
+
     static func desktopJSON() -> String {
         guard let appState else { return "null" }
-        let screen = appState.screenManager.activeScreen()
+        return desktopJSON(appState: appState, screen: scriptingScreen(appState))
+    }
+
+    static func desktopJSON(appState: AppState, screen: NSScreen) -> String {
         let mode = appState.mode(for: screen)
         let currentLayoutID: UUID?
         switch mode {
@@ -157,7 +167,7 @@ enum Scripting {
               !appState.isPaused,
               let uuid = UUID(uuidString: id),
               let template = appState.template(withID: uuid) else { return false }
-        let screen = appState.screenManager.activeScreen()
+        let screen = scriptingScreen(appState)
         switch appState.mode(for: screen) {
         case .manualAssignment:
             debugLog("Scripting", "apply layout '\(template.name)'")
@@ -174,7 +184,7 @@ enum Scripting {
     static func setMode(_ rawValue: String) -> Bool {
         guard let appState, !appState.isPaused, let mode = TilingMode(rawValue: rawValue) else { return false }
         debugLog("Scripting", "set mode \(mode)")
-        appState.setMode(mode, for: appState.screenManager.activeScreen())
+        appState.setMode(mode, for: scriptingScreen(appState))
         return true
     }
 

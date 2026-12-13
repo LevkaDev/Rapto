@@ -388,20 +388,8 @@ extension AppState {
         guard floatingWindowService != nil else {
             return .failed("Floating window service is unavailable.")
         }
-        guard let frontPID = frontmostAppPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
-            debugLog("AppState"," No frontmost application")
-            return .failed("No active window found to float.")
-        }
-        
         let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
-        let frontWindow: WindowInfo?
-        if let frontID = spaceBarController.frontmostWindowID(),
-           let exact = windows.first(where: { $0.windowID == frontID && $0.ownerPID == frontPID }) {
-            frontWindow = exact
-        } else {
-            frontWindow = windows.first(where: { $0.ownerPID == frontPID })
-        }
-        guard let frontWindow else {
+        guard let frontWindow = resolveFocusedWindowForAction(in: windows) else {
             debugLog("AppState"," No window found for frontmost app")
             return .failed("No active window found to float.")
         }
