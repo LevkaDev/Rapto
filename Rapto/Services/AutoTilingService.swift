@@ -88,6 +88,7 @@ class AutoTilingService: ObservableObject {
 
     func invalidateDesktopWork(forScreenID screenID: String) {
         desktopGenerations[screenID, default: 0] &+= 1
+        dockGroups.removeValue(forKey: screenID)
         pendingRedistributions.removeValue(forKey: screenID)
         redistributeWorkItems.removeValue(forKey: screenID)?.cancel()
     }
@@ -163,6 +164,42 @@ class AutoTilingService: ObservableObject {
     private var floatedLayouts: [CGWindowID: FloatedLayout] = [:]
     /// Read by redistributeWindows while a floating window comes back
     private var returningFloatedLayout: FloatedLayout?
+
+    // A minimized window takes no space in the live layout. Keep only its place in
+    // the cycle, scoped to this visit to the desktop and this layout zone.
+    private struct Member: Hashable {
+        let id: CGWindowID
+        let pid: pid_t
+
+        init(_ window: WindowInfo) {
+            id = window.windowID
+            pid = window.ownerPID
+        }
+    }
+
+    private struct DockGroup {
+        var order: [Member] = []
+        var minimized: Set<Member> = []
+
+        /// Reinsert each returning member after the previous surviving neighbor.
+        /// Start from a live member so that cycling while others are away still wins.
+        func inserting(_ returning: Set<Member>, into live: [Member]) -> [Member] {
+            guard !returning.isEmpty, let pivot = order.firstIndex(where: live.contains) else { return live }
+            var result = live
+            var insertion = 0
+            for member in order[pivot...] + order[..<pivot] {
+                if let index = result.firstIndex(of: member) {
+                    insertion = index + 1
+                } else if returning.contains(member) {
+                    result.insert(member, at: insertion)
+                    insertion += 1
+                }
+            }
+            return result
+        }
+    }
+
+    private var dockGroups: [String: [UUID: DockGroup]] = [:]
     
     // MARK: - Initialization
     
@@ -406,6 +443,7 @@ class AutoTilingService: ObservableObject {
     /// Forget a window that left the layout (floated), so its slot stays empty instead of
     /// being read as a closed window and collapsed
     func forgetWindow(_ windowID: CGWindowID) {
+        discardDockPositions([windowID])
         for screenID in knownWindowIDsPerScreen.keys {
             knownWindowIDsPerScreen[screenID]?.remove(windowID)
         }
@@ -438,6 +476,7 @@ class AutoTilingService: ObservableObject {
     /// after an explicit placement such as `rapto move slot`, so periodic Auto Tiling checks do not
     /// misclassify it as a newly opened window and redirect it to another display.
     func markWindowKnown(_ windowID: CGWindowID, onScreenID screenID: String) {
+        discardDockPositions([windowID])
         Self.syncKnownWindow(
             &knownWindowIDsPerScreen,
             windowID: windowID,
@@ -534,6 +573,7 @@ class AutoTilingService: ObservableObject {
     /// Forget a transferred ID so a quick return is detected, but keep the source's
     /// refresh pending until its next check. A saved desktop restore takes priority.
     private func recordDepartures(of windowIDs: Set<CGWindowID>, arrivingOn destination: String) {
+        discardDockPositions(windowIDs, except: destination)
         for source in activeScreens where source != destination {
             guard let known = knownWindowIDsPerScreen[source], !known.isDisjoint(with: windowIDs) else { continue }
             knownWindowIDsPerScreen[source]?.subtract(windowIDs)
@@ -544,6 +584,7 @@ class AutoTilingService: ObservableObject {
     /// A window that arrived on this screen leaves the layout of the screen it came from,
     /// or it would stay in two layouts and that screen would keep its slot
     func takeFromOtherScreens(_ windowIDs: Set<CGWindowID>, into screenID: String) {
+        discardDockPositions(windowIDs, except: screenID)
         guard let layoutManager else { return }
         var left: Set<String> = []
         for windowID in windowIDs {
@@ -877,6 +918,9 @@ class AutoTilingService: ObservableObject {
                         if self.isFollowAppToMonitorEnabled?() == true {
                             for addedWindowID in addedWindows {
                                 guard let addedWindow = verifyEligible.first(where: { $0.windowID == addedWindowID }) else { continue }
+                                if dockGroups[screenID]?.values.contains(where: {
+                                    $0.minimized.contains(Member(addedWindow))
+                                }) == true { continue }
                                 
                                 if let targetScreenID = self.findScreenWithSameApp(addedWindow, excludingScreen: screenID) {
                                     logger.info("Redirecting '\(addedWindow.ownerName)' from \(screenID) to \(targetScreenID) (Follow App to Monitor)")
@@ -1150,9 +1194,49 @@ class AutoTilingService: ObservableObject {
         }
     }
     
+    private func discardDockPositions(_ ids: Set<CGWindowID>, except destination: String? = nil) {
+        for screenID in dockGroups.keys where screenID != destination {
+            discardDockPositions(ids, on: screenID)
+        }
+    }
+
+    private func discardDockPositions(_ ids: Set<CGWindowID>, on screenID: String) {
+        guard let groups = dockGroups[screenID] else { return }
+        let remaining = groups.compactMapValues { group -> DockGroup? in
+            var group = group
+            group.minimized = group.minimized.filter { !ids.contains($0.id) }
+            return group.minimized.isEmpty ? nil : group
+        }
+        dockGroups[screenID] = remaining.isEmpty ? nil : remaining
+    }
+
+    private func rememberMinimizedMembers(in slots: [Slot], visibleIDs: Set<CGWindowID>, screenID: String) {
+        let pending = dockGroups[screenID]?.values.flatMap { $0.minimized.map(\.id) } ?? []
+        guard !pending.isEmpty || slots.contains(where: { slot in
+            slot.hasGroup && slot.windows.contains { !visibleIDs.contains($0.windowID) }
+        }) else { return }
+
+        // A single-window CG lookup can return nothing while the window is in the Dock.
+        // Check the full list once, then use AX to distinguish minimized from off-desktop.
+        guard let existing = layoutManager?.existingWindowIDs(), !existing.isEmpty else { return }
+        let closed = Set(pending).subtracting(existing)
+        if !closed.isEmpty { discardDockPositions(closed, on: screenID) }
+        for slot in slots where slot.hasGroup {
+            let leaving = slot.windows.filter {
+                !visibleIDs.contains($0.windowID) && existing.contains($0.windowID) &&
+                    accessibilityService.isWindowMinimized($0)
+            }
+            guard !leaving.isEmpty else { continue }
+            var group = dockGroups[screenID]?[slot.id] ?? DockGroup()
+            group.order = group.inserting(group.minimized, into: slot.windows.map(Member.init))
+            group.minimized.formUnion(leaving.map(Member.init))
+            dockGroups[screenID, default: [:]][slot.id] = group
+        }
+    }
+
     /// Sync layout after windows are removed from a SPECIFIC screen only
     /// This is the per-screen version to avoid cross-monitor redistribution
-    private func syncLayoutAfterWindowRemovalForScreen(screenID: String, visibleWindowIDs: Set<CGWindowID>) {
+    func syncLayoutAfterWindowRemovalForScreen(screenID: String, visibleWindowIDs: Set<CGWindowID>) {
         guard !spaceChangeInProgress, UserSession.isActive else {
             logger.debug("Skipping syncLayoutAfterWindowRemovalForScreen - Space change in progress or session in background")
             return
@@ -1186,6 +1270,7 @@ class AutoTilingService: ObservableObject {
         
         let currentState = layoutManager.state(forScreenID: screenID)
         let currentSlotCount = currentState.slots.count
+        rememberMinimizedMembers(in: currentState.slots, visibleIDs: visibleWindowIDs, screenID: screenID)
         
         logger.debug("Screen \(screenID): \(screenWindowCount) visible windows, current template has \(currentSlotCount) slots")
         
@@ -1491,8 +1576,15 @@ class AutoTilingService: ObservableObject {
         }
         
         logger.info("Screen \(screenID): \(eligibleWindows.count) eligible windows")
+
+        // Activation or a simultaneous addition/removal can bypass the removal-only sync.
+        let liveSlots = layoutManager.state(forScreenID: screenID).slots
+        let eligibleIDs = Set(eligibleWindows.map(\.windowID))
+        rememberMinimizedMembers(in: liveSlots, visibleIDs: eligibleIDs, screenID: screenID)
+        defer { discardDockPositions(eligibleIDs, on: screenID) }
         
         if eligibleWindows.isEmpty {
+            dockGroups.removeValue(forKey: screenID)
             logger.debug("No eligible windows to redistribute on screen \(screenID)")
             layoutManager.clearLayout(forScreenID: screenID)
             screenTemplates.removeValue(forKey: screenID)
@@ -1580,11 +1672,29 @@ class AutoTilingService: ObservableObject {
             let eligibleByID = Dictionary(eligibleWindows.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
             // Groups only hold what doesn't fit; with a slot for every window, the others of a group are new
             let oneWindowPerSlot = eligibleWindows.count <= sortedZones.count
-            let placed: [(frame: CGRect, windows: [WindowInfo])] = layoutManager.state(forScreenID: screenID).slots
+            var newIDs = Set<CGWindowID>()
+            var groupCapacity = 0
+            if !oneWindowPerSlot, dockGroups[screenID] != nil {
+                newIDs = eligibleIDs.subtracting(liveSlots.flatMap { $0.windows.map(\.windowID) })
+                // Fill empty slots before growing groups, even if a member is returning.
+                let occupied = liveSlots.filter { slot in slot.windows.contains { eligibleIDs.contains($0.windowID) } }.count
+                groupCapacity = max(0, newIDs.count - max(0, sortedZones.count - occupied))
+            }
+            let placed: [(frame: CGRect, windows: [WindowInfo])] = liveSlots
                 .sorted { $0.index < $1.index }
                 .compactMap { slot in
                     var windows = slot.windows.compactMap { eligibleByID[$0.windowID] }
                     if oneWindowPerSlot { windows = Array(windows.prefix(1)) }
+                    if groupCapacity > 0, !windows.isEmpty, let group = dockGroups[screenID]?[slot.id] {
+                        let returning = group.order.filter { member in
+                            group.minimized.contains(member) && newIDs.contains(member.id) &&
+                                eligibleByID[member.id]?.ownerPID == member.pid
+                        }
+                        let restored = group.inserting(Set(returning.prefix(groupCapacity)), into: windows.map(Member.init))
+                        groupCapacity -= restored.count - windows.count
+                        newIDs.subtract(restored.map(\.id))
+                        windows = restored.compactMap { eligibleByID[$0.id] }
+                    }
                     return windows.isEmpty ? nil : (slot.frame, windows)
                 }
 
