@@ -43,6 +43,14 @@ enum SettingsSearch {
             tab: .guide,
             keywords: ["hints", "tips", "cheat sheet", "gestures", "reset hints", "show hints again", "help"]
         ),
+        SettingsSearchEntry(
+            id: "guide.windowReopen",
+            title: "Why did a window appear on a different desktop?",
+            subtitle: GuideGestureCopy.windowReopenExplanation,
+            section: "Essential Gestures & Shortcuts",
+            tab: .guide,
+            keywords: ["wrong desktop", "window moved", "another space", "app update", "restart"]
+        ),
 
         SettingsSearchEntry(
             id: "general.launchAtLogin",
