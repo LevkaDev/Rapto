@@ -1,5 +1,18 @@
 # Release Notes
 
+## Version 6.12
+
+### New
+-
+
+### Improvements
+-
+
+### Fixes
+-
+
+---
+
 ## Version 6.11
 
 ### New

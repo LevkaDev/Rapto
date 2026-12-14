@@ -10,6 +10,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+## [6.11] - 2026-12-14
+
 ### Changed
 - Explain in the Guide why macOS may reopen windows on a different desktop after an app update or restart.
 - Move windows directly between desktops from the Desktops Bar, shortcuts and automation. Verify the destination before following the window and fall back to dragging when the system leaves it on the source desktop.
