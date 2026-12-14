@@ -262,8 +262,52 @@ extension AppState {
 
     // MARK: - Windows moved from the desktops bar
 
+    /// A direct move does not necessarily visit either desktop. Commit only after
+    /// WindowServer confirms the destination, before any optional follow switch.
+    func spaceBarDidTransferWindow(_ window: WindowInfo, from source: String, to target: String, displayID: String) {
+        guard !isPaused, let screen = screenManager.screen(forDisplayID: displayID) else { return }
+        let screenID = screenManager.identifier(for: screen)
+        guard !isScreenPendingResume(screenID) else { return }
+        let id = window.windowID
+        // The source will not receive a desktop-change notification to end Focus Mode.
+        // A pending restore must not snap the window back to its old frame on the new desktop.
+        focusModeService?.forgetWindow(id)
+        let current = spaceManager.authoritativeSpaceID(forDisplayID: displayID)
+        if configuration(forSpaceID: source, screenID: screenID).mode == .manualAssignment {
+            spaceBarWillMoveWindow(id, fromSpaceKey: source, displayID: displayID, original: window)
+        }
+        guard let current, current == source || current == target else { return }
+        if current == source {
+            lastKnownWindowIDs.remove(id)
+            windowIDsAtLayoutApply.remove(id)
+        }
+        switch configuration(forSpaceID: current, screenID: screenID).mode {
+        case .manualAssignment:
+            if current == target {
+                // Placement is queued by spaceBarDidMoveWindow. Don't let Follow App to Monitor
+                // move this window to another display while that queue waits for layout restore.
+                lastKnownWindowIDs.insert(id)
+                return
+            }
+            guard layoutManager.screenStates[screenID]?.belongsTo(spaceID: source) == true,
+                  layoutManager.removeWindow(id, forScreenID: screenID) != nil else { return }
+            layoutManager.saveLayoutInfo(forSpaceID: source, screenID: screenID)
+            groupIndicatorManager?.updateIndicators()
+        case .autoTiling:
+            if current == target {
+                // This was an explicit placement. Follow App to Monitor must not redirect it.
+                autoTilingService?.markWindowKnown(id, onScreenID: screenID)
+            }
+            autoTilingService?.scheduleRedistribution(forScreenID: screenID)
+        case .dragSnap, .none:
+            groupIndicatorManager?.updateIndicators()
+        }
+    }
+
     /// Remember the Manual slot a window is leaving, so moving it back puts it there again.
-    func spaceBarWillMoveWindow(_ windowID: CGWindowID, fromSpaceKey spaceKey: String, displayID: String) {
+    func spaceBarWillMoveWindow(
+        _ windowID: CGWindowID, fromSpaceKey spaceKey: String, displayID: String, original: WindowInfo? = nil
+    ) {
         guard !isPaused else { return }
         guard let screen = screenManager.screen(forDisplayID: displayID) else { return }
         let screenID = screenManager.identifier(for: screen)
@@ -271,18 +315,20 @@ extension AppState {
 
         var slotIndex: Int?
         var window: WindowInfo?
-        if spaceID(for: screen) == spaceKey {
-            let state = layoutManager.state(forScreenID: screenID)
+        if spaceID(for: screen) == spaceKey, let state = layoutManager.screenStates[screenID],
+           state.belongsTo(spaceID: spaceKey) {
             slotIndex = state.slotIndex(for: windowID)
             window = slotIndex.flatMap { index in state.slots[index].windows.first { $0.windowID == windowID } }
         }
-        // A move that starts from another desktop switches to this one first, and the window can
-        // be grabbed before the layout of this desktop is back in place. What was saved when the
-        // desktop was last left still knows the slot.
+        // Hidden windows are absent from the onscreen list. Prefer the exact saved window
+        // over another document belonging to the same process.
         if slotIndex == nil,
-           let info = windowManager.refreshWindowInfo(for: windowID),
+           let info = original ?? windowManager.refreshWindowInfo(for: windowID),
            let saved = layoutManager.loadSavedLayoutInfo(forSpaceID: spaceKey, screenID: screenID) {
-            slotIndex = AppState.savedSlotIndex(pid: info.ownerPID, bundleID: info.bundleIdentifier, in: saved.slots)
+            slotIndex = saved.orderedMembers(in: [info]).first { !$0.value.isEmpty }?.key
+            if slotIndex == nil, original == nil || !saved.slots.contains(where: { $0.groupWindowIDs != nil }) {
+                slotIndex = AppState.savedSlotIndex(pid: info.ownerPID, bundleID: info.bundleIdentifier, in: saved.slots)
+            }
             window = info
         }
         guard let slotIndex, let window else {

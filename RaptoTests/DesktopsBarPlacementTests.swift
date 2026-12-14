@@ -12,6 +12,73 @@ import Testing
 
 struct DesktopsBarPlacementTests {
 
+    @MainActor @Test func directTransferDetachesOnlyFromTheVisibleSource() {
+        let state = AppState(startServices: false)
+        let screen = state.screenManager.activeScreen()
+        let display = state.screenManager.displayIdentifier(for: screen)
+        let screenID = state.screenManager.identifier(for: screen)
+        let key = ConfigurationKey.make(spaceID: "source", screenID: screenID)
+        let template = PredefinedTemplates.halvesVertical
+        state.screenConfigurations[key] = ScreenConfiguration(mode: .manualAssignment, templateID: template.id)
+        state.spaceManager.snapshotProvider = {
+            SpaceSnapshot(displayOrder: [display], displaySpaces: [
+                display: DisplaySpaceInfo(displayID: display, spaceIDs: ["source", "target"],
+                                          currentSpaceID: "source", currentSpaceIndex: 1)
+            ])
+        }
+        _ = state.spaceManager.syncSpacesResult()
+        let windows = [CGWindowID(60001), 60002].map {
+            WindowInfo(windowID: $0, ownerPID: 900, title: "", ownerName: "Example", frame: .zero)
+        }
+        state.layoutManager.existingWindowIDs = { Set(windows.map(\.windowID)) }
+        state.layoutManager.setLayout(template: template, windows: windows, forScreenID: screenID, spaceID: "source")
+        state.lastKnownWindowIDs = [60001, 60002]
+        state.windowIDsAtLayoutApply = [60001, 60002]
+        let focus = FocusModeService(accessibilityService: state.accessibilityService,
+                                     screenManager: state.screenManager, windowManager: state.windowManager,
+                                     observeMouseEvents: false)
+        focus.spaceIDForScreen = { _ in "source" }
+        focus.raiseWindowHandler = { _ in }
+        focus.setFrameHandler = { _, _ in true }
+        focus.isWindowFullScreenChecker = { _ in false }
+        state.focusModeService = focus
+        focus.start()
+        #expect(focus.expand(windows[1], on: screen))
+        #expect(focus.isFocusedWindow(60002))
+        state.spaceBarDidTransferWindow(windows[1], from: "source", to: "target", displayID: display)
+        #expect(!focus.isFocusedWindow(60002) && !focus.hasPendingReturn(windowID: 60002))
+        focus.stop()
+        #expect(state.spaceBarSlotMemory[60002]?[key] == 1)
+        #expect(state.layoutManager.state(forScreenID: screenID).managedWindowIDs == [60001])
+        #expect(state.lastKnownWindowIDs == [60001] && state.windowIDsAtLayoutApply == [60001])
+        let saved = state.layoutManager.loadSavedLayoutInfo(forSpaceID: "source", screenID: screenID)
+        #expect(saved?.slots[1].groupWindowIDs == [])
+        state.spaceBarDidTransferWindow(windows[1], from: "target", to: "source", displayID: display)
+        #expect(state.lastKnownWindowIDs == [60001, 60002])
+    }
+
+    @MainActor @Test func hiddenTransferRemembersExactSlotWithoutTouchingTheCurrentDesktop() {
+        let state = AppState(startServices: false)
+        let screen = state.screenManager.activeScreen()
+        let display = state.screenManager.displayIdentifier(for: screen)
+        let screenID = state.screenManager.identifier(for: screen)
+        let key = ConfigurationKey.make(spaceID: "hidden", screenID: screenID)
+        let template = PredefinedTemplates.halvesVertical
+        state.screenConfigurations[key] = ScreenConfiguration(mode: .manualAssignment, templateID: template.id)
+        let windows = [CGWindowID(60011), 60012, 60013].map {
+            WindowInfo(windowID: $0, ownerPID: 903, title: "", ownerName: "Browser", frame: .zero)
+        }
+        state.layoutManager.existingWindowIDs = { Set(windows.map(\.windowID)) }
+        state.layoutManager.setLayout(template: template, windows: Array(windows.prefix(2)), forScreenID: screenID, spaceID: "hidden")
+        state.layoutManager.saveLayoutInfo(forSpaceID: "hidden", screenID: screenID)
+        state.layoutManager.setLayout(template: template, windows: [windows[2]], forScreenID: screenID, spaceID: "visible")
+        state.lastKnownWindowIDs = [60013]
+        state.spaceBarDidTransferWindow(windows[1], from: "hidden", to: "other", displayID: display)
+        #expect(state.spaceBarSlotMemory[60012]?[key] == 1)
+        #expect(state.layoutManager.state(forScreenID: screenID).managedWindowIDs == [60013])
+        #expect(state.lastKnownWindowIDs == [60013])
+    }
+
     @Test func windowSharingASlotTakesTheFirstEmptyOne() {
         // It landed in slot 2 next to another window; slot 1 is empty
         #expect(AppState.emptySlotInsteadOfShared(current: 2, windowCounts: [1, 0, 2]) == 1)

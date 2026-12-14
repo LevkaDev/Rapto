@@ -6,7 +6,7 @@
 - 
 
 ### Improvements
-- 
+- On supported Macs, you can now move a window to another desktop without switching away from your current desktop.
 
 ### Fixes
 - 
