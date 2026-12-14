@@ -762,7 +762,6 @@ class WindowLayoutManager: ObservableObject {
         let slot = screenState.slots[slotIndex]
         
         let visibleWindows = slot.windows.filter { visibleWindowIDs.contains($0.windowID) }
-        let minimizedWindows = slot.windows.filter { !visibleWindowIDs.contains($0.windowID) }
         
         guard visibleWindows.count > 1 else {
             logger.debug("Slot \(slotIndex) on screen \(screenID) has \(visibleWindows.count) visible windows, no cycling needed")
@@ -779,33 +778,23 @@ class WindowLayoutManager: ObservableObject {
             anchorIndex = nil
         }
 
-        guard let currentVisibleIndex = anchorIndex else {
-            // Current active is minimized (and no visible anchor was supplied): promote first visible
-            let firstVisible = visibleWindows[0]
-            screenState.slots[slotIndex].windows = visibleWindows + minimizedWindows
-            screenStates[screenID] = screenState
-            if screenID == activeScreenID {
-                state = screenState
-            }
-            logger.info("Slot \(slotIndex) on screen \(screenID): active was minimized, switching to window \(firstVisible.windowID)")
-            groupCycled.send((slotIndex, firstVisible))
-            slotUpdated.send((slotIndex, screenState.slots[slotIndex]))
-            return firstVisible
-        }
-        
         let nextVisibleIndex: Int
-        switch direction {
-        case .forward:
-            nextVisibleIndex = (currentVisibleIndex + 1) % visibleWindows.count
-        case .backward:
-            nextVisibleIndex = (currentVisibleIndex - 1 + visibleWindows.count) % visibleWindows.count
+        if let currentVisibleIndex = anchorIndex {
+            switch direction {
+            case .forward:
+                nextVisibleIndex = (currentVisibleIndex + 1) % visibleWindows.count
+            case .backward:
+                nextVisibleIndex = (currentVisibleIndex - 1 + visibleWindows.count) % visibleWindows.count
+            }
+        } else {
+            nextVisibleIndex = 0
         }
-        
-        // True circular rotation over visible windows so 3+ windows advance cleanly in both directions
-        // and opposite directions are exact inverses, while keeping minimized windows attached.
-        let rotatedVisible = Array(visibleWindows[nextVisibleIndex...]) + Array(visibleWindows[..<nextVisibleIndex])
-        let nextWindow = rotatedVisible[0]
-        screenState.slots[slotIndex].windows = rotatedVisible + minimizedWindows
+
+        // Choose among visible windows but rotate the entire group. Moving hidden members
+        // to the end would lose their neighbors even before Auto Tiling notices a minimize.
+        let nextWindow = visibleWindows[nextVisibleIndex]
+        guard let start = slot.windows.firstIndex(where: { $0.windowID == nextWindow.windowID }) else { return nil }
+        screenState.slots[slotIndex].windows = Array(slot.windows[start...] + slot.windows[..<start])
         
         screenStates[screenID] = screenState
         

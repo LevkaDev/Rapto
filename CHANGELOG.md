@@ -13,6 +13,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ### Changed
 - Move windows directly between desktops from the Desktops Bar, shortcuts and automation. Verify the destination before following the window and fall back to dragging when the system leaves it on the source desktop.
 
+### Fixed
+- Preserve the cycling order of Auto Tiling groups when minimized windows return from the Dock.
+
 ## [6.10] - 2026-12-13
 
 ### Added
