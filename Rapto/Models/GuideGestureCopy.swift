@@ -155,6 +155,8 @@ enum GuideGestureCopy {
         )
     }
 
+    static let windowReopenExplanation = "When an app updates or restarts, macOS may reopen its windows on your current desktop."
+
     static func desktopsBarCard(for snapshot: Snapshot) -> GuideGestureCardModel {
         let followNote = snapshot.spaceBarMoveFollowsWindow
             ? "switches to that desktop by default; hold ⌥ Option on drop to stay here"
@@ -165,7 +167,11 @@ enum GuideGestureCopy {
             icon: "menubar.rectangle",
             title: "Desktops Bar & Custom Layouts",
             badges: ["Right-click", "⌥"],
-            detail: "Right-click any desktop in the bar for Mode, Layout, Workspaces, or Create Layout from Windows. Drag an app icon onto another desktop or + (\(followNote)).",
+            detail: """
+            Right-click any desktop in the bar for Mode, Layout, Workspaces, or Create Layout from Windows. Drag an app icon onto another desktop or + (\(followNote)).
+
+            \(windowReopenExplanation)
+            """,
             targetTab: .general,
             targetLabel: "General"
         )
