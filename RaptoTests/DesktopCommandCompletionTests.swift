@@ -55,6 +55,183 @@ struct DesktopCommandCompletionTests {
     }
 
     @Test
+    func directStayMovesOnlyTheWindowEvenWhenBothDesktopsAreHidden() async {
+        let f = Fixture()
+        f.current = 3
+        var placements: [String] = []
+        f.bar.onDidMoveWindow = { id, key, display in
+            #expect(id == 601 && display == f.displayID)
+            placements.append(key)
+        }
+        f.bar.directMoveInitiator = { [weak f] id, target in
+            #expect(id == 601 && target == 102)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { f?.source = 2 }
+            return true
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(reply == .success("Moved Example to Desktop 2\n"))
+        #expect(f.current == 3 && f.source == 2 && f.requests.isEmpty)
+        #expect(placements == ["space-2"])
+        f.bar.onDidMoveWindow = nil
+    }
+
+    @Test
+    func directStayOntoCurrentDesktopDoesNotFocusOrSwitch() async {
+        let f = Fixture()
+        f.current = 2
+        f.bar.directMoveInitiator = { [weak f] _, _ in f?.source = 2; return true }
+        f.bar.focusInitiator = { _, _, _ in Issue.record("Stay must not activate a window") }
+        let reply = await f.run("move-to-space", "2", "--app", "Example", "--stay")
+        #expect(reply.ok && f.source == 2 && f.requests.isEmpty)
+    }
+
+    @Test
+    func directFollowSkipsTheSourceAndFocusesAfterArrival() async {
+        let f = Fixture()
+        f.current = 3
+        f.bar.directMoveInitiator = { [weak f] _, _ in f?.source = 2; return true }
+        f.bar.switchInitiator = { [weak f] target, _ in
+            #expect(f?.source == 2)
+            f?.requests.append(target)
+            f?.current = Int(target) - 100
+        }
+        var focused: [CGWindowID] = []
+        f.bar.focusInitiator = { window, _, _ in focused.append(window.windowID) }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--follow")
+        #expect(reply.ok && f.current == 2 && f.requests == [102])
+        #expect(focused == [601])
+    }
+
+    @Test
+    func directMoveCancelledByPauseCannotFallBackOrCompleteLater() async {
+        let f = Fixture()
+        f.bar.directMoveInitiator = { [weak f] _, _ in
+            DispatchQueue.main.async { f?.bar.setPaused(true); f?.bar.setPaused(false) }
+            return true
+        }
+        f.bar.onDidMoveWindow = { _, _, _ in Issue.record("Cancelled placement") }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!reply.ok && f.requests.isEmpty)
+        f.bar.directMoveInitiator = { [weak f] _, _ in f?.source = 2; return true }
+        f.bar.onDidMoveWindow = nil
+        let retry = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(retry.ok && f.requests.isEmpty)
+    }
+
+    @Test
+    func directMoveFallsBackOnlyWhenTheOriginalWindowStaysPut() async {
+        let f = Fixture()
+        f.bar.directMoveInitiator = { _, _ in true }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!reply.ok && f.requests == [102])
+    }
+
+    @Test
+    func directMoveWithAmbiguousLandingDoesNotStartADrag() async {
+        let f = Fixture()
+        f.bar.directMoveInitiator = { [weak f] _, _ in
+            f?.bar.windowSpaceIDsProvider = { _ in [101, 102] }
+            return true
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!reply.ok && f.requests.isEmpty)
+    }
+
+    @Test
+    func directMoveDoesNotOverrideNewNavigation() async {
+        let f = Fixture()
+        f.bar.directMoveInitiator = { [weak f] _, _ in
+            f?.current = 3
+            return true
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--follow")
+        #expect(!reply.ok && f.current == 3 && f.requests.isEmpty)
+    }
+
+    @Test
+    func draggingAnIconDoesNotVisitEitherHiddenDesktop() async throws {
+        let f = Fixture()
+        f.current = 3
+        let glyph = try #require(f.bar.snapshotProvider?().first?.spaces.first?.glyphs.first)
+        var placements: [String] = []
+        f.bar.onDidMoveWindow = { _, key, _ in placements.append(key) }
+        f.bar.directMoveInitiator = { [weak f] id, target in
+            #expect(id == 601 && target == 102)
+            f?.source = 2
+            return true
+        }
+        f.bar.move(glyph, from: 101, to: 102, displayID: f.displayID, follow: false)
+        let busy = await f.run("move-to-space", "1", "--window", "601", "--stay")
+        #expect(!busy.ok)
+        for _ in 0..<50 where placements.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(f.current == 3 && f.source == 2 && f.requests.isEmpty)
+        #expect(placements == ["space-2"])
+    }
+
+    @Test
+    func missingDestinationDoesNotStartEitherMethod() throws {
+        let f = Fixture()
+        let glyph = try #require(f.bar.snapshotProvider?().first?.spaces.first?.glyphs.first)
+        f.bar.directMoveInitiator = { _, _ in Issue.record("Missing desktop"); return false }
+        f.bar.move(glyph, from: 101, to: 104, displayID: f.displayID, follow: false)
+        #expect(f.requests.isEmpty)
+    }
+
+    @Test
+    func unavailableOperationUsesTheExistingDragAndConfirmation() async {
+        let f = Fixture()
+        f.bar.directMoveInitiator = { _, _ in false }
+        f.bar.moveInitiator = { [weak f] window, target, _, _, done in
+            #expect(window.windowID == 601)
+            f?.requests.append(target)
+            f?.source = 2
+            done(true)
+        }
+        let reply = await f.run("move-to-space", "2", "--stay")
+        #expect(reply.ok && f.requests == [102] && f.current == 1)
+    }
+
+    @Test
+    func cancellingDirectCommandDuringVerificationDoesNotStartAFallback() async throws {
+        let f = Fixture()
+        var submitted = false
+        f.bar.directMoveInitiator = { _, _ in submitted = true; return true }
+        let operation = Task { await f.run("move-to-space", "2", "--window", "601", "--follow") }
+        for _ in 0..<30 where !submitted { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(submitted)
+        operation.cancel()
+        let reply = await operation.value
+        #expect(!reply.ok)
+        f.bar.directMoveInitiator = { [weak f] _, _ in f?.source = 2; return true }
+        let retry = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(retry.ok && f.requests.isEmpty)
+    }
+
+    @Test
+    func transientMembershipSettlesWithoutReplayingTheMove() async {
+        let f = Fixture()
+        var reads = 0
+        f.bar.directMoveInitiator = { [weak f] _, _ in
+            f?.bar.windowSpaceIDsProvider = { _ in
+                reads += 1
+                switch reads {
+                case 1: return []
+                case 2: return [101, 102]
+                default: return [102]
+                }
+            }
+            return true
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(reply.ok && reads > 3 && f.requests.isEmpty)
+    }
+
+    @Test
+    func testHostCannotSubmitRealMoves() {
+        #expect(!DirectDesktopMove.submit(windowID: 0, target: 0))
+    }
+
+    @Test
     func switchWaitsForTheRequestedDesktop() async {
         let f = Fixture()
         f.bar.switchInitiator = { [weak f] id, _ in

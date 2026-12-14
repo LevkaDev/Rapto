@@ -628,9 +628,14 @@ final class SpaceBarController: ObservableObject {
     var moveDestinationMode: ((_ spaceKey: String, _ displayID: String) -> TilingMode?)?
     /// A window has landed on this desktop (its key) on a display.
     var onDidMoveWindow: ((CGWindowID, String, String) -> Void)?
+    /// Direct moves can leave a visible layout without generating a desktop change.
+    var onDirectTransfer: ((WindowInfo, String, String, String) -> Void)?
     /// When the desktop id last changed. Focusing during the switch animation does nothing.
     private var spaceBecameCurrent: [String: (id: UInt64, at: Date)] = [:]
     private var isMovingWindow = false
+    // Keep this separate from the drag flag: an earlier mouse-up still has to release its watchers.
+    private var directMoveTask: Task<Void, Never>?
+    private var moveBusy: Bool { isMovingWindow || directMoveTask != nil || pendingCommandMove != nil }
     private var pendingCommandMove: DesktopMoveConfirmation?
 
     /// Optional test seams for deterministic CLI / URL desktop action testing without live CG/AX calls.
@@ -641,6 +646,7 @@ final class SpaceBarController: ObservableObject {
     var frontmostPIDProvider: (() -> pid_t?)?
     var focusedWindowIDProvider: ((pid_t) -> CGWindowID?)?
     var liveWindowResolver: ((SpaceBarWindowRef?, pid_t, UInt64, String) -> SpaceBarWindowRef?)?
+    var directMoveInitiator: ((CGWindowID, UInt64) -> Bool)?
     var moveInitiator: ((SpaceBarWindowRef, UInt64, String, UInt64?, @escaping (Bool) -> Void) -> Void)?
     var windowSpaceIDsProvider: ((CGWindowID) -> [UInt64])?
     var switchInitiator: ((UInt64, String) -> Void)?
@@ -850,6 +856,7 @@ final class SpaceBarController: ObservableObject {
         isPaused = paused
         if paused {
             endGlyphDrag()
+            cancelDirectMove()
             abortActiveMove()
             if let move = pendingCommandMove {
                 finishCommandMove(move, .failure("Desktop move cancelled because Rapto was paused."))
@@ -936,7 +943,7 @@ final class SpaceBarController: ObservableObject {
             return .failure(RaptoCommandError("Cannot switch desktops: Accessibility permission is turned off.", exitCode: 1))
         }
         if let reply {
-            guard !isMovingWindow, pendingCommandMove == nil else {
+            guard !moveBusy else {
                 return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
             }
             onUserUsedDesktopsBar?()
@@ -1119,7 +1126,7 @@ final class SpaceBarController: ObservableObject {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
         }
-        guard !isMovingWindow else {
+        guard !moveBusy else {
             return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
         }
         guard let pid = frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else {
@@ -1185,7 +1192,7 @@ final class SpaceBarController: ObservableObject {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
         }
-        guard !isMovingWindow else {
+        guard !moveBusy else {
             return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
         }
 
@@ -1352,24 +1359,26 @@ final class SpaceBarController: ObservableObject {
         guard !isPaused else {
             return .failure(RaptoCommandError(RaptoCommandExecutor.pausedErrorMessage, exitCode: 1))
         }
-        guard !isMovingWindow, pendingCommandMove == nil else {
+        guard !moveBusy else {
             return .failure(RaptoCommandError("Another desktop move is already in progress.", exitCode: 1))
         }
         guard let window = resolveLiveWindow(glyph.windows.first, pid: glyph.pid, on: sourceID, displayID: displayID),
-              reply == nil || window.windowID == glyph.windows.first?.windowID else {
+              window.windowID == glyph.windows.first?.windowID, window.pid == glyph.pid else {
             return .failure(RaptoCommandError("\(glyph.appName) is no longer open on that desktop.", exitCode: 1))
         }
         // A window assigned to All Desktops in the Dock is on every desktop already and cannot be moved to one
         if refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) {
             return .failure(RaptoCommandError("\(glyph.appName) is assigned to All Desktops and cannot be moved to a single desktop.", exitCode: 1))
         }
-        let targetDesktopNumber = spaces.first { $0.id == targetID }?.number
-        let current = spaces.first(where: \.isCurrent)?.id
-            ?? desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
+        guard let source = spaces.first(where: { $0.id == sourceID && !$0.isFullScreen }),
+              let target = spaces.first(where: { $0.id == targetID && !$0.isFullScreen }),
+              let current = spaces.first(where: \.isCurrent)?.id ?? currentDesktopID(on: displayID) else {
+            return .failure(RaptoCommandError("Cannot determine the desktops for this move.", exitCode: 1))
+        }
+        let destinationLabel = "Desktop \(target.number)"
         // --follow still has work to do if the window is already on a hidden destination.
         if sourceID == targetID, reply == nil || !follow || current == targetID {
-            let label = targetDesktopNumber.map { "Desktop \($0)" } ?? "that desktop"
-            return .success("\(glyph.appName) is already on \(label)")
+            return .success("\(glyph.appName) is already on \(destinationLabel)")
         }
         guard isAccessibilityTrusted() else {
             logger.notice("Move: not trusted for accessibility")
@@ -1378,11 +1387,7 @@ final class SpaceBarController: ObservableObject {
         }
         logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) from \(sourceID) to \(targetID), follow \(follow)")
         let home = follow ? targetID : current
-        let destinationLabel = targetDesktopNumber.map { "Desktop \($0)" } ?? "the requested desktop"
         if let reply {
-            guard let home else {
-                return .failure(RaptoCommandError("Cannot determine the desktop to return to.", exitCode: 1))
-            }
             let command = DesktopMoveConfirmation(
                 reply: reply, handle: allocateNavigationHandle(), window: window, displayID: displayID,
                 target: targetID, home: home, destination: destinationLabel
@@ -1392,6 +1397,7 @@ final class SpaceBarController: ObservableObject {
             reply.waitForResult { [weak self, weak command] in
                 guard let self, let command, self.pendingCommandMove === command else { return }
                 self.pendingCommandMove = nil
+                self.cancelDirectMove()
                 self.cancelDesktopNavigation(command.handle)
                 if let token = command.token, self.moveLifecycle.isActiveMove(token) {
                     self.abortActiveMove()
@@ -1399,18 +1405,169 @@ final class SpaceBarController: ObservableObject {
             }
         }
         let command = pendingCommandMove
-        let keys = (
-            source: spaces.first { $0.id == sourceID }?.key,
-            target: spaces.first { $0.id == targetID }?.key
-        )
-        if let moveInitiator, reply == nil {
+        let drag: () -> Void = { [weak self] in
+            self?.moveByDragging(window, from: sourceID, to: targetID, displayID: displayID,
+                                 current: current, home: home, keys: (source.key, target.key), command: command)
+        }
+        if sourceID != targetID,
+           directMoveInitiator != nil || (moveInitiator == nil && snapshotProvider == nil && !Self.isRunningUnderXCTest) {
+            let request = DirectRequest(window: window, source: sourceID, target: targetID, displayID: displayID,
+                                        current: current, follow: follow, sourceKey: source.key, targetKey: target.key)
+            startDirectMove(request, bundleID: glyph.bundleIdentifier, command: command, drag: drag)
+        } else {
+            drag()
+        }
+        return .success("Moving \(glyph.appName) to \(destinationLabel)")
+    }
+
+    private struct DirectRequest {
+        let window: SpaceBarWindowRef
+        let source, target: UInt64
+        let displayID: String
+        let current: UInt64
+        let follow: Bool
+        let sourceKey, targetKey: String
+    }
+
+    private func cancelDirectMove() {
+        directMoveTask?.cancel()
+        directMoveTask = nil
+    }
+
+    private func moveMemberships(_ id: CGWindowID) -> [UInt64] {
+        windowSpaceIDsProvider?(id) ?? windowSpaceIDs(id)
+    }
+
+    private var canStartDesktopDrag: Bool {
+        activeGlyphDrag == nil && (Self.isRunningUnderXCTest || NSEvent.pressedMouseButtons == 0)
+    }
+
+    /// A CG window number alone is not enough if an app quits during the wait.
+    private func directFrame(_ window: SpaceBarWindowRef, on space: UInt64, displayID: String) -> CGRect? {
+        if let liveWindowResolver {
+            guard let live = liveWindowResolver(window, window.pid, space, displayID),
+                  live.windowID == window.windowID, live.pid == window.pid else { return nil }
+            return .zero
+        }
+        guard isOrderedIn(window.windowID) else { return nil }
+        return Self.cgWindowFrameStatic(windowID: window.windowID, owner: window.pid)
+    }
+
+    private func startDirectMove(
+        _ move: DirectRequest, bundleID: String?, command: DesktopMoveConfirmation?, drag: @escaping () -> Void
+    ) {
+        let id = move.window.windowID
+        guard let layout = desktopLayout(on: move.displayID),
+              layout.ids[layout.currentIndex] == move.current,
+              layout.ids.contains(move.source), layout.ids.contains(move.target),
+              moveMemberships(id) == [move.source],
+              let frame = directFrame(move.window, on: move.source, displayID: move.displayID) else {
+            failDirectMove(command)
+            return
+        }
+        let mapping = managedDisplaysOverride?.mapping ?? SpaceDisplayMapping.current
+        let physical = mapping.windowDisplayID(desktopOwner: move.displayID, containingWindow: displayUUID(containing: frame))
+        let info = WindowInfo(windowID: id, ownerPID: move.window.pid, title: move.window.title,
+                              ownerName: move.window.ownerName, bundleIdentifier: bundleID, frame: frame)
+        clearPendingAction(notify: .cancelled)
+        navigationTracker.invalidateSwitch()
+        let generation = navigationTracker.switchGeneration
+        let foreground = frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let submit = directMoveInitiator ?? DirectDesktopMove.submit
+        guard submit(id, move.target) else {
+            drag()
+            return
+        }
+        // Supersede delayed focus and return-home callbacks from an earlier mouse drag.
+        let token = moveLifecycle.beginMove()
+        moveLifecycle.finishActiveMove(token)
+        directMoveTask = Task { @MainActor [weak self] in
+            let result = await DirectDesktopMove.verify(source: move.source, target: move.target) {
+                self?.moveMemberships(id) ?? []
+            }
+            guard let self, !Task.isCancelled, !self.isPaused else { return }
+            self.directMoveTask = nil
+            let unchanged = self.navigationTracker.switchGeneration == generation
+                && self.desktopLayout(on: move.displayID) == layout
+            switch result {
+            case .landed:
+                guard self.directFrame(move.window, on: move.target, displayID: move.displayID) != nil else {
+                    self.failDirectMove(command)
+                    return
+                }
+                debugLog("SpaceBar", "Direct move confirmed for window \(id) from \(move.source) to \(move.target)")
+                self.onDirectTransfer?(info, move.sourceKey, move.targetKey, physical)
+                self.onDidMoveWindow?(id, move.targetKey, physical)
+                if self.started { self.refresh() }
+                self.finishDirectMove(move, command: command, mayFollow: unchanged)
+            case .unchanged:
+                // Some OS versions silently reject the request. Only retry with the exact same
+                // window if neither the user nor WindowServer has moved on in the meantime.
+                let currentPID = self.frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+                guard unchanged, self.canStartDesktopDrag, currentPID == foreground,
+                      self.moveMemberships(id) == [move.source],
+                      self.directFrame(move.window, on: move.source, displayID: move.displayID) == frame,
+                      self.isAccessibilityTrusted() else {
+                    self.failDirectMove(command)
+                    return
+                }
+                debugLog("SpaceBar", "Direct move declined for window \(id), retrying by drag")
+                drag()
+            case .unconfirmed:
+                self.failDirectMove(command)
+            }
+        }
+    }
+
+    private func failDirectMove(_ command: DesktopMoveConfirmation?) {
+        if let command {
+            finishCommandMove(command, .failure("Could not confirm the window move to \(command.destination)."))
+        } else {
+            beepIfInteractive()
+        }
+    }
+
+    private func finishDirectMove(_ move: DirectRequest, command: DesktopMoveConfirmation?, mayFollow: Bool) {
+        guard move.follow, mayFollow else {
+            if let command {
+                command.returnedHome = currentDesktopID(on: move.displayID) == command.home
+                recordCommandLanding(command, moved: true)
+            }
+            return
+        }
+        perform(on: move.target, displayID: move.displayID, handle: command?.handle) { [weak self] outcome in
+            guard let self, !self.isPaused else { return }
+            if let command, self.pendingCommandMove !== command { return }
+            var arrived = false
+            if case .completed = outcome,
+               self.moveMemberships(move.window.windowID) == [move.target],
+               self.directFrame(move.window, on: move.target, displayID: move.displayID) != nil {
+                arrived = true
+                if let focus = self.focusInitiator {
+                    focus(move.window, move.target, move.displayID)
+                } else if !Self.isRunningUnderXCTest {
+                    self.performFocus(pid: move.window.pid, windowID: move.window.windowID)
+                }
+            }
+            if let command {
+                command.returnedHome = arrived
+                self.recordCommandLanding(command, moved: true)
+            }
+        }
+    }
+
+    private func moveByDragging(
+        _ window: SpaceBarWindowRef, from sourceID: UInt64, to targetID: UInt64, displayID: String,
+        current: UInt64?, home: UInt64?, keys: (source: String?, target: String?), command: DesktopMoveConfirmation?
+    ) {
+        if let moveInitiator, command == nil {
             moveInitiator(window, targetID, displayID, home) { _ in }
-            return .success("Moving \(glyph.appName) to \(destinationLabel)")
+            return
         }
         if current == sourceID, moveInitiator != nil || self.window(window.windowID, isOn: sourceID) {
             clearPendingAction(notify: .cancelled)
             beginMove(window, to: targetID, displayID: displayID, home: home, keys: keys)
-            return .success("Moving \(glyph.appName) to \(destinationLabel)")
+            return
         }
         // Pull an App-Napped app on the background desktop awake while macOS runs the desktop switch
         if moveInitiator == nil, sourceID != targetID { preWakeApp(pid: window.pid) }
@@ -1424,29 +1581,30 @@ final class SpaceBarController: ObservableObject {
         }) { [weak self] in
             guard let self else { return false }
             command?.sourceGeneration = self.navigationTracker.switchGeneration
-            guard let live = self.resolveLiveWindow(window, pid: glyph.pid, on: sourceID, displayID: displayID) else {
+            guard let live = self.resolveLiveWindow(window, pid: window.pid, on: sourceID, displayID: displayID) else {
                 logger.notice("Move: window \(window.windowID) is not on desktop \(sourceID) yet")
                 return false
             }
+            // A delayed direct request may land while the drag fallback is visiting the source.
+            // Never substitute another window of that app or press on top of a new user drag.
+            if command != nil { self.clearPendingAction(notify: nil) }
+            guard live.windowID == window.windowID, live.pid == window.pid,
+                  self.canStartDesktopDrag, self.moveMemberships(live.windowID) == [sourceID] else {
+                if let command { self.failBeforeCarry(command, "Could not safely move the requested window.") }
+                return true
+            }
             if let command {
-                // Relinquish this navigation before a possible immediate return to the original desktop.
-                self.clearPendingAction(notify: nil)
-                guard live.windowID == window.windowID else {
-                    self.failBeforeCarry(command, "The requested window is no longer on its desktop.")
-                    return true
-                }
                 if sourceID == targetID {
                     let ids = self.windowSpaceIDsProvider?(live.windowID) ?? self.windowSpaceIDs(live.windowID)
                     self.finishCommandMove(command, Set(ids) == [targetID]
-                        ? .success("\(glyph.appName) is already on \(destinationLabel)\n")
-                        : .failure("Could not confirm the window on \(destinationLabel)."))
+                        ? .success("\(window.ownerName) is already on \(command.destination)\n")
+                        : .failure("Could not confirm the window on \(command.destination)."))
                     return true
                 }
             }
             self.beginMove(live, to: targetID, displayID: displayID, home: home, keys: keys)
             return true
         }
-        return .success("Moving \(glyph.appName) to \(destinationLabel)")
     }
 
     private func finishCommandMove(_ command: DesktopMoveConfirmation, _ response: RaptoControlResponse) {
@@ -1710,7 +1868,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     func moveToNewDesktop(_ glyph: SpaceBarGlyph, from sourceID: UInt64, displayID: String, follow: Bool) {
-        guard !isPaused, !isMovingWindow else { return }
+        guard !isPaused, !moveBusy else { return }
         let snapshot = readSnapshot(rememberOrder: false)
         guard let window = resolveFrontmostGlyphWindow(for: glyph, on: sourceID, displayID: displayID, snapshot: snapshot),
               !refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) else { return }
@@ -2069,8 +2227,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     // MARK: - Workaround:
-    // Cause: Since macOS 15 the private calls that move another app's window to a different
-    //        desktop do nothing while SIP is enabled.
+    // Cause: WindowManager can reject direct moves and older systems lack the operation.
     // Context: macOS carries a window held by its title bar along when the desktop
     //          switches. Press the mouse button on the title bar, switch the desktop
     //          and release. Amethyst and Raycast do the same.
@@ -2361,9 +2518,10 @@ final class SpaceBarController: ObservableObject {
         Self.cgWindowFrameStatic(windowID: windowID)
     }
 
-    private nonisolated static func cgWindowFrameStatic(windowID: CGWindowID) -> CGRect? {
+    private nonisolated static func cgWindowFrameStatic(windowID: CGWindowID, owner: pid_t? = nil) -> CGRect? {
         guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
               let info = list.first,
+              owner == nil || (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == owner,
               let bounds = info[kCGWindowBounds as String] as? [String: CGFloat],
               let x = bounds["X"], let y = bounds["Y"],
               let width = bounds["Width"], let height = bounds["Height"],
@@ -3835,7 +3993,7 @@ final class SpaceBarController: ObservableObject {
         desktopLayout(on: displayID).map { $0.ids[$0.currentIndex] }
     }
 
-    private struct DesktopLayout {
+    private struct DesktopLayout: Equatable {
         let currentIndex: Int
         let ids: [UInt64]
         let otherSpaces: [String: UInt64]

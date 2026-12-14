@@ -1499,6 +1499,9 @@ class AppState: ObservableObject {
         spaceBarController.onWillMoveWindow = { [weak self] windowID, spaceKey, displayID in
             self?.spaceBarWillMoveWindow(windowID, fromSpaceKey: spaceKey, displayID: displayID)
         }
+        spaceBarController.onDirectTransfer = { [weak self] window, source, target, displayID in
+            self?.spaceBarDidTransferWindow(window, from: source, to: target, displayID: displayID)
+        }
         spaceBarController.moveDestinationMode = { [weak self] spaceKey, displayID in
             guard let self, let screen = self.screenManager.screen(forDisplayID: displayID) else { return nil }
             let screenID = self.screenManager.identifier(for: screen)
