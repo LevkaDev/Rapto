@@ -536,6 +536,7 @@ final class SpaceBarController: ObservableObject {
     private var glyphOrderBySpace: [UInt64: [pid_t]] = [:]
     private var navigationTracker = SpaceBarNavigationTracker()
     private var moveLifecycle = SpaceBarMoveLifecycle()
+    private var activeDragFocus: DragFocus?
     private var didAskForSwitchPermission = false
     /// Work to do once a desktop is on screen. Returns false to try again later.
     private var pendingAction: (
@@ -1302,12 +1303,13 @@ final class SpaceBarController: ObservableObject {
         return focusedWindowID(pid: pid)
     }
 
-    private func focusedWindowID(pid: pid_t) -> CGWindowID? {
+    private func focusedWindowID(pid: pid_t, timeout: Float? = nil) -> CGWindowID? {
         if let focusedWindowIDProvider {
             return focusedWindowIDProvider(pid)
         }
         guard AppResponsiveness.isResponding(pid) else { return nil }
         let application = AXUIElementCreateApplication(pid)
+        if let timeout { AXUIElementSetMessagingTimeout(application, timeout) }
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(application, kAXFocusedWindowAttribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
@@ -1407,7 +1409,7 @@ final class SpaceBarController: ObservableObject {
         let command = pendingCommandMove
         let drag: () -> Void = { [weak self] in
             self?.moveByDragging(window, from: sourceID, to: targetID, displayID: displayID,
-                                 current: current, home: home, keys: (source.key, target.key), command: command)
+                                 current: current, home: home, follow: follow, keys: (source.key, target.key), command: command)
         }
         if sourceID != targetID,
            directMoveInitiator != nil || (moveInitiator == nil && snapshotProvider == nil && !Self.isRunningUnderXCTest) {
@@ -1556,17 +1558,83 @@ final class SpaceBarController: ObservableObject {
         }
     }
 
+    // A drag activates the carried window even when the keyboard belongs to another display.
+    // Watch only for intervening input during this move. Never replay a click or a keystroke.
+    @MainActor private final class DragFocus {
+        let window: SpaceBarWindowRef
+        let space: UInt64
+        let display: String
+        private(set) var interrupted = false
+        private var local: Any?
+        private var global: Any?
+        static let syntheticInput: Int64 = 0x5250544F
+
+        init(_ window: SpaceBarWindowRef, space: UInt64, display: String) {
+            self.window = window
+            self.space = space
+            self.display = display
+            guard !SpaceBarController.isRunningUnderXCTest else { return }
+            let mask: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+            let observe: (NSEvent) -> Void = { [weak self] event in
+                if event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Self.syntheticInput {
+                    self?.interrupted = true
+                }
+            }
+            global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: observe)
+            local = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+                observe(event)
+                return event
+            }
+        }
+
+        isolated deinit {
+            if let local { NSEvent.removeMonitor(local) }
+            if let global { NSEvent.removeMonitor(global) }
+        }
+    }
+
+    private func focusOnOtherDisplay(than displayID: String, moving windowID: CGWindowID) -> DragFocus? {
+        guard let layout = desktopLayout(on: displayID), !layout.otherSpaces.isEmpty,
+              let pid = frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != getpid(), let id = focusedWindowID(pid: pid, timeout: Self.quickAXTimeout), id != windowID else { return nil }
+        let spaces = moveMemberships(id)
+        guard spaces.count == 1, let space = spaces.first,
+              let display = layout.otherSpaces.first(where: { $0.value == space })?.key else { return nil }
+        let window = SpaceBarWindowRef(windowID: id, pid: pid, title: "", ownerName: "")
+        guard let frame = directFrame(window, on: space, displayID: display),
+              liveWindowResolver != nil || displayUUID(containing: frame) == display else { return nil }
+        return DragFocus(window, space: space, display: display)
+    }
+
+    private func restoreDragFocus(_ focus: DragFocus, afterReturningTo home: UInt64, on displayID: String) {
+        let window = focus.window
+        guard !isPaused, !isMovingWindow, !focus.interrupted, canStartDesktopDrag, isAccessibilityTrusted(),
+              let layout = desktopLayout(on: displayID), layout.ids[layout.currentIndex] == home,
+              layout.otherSpaces[focus.display] == focus.space, moveMemberships(window.windowID) == [focus.space],
+              let frame = directFrame(window, on: focus.space, displayID: focus.display),
+              liveWindowResolver != nil || displayUUID(containing: frame) == focus.display else { return }
+        // Leave an already focused window or a new selection on the other display alone.
+        if let pid = frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           let current = focusedWindowID(pid: pid, timeout: Self.quickAXTimeout),
+           moveMemberships(current).contains(where: layout.otherSpaces.values.contains) { return }
+        if let focusInitiator {
+            focusInitiator(window, focus.space, focus.display)
+        } else if !Self.isRunningUnderXCTest {
+            performFocus(pid: window.pid, windowID: window.windowID)
+        }
+    }
+
     private func moveByDragging(
         _ window: SpaceBarWindowRef, from sourceID: UInt64, to targetID: UInt64, displayID: String,
-        current: UInt64?, home: UInt64?, keys: (source: String?, target: String?), command: DesktopMoveConfirmation?
+        current: UInt64?, home: UInt64?, follow: Bool, keys: (source: String?, target: String?),
+        command: DesktopMoveConfirmation?
     ) {
-        if let moveInitiator, command == nil {
-            moveInitiator(window, targetID, displayID, home) { _ in }
-            return
-        }
-        if current == sourceID, moveInitiator != nil || self.window(window.windowID, isOn: sourceID) {
+        // Capture before the first swipe, including when the source desktop is hidden.
+        let focus = follow ? nil : focusOnOtherDisplay(than: displayID, moving: window.windowID)
+        if (moveInitiator != nil && command == nil) ||
+            (current == sourceID && (moveInitiator != nil || self.window(window.windowID, isOn: sourceID))) {
             clearPendingAction(notify: .cancelled)
-            beginMove(window, to: targetID, displayID: displayID, home: home, keys: keys)
+            beginMove(window, to: targetID, displayID: displayID, home: home, keys: keys, focus: focus)
             return
         }
         // Pull an App-Napped app on the background desktop awake while macOS runs the desktop switch
@@ -1602,7 +1670,7 @@ final class SpaceBarController: ObservableObject {
                     return true
                 }
             }
-            self.beginMove(live, to: targetID, displayID: displayID, home: home, keys: keys)
+            self.beginMove(live, to: targetID, displayID: displayID, home: home, keys: keys, focus: focus)
             return true
         }
     }
@@ -1613,25 +1681,46 @@ final class SpaceBarController: ObservableObject {
         command.reply.finish(response)
     }
 
-    private func failCommandMove(_ token: SpaceBarMoveLifecycle.MoveToken, _ reason: String) {
-        guard let command = pendingCommandMove, command.token == token else { return }
-        failBeforeCarry(command, reason)
+    // Raising the window can steal focus even if Rapto never finds a usable drag point.
+    private func failGrab(
+        _ token: SpaceBarMoveLifecycle.MoveToken, home: UInt64?, displayID: String, reason: String
+    ) {
+        let focus = activeDragFocus
+        moveLifecycle.finishActiveMove(token)
+        endDrivingMouse()
+        if pendingCommandMove != nil {
+            failCommandMove(token, reason, focus: focus)
+        } else if let focus, let home, moveLifecycle.isLatestMove(token) {
+            restoreDragFocus(focus, afterReturningTo: home, on: displayID)
+        }
     }
 
-    private func failBeforeCarry(_ command: DesktopMoveConfirmation, _ reason: String) {
+    private func failCommandMove(_ token: SpaceBarMoveLifecycle.MoveToken, _ reason: String, focus: DragFocus? = nil) {
+        guard let command = pendingCommandMove, command.token == token else { return }
+        failBeforeCarry(command, reason, focus: focus)
+    }
+
+    private func failBeforeCarry(_ command: DesktopMoveConfirmation, _ reason: String, focus: DragFocus? = nil) {
         guard pendingCommandMove === command else { return }
         // A remote --stay can fail before mouse-down, without ever reaching release().
         // Leave any newer user navigation alone.
         guard let source = command.remoteSource, !isPaused, pendingAction == nil,
               command.sourceGeneration == navigationTracker.switchGeneration,
               spaceIsCurrent(source, on: command.displayID) else {
+            if let focus, pendingAction == nil {
+                restoreDragFocus(focus, afterReturningTo: command.home, on: command.displayID)
+            }
             finishCommandMove(command, .failure(reason))
             return
         }
         perform(on: command.home, displayID: command.displayID, handle: command.handle) { [weak self] outcome in
+            guard let self, self.pendingCommandMove === command else { return }
+            if case .completed = outcome, let focus {
+                self.restoreDragFocus(focus, afterReturningTo: command.home, on: command.displayID)
+            }
             var error = reason
             if case .failed = outcome { error += " Could not return to the original desktop." }
-            self?.finishCommandMove(command, .failure(error))
+            self.finishCommandMove(command, .failure(error))
         }
     }
 
@@ -1662,15 +1751,24 @@ final class SpaceBarController: ObservableObject {
         confirmCommandMove(command)
     }
 
-    private func returnAfterCommandMove(_ command: DesktopMoveConfirmation) {
-        guard pendingCommandMove === command else { return }
-        perform(on: command.home, displayID: command.displayID, handle: command.handle) { [weak self] outcome in
+    private func returnAfterDrag(
+        to home: UInt64, on displayID: String, command: DesktopMoveConfirmation?, focus: DragFocus?
+    ) {
+        if let command, pendingCommandMove !== command { return }
+        guard command != nil || focus != nil else {
+            startSwitch(spaceID: home, displayID: displayID)
+            return
+        }
+        perform(on: home, displayID: displayID, handle: command?.handle) { [weak self] outcome in
+            guard let self else { return }
+            if let command, self.pendingCommandMove !== command { return }
             if case .completed = outcome {
-                command.returnedHome = true
+                if let focus { self.restoreDragFocus(focus, afterReturningTo: home, on: displayID) }
+                command?.returnedHome = true
             } else {
-                command.returnedHome = false
+                command?.returnedHome = false
             }
-            self?.confirmCommandMove(command)
+            if let command { self.confirmCommandMove(command) }
         }
     }
 
@@ -2234,17 +2332,19 @@ final class SpaceBarController: ObservableObject {
     /// `home` is the desktop the user was on when the drag started. The move ends there.
     private func beginMove(
         _ window: SpaceBarWindowRef, to targetID: UInt64, displayID: String, home: UInt64?,
-        keys: (source: String?, target: String?)
+        keys: (source: String?, target: String?), focus: DragFocus?
     ) {
         guard !isPaused else { return }
         let command = pendingCommandMove
-        if let moveInitiator, let command {
+        if let moveInitiator {
             moveInitiator(window, targetID, displayID, home) { [weak self] moved in
-                guard let self, self.pendingCommandMove === command else { return }
-                if command.home != command.target {
-                    self.returnAfterCommandMove(command)
+                guard let self, !self.isPaused, self.pendingCommandMove === command else { return }
+                if let home, home != targetID {
+                    self.returnAfterDrag(to: home, on: displayID, command: command, focus: focus)
+                } else if moved, let focus {
+                    self.restoreDragFocus(focus, afterReturningTo: targetID, on: displayID)
                 }
-                self.recordCommandLanding(command, moved: moved)
+                if let command { self.recordCommandLanding(command, moved: moved) }
             }
             return
         }
@@ -2257,6 +2357,7 @@ final class SpaceBarController: ObservableObject {
         cancelBackgroundAXWakeProbe()
         let token = moveLifecycle.beginMove()
         command?.token = token
+        activeDragFocus = focus
         let cgFrame = cgWindowFrame(windowID: window.windowID)
         // Mark the move active BEFORE waking/focusing the target window so WindowHighlightService,
         // SettingsWindowDetector, WindowUsageTracker and drag watchers stand down and never block
@@ -2275,9 +2376,8 @@ final class SpaceBarController: ObservableObject {
         let initialFrame = axWin.flatMap { frame(of: $0) } ?? cgFrame
         guard let initialFrame else {
             logger.notice("Move: no accessibility or Core Graphics window for \(window.windowID)")
-            moveLifecycle.finishActiveMove(token)
-            endDrivingMouse()
-            failCommandMove(token, "Could not read the window frame.")
+            failGrab(token, home: home, displayID: displayID,
+                     reason: "Could not read the window frame.")
             NSSound.beep()
             return
         }
@@ -2327,6 +2427,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func endDrivingMouse() {
+        activeDragFocus = nil
         cancelBackgroundAXWakeProbe()
         cursorMask.unfreeze()
         isMovingWindow = false
@@ -2413,9 +2514,8 @@ final class SpaceBarController: ObservableObject {
                 return
             }
             logger.notice("Move: no free title bar spot in \(window.ownerName, privacy: .public), frame \(String(describing: liveFrame), privacy: .public)")
-            moveLifecycle.finishActiveMove(token)
-            endDrivingMouse()
-            failCommandMove(token, "Could not find a safe place to drag the window. Try dragging it manually first.")
+            failGrab(token, home: home, displayID: displayID,
+                     reason: "Could not find a safe place to drag the window. Try dragging it manually first.")
             NSSound.beep()
             showTeachGrabPromptIfNeeded(
                 appKey: appKey,
@@ -2560,9 +2660,8 @@ final class SpaceBarController: ObservableObject {
         CGWarpMouseCursorPosition(grab.cursor)
         CGAssociateMouseAndMouseCursorPosition(1)
         moveLifecycle.noteCursorRestored(for: grab.token)
-        moveLifecycle.finishActiveMove(grab.token)
-        endDrivingMouse()
-        failCommandMove(grab.token, "Could not safely drag the window. Try dragging it manually first.")
+        failGrab(grab.token, home: grab.home, displayID: grab.displayID,
+                 reason: "Could not safely drag the window. Try dragging it manually first.")
         NSSound.beep()
     }
 
@@ -2961,6 +3060,7 @@ final class SpaceBarController: ObservableObject {
         for isDown in [true, false] {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(keyCode), keyDown: isDown) else { continue }
             event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: DragFocus.syntheticInput)
             event.post(tap: .cghidEventTap)
         }
         return {
@@ -3020,6 +3120,8 @@ final class SpaceBarController: ObservableObject {
         // The swipe must come after the mouse-up, or the window rides back.
         let command = pendingCommandMove.flatMap { $0.token == move.token ? $0 : nil }
         if let command { cancelDesktopNavigation(command.handle) }
+        let focus = activeDragFocus
+        activeDragFocus = nil
         let releaseNavGen = navigationTracker.switchGeneration
         let returnHome = move.home.flatMap { $0 == move.targetID ? nil : $0 }
         if let returnHome {
@@ -3034,11 +3136,7 @@ final class SpaceBarController: ObservableObject {
                     }
                     return
                 }
-                if let command {
-                    self.returnAfterCommandMove(command)
-                } else {
-                    self.startSwitch(spaceID: returnHome, displayID: move.displayID)
-                }
+                self.returnAfterDrag(to: returnHome, on: move.displayID, command: command, focus: focus)
             }
         }
 
@@ -3059,7 +3157,11 @@ final class SpaceBarController: ObservableObject {
                    !self.isMovingWindow,
                    self.moveLifecycle.isLatestMove(move.token),
                    self.navigationTracker.switchGeneration == releaseNavGen {
-                    self.performFocus(pid: window.pid, windowID: window.windowID)
+                    if let focus {
+                        self.restoreDragFocus(focus, afterReturningTo: move.targetID, on: move.displayID)
+                    } else {
+                        self.performFocus(pid: window.pid, windowID: window.windowID)
+                    }
                 }
             } else {
                 self.grabMemory.rememberFailedCarry(
@@ -3152,6 +3254,7 @@ final class SpaceBarController: ObservableObject {
     private func postMouse(_ type: CGEventType, at point: CGPoint, source: CGEventSource?) {
         guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: .left) else { return }
         event.flags = []
+        event.setIntegerValueField(.eventSourceUserData, value: DragFocus.syntheticInput)
         if type != .mouseMoved {
             event.setIntegerValueField(.mouseEventClickState, value: 1)
         }

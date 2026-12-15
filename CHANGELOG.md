@@ -11,6 +11,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ## [Unreleased]
 
 ### Fixed
+- Restore keyboard focus to the same window on the other display after a fallback desktop drag with stay. Respect intervening input and desktop changes.
 - Restore the existing Auto Tiling slot after a quick programmatic round trip between displays. Check the live display before automatic placements and retries.
 - Keep the saved Auto Tiling layout while a window returns from full screen so adjacent windows keep their positions and sizes.
 
