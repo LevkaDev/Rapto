@@ -27,18 +27,111 @@ struct ManualSpacesAndGroupsTests {
 
     private func window(
         _ id: CGWindowID,
+        pid: pid_t? = nil,
         app: String = "App",
         bundleID: String? = nil,
         frame: CGRect = CGRect(x: 100, y: 100, width: 600, height: 500)
     ) -> WindowInfo {
         WindowInfo(
             windowID: id,
-            ownerPID: pid_t(id),
+            ownerPID: pid ?? pid_t(id),
             title: "\(app) \(id)",
             ownerName: app,
             bundleIdentifier: bundleID ?? "com.test.\(app.lowercased())",
             frame: frame
         )
+    }
+
+    private func seedLayout(
+        _ app: AppState, screen: String, space: String, windows: [WindowInfo], mode: TilingMode = .manualAssignment
+    ) {
+        var config = app.configuration(forSpaceID: space, screenID: screen)
+        config.mode = mode
+        app.setConfiguration(config, forSpaceID: space, screenID: screen)
+        app.layoutManager.setLayout(template: PredefinedTemplates.halvesVertical, windows: windows,
+                                    forScreenID: screen, spaceID: space)
+    }
+
+    @Test("An app exit frees Manual slots on both displays even after a visibility refresh and without grouping")
+    func manualApplicationExit() throws {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let app = AppState(startServices: false)
+        let manager: WindowLayoutManager = app.layoutManager
+        manager.storageDefaults = defaults
+        manager.existingWindowIDs = { [10, 11, 12, 13] }
+        let screen = manager.activeScreenID
+        seedLayout(app, screen: screen, space: "A", windows: [window(10), window(11)])
+        seedLayout(app, screen: "second", space: "B", windows: [window(12, pid: 11), window(13)])
+        manager.saveLayoutInfo(forSpaceID: "B", screenID: "second")
+        let frames = manager.state(forScreenID: "second").slots.map(\.frame)
+        app.isGroupingEnabled = false
+        app.lastKnownWindowIDs = [10, 13]
+        app.windowIDsAtLayoutApply = [10, 11, 12, 13]
+        app.deferredNewWindowRetries = [11: 2]
+        app.pendingSlotPlacementWindowIDs = [12]
+
+        app.handleApplicationTermination(11)
+
+        #expect(manager.state.managedWindowIDs == [10])
+        #expect(manager.state.slots[1].windows.isEmpty)
+        let second = manager.state(forScreenID: "second")
+        #expect(second.managedWindowIDs == [13])
+        #expect(second.slots.map(\.frame) == frames)
+        let saved = try #require(manager.loadSavedLayoutInfo(forSpaceID: "B", screenID: "second"))
+        #expect(saved.slots[0].groupWindowIDs == [])
+        #expect(saved.slots[0].bundleIdentifier == "com.test.app")
+        #expect(saved.slots[1].groupWindowIDs == [13])
+        #expect(app.windowIDsAtLayoutApply == [10, 13])
+        #expect(app.lastKnownWindowIDs == [10, 13])
+        #expect(app.deferredNewWindowRetries.isEmpty)
+        #expect(app.pendingSlotPlacementWindowIDs.isEmpty)
+
+        manager.addWindowToSlot(window(11, pid: 99), slotIndex: 1, forScreenID: screen)
+        app.handleApplicationTermination(11)
+        #expect(manager.state.slots[1].primaryWindow?.ownerPID == 99)
+    }
+
+    @Test("An exit preserves the order of hidden siblings from a different process of the same app")
+    func manualGroupMemberExit() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let app = AppState(startServices: false)
+        let manager: WindowLayoutManager = app.layoutManager
+        manager.storageDefaults = defaults
+        manager.existingWindowIDs = { [10, 11, 12, 13] }
+        let screen = manager.activeScreenID
+        seedLayout(app, screen: screen, space: "A", windows: [window(10), window(11)])
+        manager.addWindowToSlot(window(12), slotIndex: 1, forScreenID: screen)
+        manager.addWindowToSlot(window(13, pid: 11), slotIndex: 1, forScreenID: screen)
+        let remaining = manager.state.slots[1].windows.map(\.windowID).filter { $0 != 12 }
+        app.lastKnownWindowIDs = [10, 12]
+        manager.existingWindowIDs = { Issue.record("An exit should not need a window list"); return [] }
+        app.handleApplicationTermination(12)
+        #expect(manager.state.slots[1].windows.map(\.windowID) == remaining)
+        #expect(app.lastKnownWindowIDs == [10])
+        #expect(manager.loadSavedLayoutInfo(forSpaceID: "A", screenID: screen)?.slots[1].groupWindowIDs == remaining)
+    }
+
+    @Test("Termination leaves Auto Tiling, pending displays and paused layouts alone")
+    func manualExitScope() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let app = AppState(startServices: false)
+        let manager: WindowLayoutManager = app.layoutManager
+        manager.storageDefaults = defaults
+        manager.existingWindowIDs = { [10, 11] }
+        let screen = manager.activeScreenID
+        seedLayout(app, screen: screen, space: "A", windows: [window(10)])
+        seedLayout(app, screen: "second", space: "B", windows: [window(11, pid: 10)], mode: .autoTiling)
+        app.pendingResumeScreenIDs = [screen]
+        app.handleApplicationTermination(10)
+        #expect(manager.state.managedWindowIDs == [10])
+        #expect(manager.state(forScreenID: "second").managedWindowIDs == [11])
+        app.pendingResumeScreenIDs = []
+        app.isPaused = true
+        app.handleApplicationTermination(10)
+        #expect(manager.state.managedWindowIDs == [10])
     }
 
     // MARK: - #12: Empty Manual Desktop Must Not Inherit Previous Desktop

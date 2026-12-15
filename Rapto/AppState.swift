@@ -1156,6 +1156,7 @@ class AppState: ObservableObject {
     var isCheckingForNewWindows: Bool = false
     
     var newWindowCheckWorkItem: DispatchWorkItem?
+    var manualGroupCloseTask: Task<Void, Never>?
     
     var indicatorUpdateWorkItem: DispatchWorkItem?
     var integrationCheckWorkItem: DispatchWorkItem?
@@ -1546,6 +1547,12 @@ class AppState: ObservableObject {
                     self?.checkSeparateSpacesWarningIfNeeded()
                 }
             }
+            .store(in: &cancellables)
+        // A process can exit without sending AX destruction events, even with grouping off.
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .compactMap { ($0.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier }
+            .receive(on: RunLoop.main)
+            .sink { [weak self] pid in self?.handleApplicationTermination(pid) }
             .store(in: &cancellables)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .receive(on: RunLoop.main)

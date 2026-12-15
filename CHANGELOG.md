@@ -18,6 +18,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Identify apps that Auto Tiling cannot control, with a shortcut to System Settings and at most one reminder per app each session.
 
 ### Fixed
+- Release Manual slots when an app exits without sending window close notifications. Preserve the order of other windows in each group.
+- Remove closed Manual group members on focus changes and before slot navigation, preserving the order of surviving windows in the saved layout.
 - Check full and per-app access for the desktop drag fallback. When event preflight fails, require observed window movement before switching desktops.
 - Keep onboarding above ordinary windows without reactivating Rapto after arranging windows. Yield to System Settings and permission dialogs.
 - Restore keyboard focus to the same window on the other display after a fallback desktop drag with stay. Respect intervening input and desktop changes.

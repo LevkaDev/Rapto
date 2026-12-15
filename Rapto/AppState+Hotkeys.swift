@@ -196,6 +196,7 @@ extension AppState {
         let windowScreen = screenManager.screen(for: focusedWindow)
         let screenID = screenManager.identifier(for: windowScreen)
         let currentSpaceID = spaceID(for: windowScreen)
+        removeClosedManualGroupMembers(on: screenID, visibleWindows: windows)
         let screenState = layoutManager.state(forScreenID: screenID)
         
         guard mode(for: windowScreen) != .dragSnap,
@@ -1402,6 +1403,7 @@ extension AppState {
         let windowScreen = screenManager.screen(for: focusedWindow)
         let screenID = screenManager.identifier(for: windowScreen)
         let currentSpaceID = spaceID(for: windowScreen)
+        removeClosedManualGroupMembers(on: screenID, visibleWindows: windows)
         
         let screenState = layoutManager.state(forScreenID: screenID)
         guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID) else {
@@ -1456,6 +1458,7 @@ extension AppState {
         let activeScreen = screenForAction()
         let screenID = screenManager.identifier(for: activeScreen)
         let currentSpaceID = spaceID(for: activeScreen)
+        removeClosedManualGroupMembers(on: screenID)
         let screenState = layoutManager.state(forScreenID: screenID)
         
         guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID), !screenState.slots.isEmpty else {
