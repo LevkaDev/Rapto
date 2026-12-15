@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Fixed
+- Keep the saved Auto Tiling layout while a window returns from full screen so adjacent windows keep their positions and sizes.
+
 ## [6.11] - 2026-12-14
 
 ### Changed

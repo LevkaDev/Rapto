@@ -20,6 +20,30 @@ struct SharedSpacesTests {
         ]
     }
 
+    @Test("Only a display returning from a full-screen Space reports a full-screen exit")
+    func fullScreenExit() {
+        for mapping in [separate, shared] {
+            let manager = SpaceManager(startMonitoring: false)
+            var exits: [String] = []
+            manager.onDisplaySpaceChanged = { id, _, fromFullScreen in
+                if fromFullScreen { exits.append(id) }
+            }
+            func apply(_ current: Int) {
+                var raw = display(mapping.screensHaveSeparateSpaces ? "D1" : "Main", current: current)
+                raw["Current Space"] = ["id64": current]
+                let displays = mapping.screensHaveSeparateSpaces ? [raw, display("D2")] : [raw]
+                let snapshot = SpaceManager.parseLiveSpaceSnapshot(rawDisplays: displays, activeSpaceID: 11, mapping: mapping)
+                _ = manager.applySnapshot(snapshot, notify: true)
+            }
+            apply(11)
+            apply(13)
+            apply(12)
+            #expect(exits.isEmpty)
+            apply(11)
+            #expect(exits == (mapping.screensHaveSeparateSpaces ? ["D1"] : ["D1", "D2"]))
+        }
+    }
+
     @Test("One shared list has a physical owner even on a single-screen Mac")
     func sharedDisplayNames() {
         for ids in [["D1"], ["D1", "D2"]] {
@@ -64,7 +88,7 @@ struct SharedSpacesTests {
         let manager = SpaceManager(startMonitoring: false)
         var switches: [String] = []
         var reorders: [String] = []
-        manager.onDisplaySpaceChanged = { switches.append("\($0):\($1)") }
+        manager.onDisplaySpaceChanged = { display, space, _ in switches.append("\(display):\(space)") }
         manager.onRegularSpacesOrderUpdated = { id, _ in reorders.append(id) }
         let first = SpaceManager.parseLiveSpaceSnapshot(rawDisplays: [display("Main")], activeSpaceID: 11, mapping: shared)
         let second = SpaceManager.parseLiveSpaceSnapshot(
