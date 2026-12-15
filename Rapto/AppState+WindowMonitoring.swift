@@ -355,16 +355,16 @@ extension AppState {
         guard startsServices, !isPaused else { return }
         let needed = floatingWindowService?.dockObserverPIDs ?? []
         for pid in dockOnlyObserverPIDs.subtracting(needed) {
-            removeDockOnlyObserver(for: pid)
+            removeAXObserver(for: pid)
         }
         for pid in needed where axObservers[pid] == nil {
             setupAXObserver(for: pid, dockOnly: true)
         }
     }
 
-    private func removeDockOnlyObserver(for pid: pid_t) {
-        guard dockOnlyObserverPIDs.remove(pid) != nil,
-              let observer = axObservers.removeValue(forKey: pid) else { return }
+    private func removeAXObserver(for pid: pid_t) {
+        dockOnlyObserverPIDs.remove(pid)
+        guard let observer = axObservers.removeValue(forKey: pid) else { return }
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
     }
 
@@ -447,12 +447,7 @@ extension AppState {
         let restored = restrictedWindowPIDs.subtracting(blocked).intersection(candidates)
         let lost = blocked.subtracting(restrictedWindowPIDs)
         restrictedWindowPIDs = blocked
-        for pid in lost {
-            dockOnlyObserverPIDs.remove(pid)
-            if let observer = axObservers.removeValue(forKey: pid) {
-                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-            }
-        }
+        for pid in lost { removeAXObserver(for: pid) }
         if !lost.isEmpty { accessibilityService.clearAllAXCache() }
         autoTilingService?.windowAccessChanged(lost: lost, restored: restored)
         explainRestrictedWindows(scope: scope, windows: windows, blocked: blocked)
@@ -513,6 +508,8 @@ extension AppState {
                     appState.handleWindowCreated()
                 } else if notificationName == kAXUIElementDestroyedNotification as String {
                     appState.handleWindowClosed()
+                } else if notificationName == kAXFocusedWindowChangedNotification as String {
+                    appState.scheduleManualGroupCloseCheck()
                 } else if notificationName == kAXWindowMovedNotification as String ||
                           notificationName == kAXWindowResizedNotification as String {
                     // Window moved/resized - could be exiting fullscreen or cross-screen drag
@@ -534,6 +531,7 @@ extension AppState {
         var notifications = [kAXWindowMiniaturizedNotification, kAXWindowDeminiaturizedNotification]
         if !dockOnly {
             notifications += [kAXWindowCreatedNotification, kAXUIElementDestroyedNotification,
+                              kAXFocusedWindowChangedNotification,
                               kAXWindowMovedNotification, kAXWindowResizedNotification]
         }
         // Each request waits for the app. Stop when one times out and keep any
@@ -545,7 +543,7 @@ extension AppState {
             } == .success
         }
         guard !added.isEmpty, AppResponsiveness.isResponding(pid) else { return }
-        if upgrading { removeDockOnlyObserver(for: pid) }
+        if upgrading { removeAXObserver(for: pid) }
         if dockOnly { dockOnlyObserverPIDs.insert(pid) }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
         axObservers[pid] = observer
@@ -793,6 +791,41 @@ extension AppState {
         groupIndicatorManager?.updateIndicators()
     }
     
+    @discardableResult
+    private func removeClosedManualWindow(_ id: CGWindowID, on screenID: String) -> Bool {
+        guard layoutManager.removeWindow(id, forScreenID: screenID) != nil else { return false }
+        lastKnownWindowIDs.remove(id)
+        windowIDsAtLayoutApply.remove(id)
+        deferredNewWindowRetries.removeValue(forKey: id)
+        pendingSlotPlacementWindowIDs.remove(id)
+        focusModeService?.forgetWindow(id)
+        return true
+    }
+
+    /// The visible window list may already exclude a hidden or minimized app.
+    /// On exit, release only this process's windows without disturbing other group members.
+    func handleApplicationTermination(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        removeAXObserver(for: pid)
+        guard !isPaused else { return }
+
+        var changed = false
+        for screenID in layoutManager.screensWithActiveLayouts {
+            let state = layoutManager.state(forScreenID: screenID)
+            guard !isScreenPendingResume(screenID),
+                  let spaceID = state.spaceID,
+                  configuration(forSpaceID: spaceID, screenID: screenID).mode == .manualAssignment,
+                  autoTilingService?.isActive(forScreenID: screenID) != true else { continue }
+
+            let closed = state.slots.flatMap(\.windows).filter { $0.ownerPID == pid }
+            guard !closed.isEmpty else { continue }
+            for window in closed { removeClosedManualWindow(window.windowID, on: screenID) }
+            layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
+            changed = true
+        }
+        if changed && UserSession.isActive { groupIndicatorManager?.updateIndicators() }
+    }
+
     /// Removes window from slot and redistributes if needed
     private func handleWindowClosed() {
         guard !isPaused else { return }
@@ -809,23 +842,7 @@ extension AppState {
                 self.groupIndicatorManager?.updateIndicators()
             }
             
-            let currentWindows = self.windowManager.enumerateWindows()
-            let currentWindowIDs = Set(currentWindows.map { $0.windowID })
-            
-            // kAXUIElementDestroyedNotification fires for ALL UI elements (tooltips, menus,
-            // popovers), not just windows. Skip expensive sync if no tracked window disappeared.
-            if !self.lastKnownWindowIDs.isEmpty && currentWindowIDs.isSuperset(of: self.lastKnownWindowIDs) {
-                debugLog("AppState"," No windows closed (non-window element destroyed), skipping sync")
-                return
-            }
-            
-            // Only drop the closed ones: a window that opened meanwhile (a document replacing an Open panel)
-            // must stay unknown, or checkForNewWindows won't place it
-            self.lastKnownWindowIDs.formIntersection(currentWindowIDs)
-            
-            self.windowIDsAtLayoutApply = self.windowIDsAtLayoutApply.intersection(currentWindowIDs)
-            debugLog("AppState"," Updated windowIDsAtLayoutApply: \(self.windowIDsAtLayoutApply.count) remaining")
-            
+            guard let retainedIDs = self.windowIDsForCloseSync(self.windowManager.enumerateWindows()) else { return }
             // Sync slots: remove closed windows from the slots of every Manual screen.
             // The parameterless version only cleans the active screen;
             // we must iterate all screens to avoid ghost indicators on non-active monitors
@@ -835,7 +852,7 @@ extension AppState {
             let manualScreenIDs = self.layoutManager.screenStates.keys.filter { !self.isAutoTilingScreen($0) && !self.isScreenPendingResume($0) }
             guard !manualScreenIDs.isEmpty else { return }
             for screenID in manualScreenIDs {
-                self.syncManualScreenSlots(forScreenID: screenID, visibleWindowIDs: currentWindowIDs)
+                self.syncManualScreenSlots(forScreenID: screenID, visibleWindowIDs: retainedIDs)
             }
             
             self.fillEmptySlotsFromGroups()
@@ -844,6 +861,20 @@ extension AppState {
         }
     }
     
+    /// A delayed destruction event may follow a refresh of lastKnownWindowIDs.
+    /// Always reconcile groups, even if a tooltip or menu would skip a full sync.
+    func windowIDsForCloseSync(_ windows: [WindowInfo]) -> Set<CGWindowID>? {
+        let ids = Set(windows.map(\.windowID))
+        let needsSync = lastKnownWindowIDs.isEmpty || !ids.isSuperset(of: lastKnownWindowIDs)
+        let pendingRenewals = removeClosedManualGroupMembers(visibleWindows: windows)
+        guard needsSync else { return nil }
+
+        // A newly opened document must stay unknown until checkForNewWindows places it.
+        lastKnownWindowIDs.formIntersection(ids)
+        windowIDsAtLayoutApply.formIntersection(ids)
+        return ids.union(pendingRenewals)
+    }
+
     /// Whether integration checks on `screenID` should stand down because that screen is showing a focused window.
     nonisolated static func shouldSkipForFocusMode(screenID: String, screensInFocusMode: Set<String>) -> Bool {
         screensInFocusMode.contains(screenID)
@@ -979,6 +1010,8 @@ extension AppState {
     func removeManualModeGroupingObservers() {
         isGlobalWindowMonitoringActive = false
         isManualGroupingObserversActive = false
+        manualGroupCloseTask?.cancel()
+        manualGroupCloseTask = nil
         newWindowCheckWorkItem?.cancel()
         newWindowCheckWorkItem = nil
         indicatorUpdateWorkItem?.cancel()
@@ -1263,7 +1296,7 @@ extension AppState {
             }
         }
         
-        checkForClosedWindowsInGroups(currentWindowIDs: currentWindowIDs)
+        checkForClosedWindowsInGroups(currentWindows)
         
         lastKnownWindowIDs = currentWindowIDs.subtracting(deferredWindowIDs).subtracting(focusSkippedWindowIDs)
         if needsShortRetry {
@@ -1302,9 +1335,7 @@ extension AppState {
     
     func checkGroupsForClosedWindows() {
         guard !isPaused, isGroupingEnabled else { return }
-        let currentWindows = windowManager.enumerateWindows()
-        let currentWindowIDs = Set(currentWindows.map { $0.windowID })
-        checkForClosedWindowsInGroups(currentWindowIDs: currentWindowIDs)
+        checkForClosedWindowsInGroups(activeWindowsProvider?() ?? windowManager.enumerateWindows())
     }
     
     /// The slot that holds at least half of the window, so a window already in place keeps its slot.
@@ -1453,11 +1484,79 @@ extension AppState {
         }
     }
     
-    /// Lets floating and focus mode drop closed windows, then refreshes the highlight and indicators.
-    /// Slots are not synced here: handleWindowClosed does that, and minimized windows keep
-    /// their slot (handleWindowMinimized).
-    private func checkForClosedWindowsInGroups(currentWindowIDs: Set<CGWindowID>) {
-        debugLog("AppState"," checkForClosedWindowsInGroups: \(currentWindowIDs.count) visible windows")
+    // MARK: - Workaround: Closing the front window can leave focus in the same app
+    // Some apps send only a focus change. Check again after the close animation, when
+    // WindowServer has released the old ID. Keep new-window detection on its own schedule.
+    private func scheduleManualGroupCloseCheck() {
+        guard !isPaused, isManualGroupingObserversActive,
+              layoutManager.screenStates.values.contains(where: { $0.slots.contains(where: \.hasGroup) }) else { return }
+        manualGroupCloseTask?.cancel()
+        let generation = pauseGeneration
+        manualGroupCloseTask = Task { @MainActor [weak self] in
+            for delay in [150, 600] {
+                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                guard let self, self.pauseGeneration == generation, self.isManualGroupingObserversActive else { return }
+                self.removeClosedManualGroupMembers()
+            }
+        }
+    }
+
+    /// Only a missing WindowServer ID confirms closure. Hidden apps, minimized windows
+    /// and windows on other desktops can all be absent from the visible list.
+    /// Returns IDs to retain in the subsequent slot sync until a replacement is placed.
+    @discardableResult
+    func removeClosedManualGroupMembers(on target: String? = nil, visibleWindows: [WindowInfo]? = nil) -> Set<CGWindowID> {
+        guard !isPaused, !SpaceBarController.isDrivingMouse, UserSession.isActive else { return [] }
+        var pendingRenewals = Set<CGWindowID>()
+        lazy var existing = layoutManager.existingWindowIDs()
+        lazy var visible = visibleWindows ?? activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        var changed = false
+        for screenID in target.map({ [$0] }) ?? layoutManager.screensWithActiveLayouts {
+            let state = layoutManager.state(forScreenID: screenID)
+            guard !isScreenPendingResume(screenID), state.slots.contains(where: \.hasGroup),
+                  let space = state.spaceID, let screen = screenManager.screen(for: screenID),
+                  spaceManager.authoritativeSpaceID(forDisplayID: screenManager.displayIdentifier(for: screen)) == space,
+                  configuration(forSpaceID: space, screenID: screenID).mode == .manualAssignment,
+                  autoTilingService?.isActive(forScreenID: screenID) != true else { continue }
+
+            let assigned = state.managedWindowIDs
+            var removed = false
+            for slot in state.slots where slot.hasGroup {
+                for member in slot.windows {
+                    let id = member.windowID
+                    if visibleWindows?.contains(where: { $0.windowID == id }) == true { continue }
+                    guard !existing.isEmpty, !existing.contains(id) else { continue }
+                    // A full-screen exit can replace an ID. Leave that member in place
+                    // for tryAutoGroupWindow to update without losing its group position.
+                    if visible.contains(where: { $0.windowID == id }) { continue }
+                    let replacements = visible.filter { candidate in
+                        Self.canTreatAsRenewedWindow(existingWindow: member, newWindow: candidate,
+                                                     hasSameTitleSiblingOnScreen: false, existingWindowStillExists: false)
+                        && screenManager.identifier(for: screenManager.screen(for: candidate)) == screenID
+                    }
+                    // Only a new candidate can inherit the slot. An already known or
+                    // floating window with the same title will never be auto-grouped.
+                    if replacements.count == 1, let replacement = replacements.first,
+                       !assigned.contains(replacement.windowID),
+                       !lastKnownWindowIDs.contains(replacement.windowID),
+                       !isWindowFloatingOrPendingReturn(windowID: replacement.windowID) {
+                        pendingRenewals.insert(id)
+                        continue
+                    }
+                    if removeClosedManualWindow(id, on: screenID) { removed = true }
+                }
+            }
+            if removed {
+                layoutManager.saveLayoutInfo(forSpaceID: space, screenID: screenID)
+                changed = true
+            }
+        }
+        if changed { groupIndicatorManager?.updateIndicators() }
+        return pendingRenewals
+    }
+
+    private func checkForClosedWindowsInGroups(_ currentWindows: [WindowInfo]) {
+        removeClosedManualGroupMembers(visibleWindows: currentWindows)
         
         floatingWindowService?.cleanupClosedWindows()
         focusModeService?.endIfFocusedWindowClosed()
