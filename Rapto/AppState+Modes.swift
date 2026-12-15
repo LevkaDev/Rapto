@@ -1269,7 +1269,7 @@ extension AppState {
                     accessibilityService.clearAllAXCache()
                 }
                 
-                let currentWindows = windowManager.enumerateWindows()
+                let currentWindows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
                 let windowsOnScreen = excludingFloatingWindows(
                     filterWindowsOnScreen(currentWindows, screen: screen)
                 )
@@ -1532,13 +1532,14 @@ extension AppState {
             didEnterManualWithoutSavedTemplate(on: screen)
         }
         
-        let currentWindows = windowManager.enumerateWindows()
+        let currentWindows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
         let eligibleWindows = filterEligibleWindowsForTiling(currentWindows)
         
         let windowsOnScreen = filterWindowsOnScreen(eligibleWindows, screen: screen)
         
         guard !windowsOnScreen.isEmpty else {
             logger.info("No eligible windows to arrange on screen \(self.screenManager.displayName(for: screen))")
+            watchForFirstManualWindow(on: screenID, config: screenConfig)
             return
         }
         

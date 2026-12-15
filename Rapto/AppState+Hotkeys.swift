@@ -745,7 +745,9 @@ extension AppState {
         debugLog("AppState"," Total windows to distribute: \(allWindows.count)")
         
         guard !allWindows.isEmpty else {
-            logger.warning("No windows to tile")
+            if mode(for: activeScreen) == .manualAssignment {
+                applyEmptyLayout(template, on: activeScreen)
+            }
             return
         }
         
@@ -898,6 +900,14 @@ extension AppState {
         logger.info("Template '\(template.name)' applied: \(allWindows.count) windows in \(zoneCount) zones (\(groupedSlots) slots with groups)")
     }
     
+    private func applyEmptyLayout(_ template: GridTemplate, on screen: NSScreen) {
+        let screenID = screenManager.identifier(for: screen)
+        logger.info("No windows on screen \(screenID) to tile - initializing empty layout")
+        // An explicit choice replaces the old grid and starts watching for the first window.
+        layoutManager.setLayout(template: template, windows: [], forScreenID: screenID, spaceID: spaceID(for: screen))
+        finishTemplateApply(template: template, screen: screen)
+    }
+
     func applyTemplateToScreen(template: GridTemplate, screen: NSScreen) {
         guard !isPaused else { return }
         guard template.hasValidZones else {
@@ -919,10 +929,7 @@ extension AppState {
         guard let windowsOnScreen = WindowAccess.permittedAssignments([candidates])?.first else { return }
 
         guard !windowsOnScreen.isEmpty else {
-            logger.info("No windows on screen \(screenID) to tile - initializing empty layout")
-            // Persist the new empty grid so an older layout cannot return on restart.
-            layoutManager.setLayout(template: template, windows: [], forScreenID: screenID, spaceID: spaceID(for: screen))
-            saveTemplateConfig(template: template, forScreen: screen)
+            applyEmptyLayout(template, on: screen)
             return
         }
         
