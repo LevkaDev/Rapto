@@ -213,6 +213,7 @@ extension AppState {
                 
             case .manualAssignment:
                 restoreLayoutForDisplaySpace(spaceID: newSpaceID, screenID: screenID, screen: screen)
+                watchForFirstManualWindow(on: screenID, config: screenConfig)
                 
             case .autoTiling:
                 if autoTilingService?.isActive(forScreenID: screenID) ?? false {

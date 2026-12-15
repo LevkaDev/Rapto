@@ -52,6 +52,94 @@ struct ManualSpacesAndGroupsTests {
                                     forScreenID: screen, spaceID: space)
     }
 
+    @Test("Choosing a Manual layout on an empty desktop starts watching for the first window")
+    func emptyDesktopChoiceStartsMonitoring() {
+        let app = AppState(startServices: false)
+        let display = app.screenManager.activeScreen()
+        let screen = app.screenManager.identifier(for: display)
+        let space = app.spaceID(for: display)
+        app.activeWindowsProvider = { [] }
+        app.setConfiguration(ScreenConfiguration(mode: .manualAssignment), forSpaceID: space, screenID: screen)
+        app.syncGroupingObservers()
+        #expect(!app.isManualGroupingObserversActive)
+
+        app.applyTemplateToScreen(template: PredefinedTemplates.halvesVertical, screen: display)
+
+        let state = app.layoutManager.state(forScreenID: screen)
+        #expect(state.slots.count == 2)
+        #expect(state.managedWindowIDs.isEmpty)
+        #expect(app.isManualGroupingObserversActive)
+    }
+
+    @Test("Entering Manual on an empty desktop watches for windows without replacing saved slot sizes")
+    func emptyDesktopWithSavedLayout() throws {
+        let app = AppState(startServices: false)
+        let display = app.screenManager.activeScreen()
+        let screen = app.screenManager.identifier(for: display)
+        let space = app.spaceID(for: display)
+        let manager: WindowLayoutManager = app.layoutManager
+        let template = PredefinedTemplates.halvesVertical
+        app.activeWindowsProvider = { [] }
+        app.setConfiguration(ScreenConfiguration(mode: .manualAssignment, templateID: template.id),
+                             forSpaceID: space, screenID: screen)
+        manager.setLayout(template: template, windows: [window(10)], forScreenID: screen, spaceID: space)
+        let frame = manager.state(forScreenID: screen).slots[0].frame.insetBy(dx: 20, dy: 0)
+        manager.updateSlotFrame(0, frame: frame, forScreenID: screen)
+        manager.saveLayoutInfo(forSpaceID: space, screenID: screen)
+        manager.clearLayout(forScreenID: screen)
+        #expect(!app.isManualGroupingObserversActive)
+
+        app.handleModeChange(to: .manualAssignment, for: display)
+
+        #expect(app.isManualGroupingObserversActive)
+        #expect(!manager.hasActiveLayout(forScreenID: screen))
+        let saved = try #require(manager.loadSavedLayoutInfo(forSpaceID: space, screenID: screen))
+        #expect(saved.slots[0].frame == frame)
+        #expect(saved.slots[0].groupWindowIDs == [10])
+    }
+
+    @Test("An empty Manual desktop respects Pause and disabled automatic grouping")
+    func emptyDesktopMonitoringLimits() {
+        let app = AppState(startServices: false)
+        let display = app.screenManager.activeScreen()
+        let screen = app.screenManager.identifier(for: display)
+        let space = app.spaceID(for: display)
+        let template = PredefinedTemplates.halvesVertical
+        app.activeWindowsProvider = { [] }
+        app.autoGroupSameApp = false
+        app.setConfiguration(ScreenConfiguration(mode: .manualAssignment, templateID: template.id),
+                             forSpaceID: space, screenID: screen)
+        app.handleModeChange(to: .manualAssignment, for: display)
+        app.applyTemplateToScreen(template: template, screen: display)
+        #expect(!app.isManualGroupingObserversActive)
+
+        app.isPaused = true
+        app.autoGroupSameApp = true
+        app.applyTemplateToScreen(template: PredefinedTemplates.thirdsVertical, screen: display)
+        #expect(!app.isManualGroupingObserversActive)
+        #expect(app.configuration(forSpaceID: space, screenID: screen).templateID == template.id)
+    }
+
+    @Test("Choosing an empty layout preserves the pending window check on another display")
+    func emptyDesktopPreservesOtherDisplay() {
+        let app = AppState(startServices: false)
+        let display = app.screenManager.activeScreen()
+        let screen = app.screenManager.identifier(for: display)
+        app.activeWindowsProvider = { [] }
+        seedLayout(app, screen: "second", space: "B", windows: [window(10)])
+        app.setupManualModeGroupingObservers(forScreenID: "second")
+        let pending = DispatchWorkItem {}
+        app.newWindowCheckWorkItem = pending
+        app.setConfiguration(ScreenConfiguration(mode: .manualAssignment),
+                             forSpaceID: app.spaceID(for: display), screenID: screen)
+
+        app.applyTemplateToScreen(template: PredefinedTemplates.halvesVertical, screen: display)
+
+        #expect(!pending.isCancelled)
+        #expect(app.lastKnownWindowIDs == [10])
+        #expect(app.layoutManager.state(forScreenID: "second").managedWindowIDs == [10])
+    }
+
     @Test("An app exit frees Manual slots on both displays even after a visibility refresh and without grouping")
     func manualApplicationExit() throws {
         let (defaults, suiteName) = makeIsolatedDefaults()

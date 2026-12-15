@@ -117,6 +117,14 @@ extension AppState {
 
     // MARK: - Auto-Grouping for Manual Mode
     
+    // A desktop can have a chosen layout but no windows to restore yet.
+    // Wait for the first window without replacing saved slot sizes or groups.
+    func watchForFirstManualWindow(on screenID: String, config: ScreenConfiguration) {
+        guard config.mode == .manualAssignment, config.templateID != nil,
+              isGroupingEnabled, autoGroupSameApp, !isManualGroupingObserversActive else { return }
+        setupManualModeGroupingObservers(forScreenID: screenID)
+    }
+
     func setupManualModeGroupingObservers(forScreenID updatedScreenID: String? = nil) {
         guard !isPaused else {
             removeManualModeGroupingObservers()
