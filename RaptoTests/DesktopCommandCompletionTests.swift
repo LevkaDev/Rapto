@@ -15,6 +15,7 @@ struct DesktopCommandCompletionTests {
 
         init() {
             displayID = state.screenManager.displayIdentifier(for: state.screenManager.activeScreen())
+            setEnvironment(minor: 2)
             updateDisplay()
             bar.snapshotProvider = { [unowned self] in
                 let glyph = SpaceBarGlyph(pid: window.pid, appName: window.ownerName, icon: NSImage(), windows: [window])
@@ -85,6 +86,29 @@ struct DesktopCommandCompletionTests {
                 onDrag?()
                 finish(true)
             }
+        }
+
+        func setEnvironment(minor: Int, displays: Int = 1, separateSpaces: Bool = false) {
+            bar.desktopMoveEnvironmentOverride = DesktopMoveEnvironment(
+                version: .init(majorVersion: 27, minorVersion: minor, patchVersion: 1),
+                displayCount: displays, separateSpaces: separateSpaces
+            )
+        }
+
+        func connectSecondDisplay(otherCurrent: Int = 201, includeOther: Bool = true) {
+            setEnvironment(minor: 3, displays: 2, separateSpaces: true)
+            let mapping = SpaceDisplayMapping(displayIDs: ["Other", displayID], screensHaveSeparateSpaces: true)
+            var screen = bar.managedDisplaysOverride!.displays[0]
+            screen["Display Identifier"] = displayID
+            let other: [String: Any] = [
+                "Display Identifier": "Other", "Current Space": ["id64": otherCurrent],
+                "Spaces": [201, 202].map { ["id64": $0, "type": 0] }
+            ]
+            bar.managedDisplaysOverride = (mapping, includeOther ? [screen, other] : [screen])
+            bar.desktopMoveFramesOverride = [
+                ("Other", CGRect(x: 0, y: 0, width: 1440, height: 900)),
+                (displayID, CGRect(x: 1440, y: 0, width: 1920, height: 1080))
+            ]
         }
 
         func updateDisplay() {
@@ -264,6 +288,297 @@ struct DesktopCommandCompletionTests {
         }
         let reply = await f.run("move-to-space", "2", "--window", "601", "--follow")
         #expect(!reply.ok && f.current == 3 && f.requests.isEmpty)
+    }
+
+    private static let accepted = SingleWindowDesktopMove.Assignment(siblings: []) { _ in true }
+
+    @Test(arguments: [false, true])
+    func rejectedWindowRequestNeverAssignsTheProcess(submitted: Bool) async {
+        let f = Fixture()
+        f.bar.directMoveInitiator = { _, _ in submitted }
+        var assignments = 0
+        f.bar.singleWindowMoveInitiator = { _, _ in assignments += 1; return nil }
+        f.bar.moveInitiator = { [weak f] _, target, _, _, finish in
+            f?.requests.append(target)
+            f?.source = 2
+            finish(true)
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(reply.ok && f.requests == [102])
+        #expect(assignments == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func explicitWindowSelectsOnlyItsOwnerWhenTwoInstancesShareABundle(join: Bool) async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3)
+        f.current = join ? 2 : 1
+        let bundle = "com.example.Document"
+        let other = SpaceBarWindowRef(windowID: 608, pid: 980, title: "", ownerName: "Example")
+        let sibling = SpaceBarWindowRef(windowID: 609, pid: 960, title: "", ownerName: "Example")
+        f.bar.snapshotProvider = { [unowned f] in
+            let spaces = (1...3).map { n in
+                var windows = n == 1 ? [other] : []
+                if f.source == n { windows.append(f.window) }
+                if join && n == 2 { windows.append(sibling) }
+                let glyphs = windows.map {
+                    SpaceBarGlyph(pid: $0.pid, bundleIdentifier: bundle, appName: $0.ownerName, icon: NSImage(), windows: [$0])
+                }
+                return SpaceBarSpace(id: UInt64(100 + n), key: "space-\(n)", number: n,
+                                     isCurrent: n == f.current, isFullScreen: false, glyphs: glyphs)
+            }
+            return [SpaceBarDisplay(id: f.displayID, spaces: spaces)]
+        }
+        f.bar.windowSpaceIDsProvider = { [unowned f] id in
+            if id == 608 { return [101] }
+            if id == 609 { return [102] }
+            return [UInt64(100 + f.source)]
+        }
+        f.bar.directMoveInitiator = { _, _ in false }
+        var placed: [CGWindowID] = []
+        f.bar.singleWindowMoveInitiator = { [unowned f] window, target in
+            #expect(window.windowID == 601 && window.pid == 960 && target == 102)
+            f.source = 2
+            return SingleWindowDesktopMove.Assignment(siblings: join ? [609] : []) { $0 == .landed }
+        }
+        f.bar.onDidMoveWindow = { id, _, _ in placed.append(id) }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(reply.ok && placed == [601] && f.requests.isEmpty)
+        #expect(f.current == (join ? 2 : 1))
+    }
+
+    @Test(arguments: [true, false])
+    func changedSiblingsPreventPlacementAndReplay(landed: Bool) async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3)
+        f.bar.directMoveInitiator = { _, _ in false }
+        var checked = false
+        f.bar.singleWindowMoveInitiator = { [weak f] _, _ in
+            if landed { f?.source = 2 }
+            return SingleWindowDesktopMove.Assignment(siblings: [602]) { outcome in
+                #expect(outcome == (landed ? .landed : .unchanged))
+                checked = true
+                return false
+            }
+        }
+        f.bar.onDirectTransfer = { _, _, _, _ in Issue.record("Ambiguous transfer") }
+        f.bar.onDidMoveWindow = { _, _, _ in Issue.record("Ambiguous placement") }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--follow")
+        #expect(checked && !reply.ok && f.current == 1 && f.requests.isEmpty)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func processRouteSkipsWindowRequestButStillChecksLanding(eligible: Bool, dual: Bool) async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3)
+        if dual { f.connectSecondDisplay() }
+        f.bar.directMoveInitiator = { _, _ in
+            Issue.record("The rejected bridge must not be sent")
+            return false
+        }
+        var submissions = 0
+        var completions = 0
+        f.bar.singleWindowMoveInitiator = { [weak f] window, target in
+            #expect(window.windowID == 601 && target == 102)
+            submissions += 1
+            guard eligible else { return nil }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { f?.source = 2 }
+            return Self.accepted
+        }
+        f.bar.onDidMoveWindow = { [weak f] _, _, display in
+            #expect(f?.source == 2)
+            #expect(f?.displayID == display)
+            completions += 1
+        }
+        let result = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(submissions == 1 && result.ok == eligible && f.current == 1)
+        #expect(completions == (eligible ? 1 : 0))
+        #expect(f.requests == (eligible ? [] : [102]))
+    }
+
+    @Test func partialDisplaySnapshotNeverAssignsTheProcess() async {
+        let f = Fixture()
+        f.connectSecondDisplay(includeOther: false)
+        f.bar.directMoveInitiator = { _, _ in Issue.record("Unexpected window request"); return false }
+        f.bar.singleWindowMoveInitiator = { _, _ in Issue.record("Missing display"); return nil }
+        let result = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!result.ok && f.requests == [102])
+    }
+
+    @Test(arguments: [true, false])
+    func changeOnOtherDisplayDuringAssignmentPreventsPlacementOrReplay(landed: Bool) async {
+        let f = Fixture()
+        f.connectSecondDisplay()
+        var submissions = 0
+        f.bar.directMoveInitiator = { _, _ in Issue.record("Unexpected window request"); return false }
+        f.bar.singleWindowMoveInitiator = { [weak f] _, _ in
+            submissions += 1
+            if landed { f?.source = 2 }
+            f?.connectSecondDisplay(otherCurrent: 202)
+            return Self.accepted
+        }
+        f.bar.onDidMoveWindow = { _, _, _ in Issue.record("Stale placement") }
+        f.bar.onDirectTransfer = { _, _, _, _ in Issue.record("Stale transfer") }
+        let result = await f.run("move-to-space", "2", "--window", "601", "--follow")
+        #expect(!result.ok && submissions == 1 && f.requests.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func staySubmitsOnlyTheSelectedMethod(useProcess: Bool) async {
+        let f = Fixture()
+        f.setEnvironment(minor: useProcess ? 3 : 2)
+        f.current = 3
+        var events: [String] = []
+        f.bar.directMoveInitiator = { [weak f] _, _ in
+            events.append("direct")
+            f?.source = 2
+            return true
+        }
+        f.bar.singleWindowMoveInitiator = { [weak f] window, target in
+            #expect(window.windowID == 601 && window.pid == 960 && target == 102)
+            events.append("single")
+            f?.source = 2
+            return Self.accepted
+        }
+        f.bar.onDirectTransfer = { window, from, to, _ in
+            #expect(window.windowID == 601 && from == "space-1" && to == "space-2")
+            events.append("transfer")
+        }
+        f.bar.onDidMoveWindow = { _, _, _ in events.append("placed") }
+        f.bar.focusInitiator = { _, _, _ in Issue.record("Stay must not activate a window") }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(reply == .success("Moved Example to Desktop 2\n"))
+        #expect(f.current == 3 && f.source == 2 && f.requests.isEmpty)
+        #expect(events == [useProcess ? "single" : "direct", "transfer", "placed"])
+    }
+
+    @Test
+    func disconnectDuringWindowRequestCannotStartAnotherMethod() async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3, displays: 2)
+        var submissions = 0
+        f.bar.directMoveInitiator = { [weak f] _, _ in
+            submissions += 1
+            f?.setEnvironment(minor: 3)
+            return true
+        }
+        f.bar.singleWindowMoveInitiator = { _, _ in
+            Issue.record("The original display configuration changed")
+            return nil
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!reply.ok && submissions == 1 && f.requests.isEmpty)
+    }
+
+    @Test
+    func singleWindowFollowWaitsForArrivalBeforeSwitchingAndFocusing() async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3)
+        f.current = 3
+        f.bar.directMoveInitiator = { _, _ in false }
+        var events: [String] = []
+        f.bar.singleWindowMoveInitiator = { [weak f] _, _ in
+            events.append("submitted")
+            var reads = 0
+            f?.bar.windowSpaceIDsProvider = { [weak f] _ in
+                reads += 1
+                if reads == 1 { return [101] }
+                if reads == 2 {
+                    f?.source = 2
+                    events.append("arrived")
+                }
+                return [102]
+            }
+            return Self.accepted
+        }
+        f.bar.switchInitiator = { [weak f] target, _ in
+            events.append("switch")
+            f?.requests.append(target)
+            f?.current = Int(target) - 100
+        }
+        f.bar.focusInitiator = { window, destination, _ in
+            #expect(window.windowID == 601 && destination == 102)
+            events.append("focus")
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--follow")
+        #expect(reply.ok && f.current == 2 && f.requests == [102])
+        #expect(events == ["submitted", "arrived", "switch", "focus"])
+    }
+
+    @Test(arguments: [false, true])
+    func declinedOrUnchangedSingleWindowMoveDragsOnce(submitted: Bool) async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3)
+        f.bar.directMoveInitiator = { _, _ in false }
+        var attempts = 0
+        f.bar.singleWindowMoveInitiator = { _, _ in
+            attempts += 1
+            return submitted ? Self.accepted : nil
+        }
+        f.bar.moveInitiator = { [weak f] window, target, _, _, finish in
+            #expect(window.windowID == 601)
+            f?.requests.append(target)
+            f?.source = 2
+            finish(true)
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(reply.ok && attempts == 1 && f.requests == [102] && f.current == 1)
+    }
+
+    @Test
+    func pauseCancelsSingleWindowVerificationAndAllowsANewMove() async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3)
+        f.bar.directMoveInitiator = { _, _ in false }
+        var attempts = 0
+        f.bar.singleWindowMoveInitiator = { [weak f] _, _ in
+            attempts += 1
+            DispatchQueue.main.async { f?.bar.setPaused(true); f?.bar.setPaused(false) }
+            return Self.accepted
+        }
+        f.bar.onDidMoveWindow = { _, _, _ in Issue.record("Cancelled placement") }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!reply.ok && attempts == 1 && f.requests.isEmpty)
+        f.bar.onDidMoveWindow = nil
+        f.setEnvironment(minor: 3, displays: 2)
+        f.bar.directMoveInitiator = { [weak f] _, _ in f?.source = 2; return true }
+        let retry = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(retry.ok && attempts == 1 && f.requests.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func unconfirmedSingleWindowMoveCannotDragOrUpdateSlots(movedElsewhere: Bool) async {
+        let f = Fixture()
+        f.setEnvironment(minor: 3)
+        f.bar.directMoveInitiator = { _, _ in false }
+        var attempts = 0
+        f.bar.singleWindowMoveInitiator = { [weak f] _, _ in
+            attempts += 1
+            f?.bar.windowSpaceIDsProvider = { _ in movedElsewhere ? [103] : [101, 102] }
+            return Self.accepted
+        }
+        f.bar.onDirectTransfer = { _, _, _, _ in Issue.record("Unconfirmed transfer") }
+        f.bar.onDidMoveWindow = { _, _, _ in Issue.record("Unconfirmed placement") }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--follow")
+        #expect(!reply.ok && attempts == 1 && f.current == 1 && f.requests.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func changedSourceOwnerBlocksSingleWindowMoveAndDrag(directSubmitted: Bool) async {
+        let f = Fixture()
+        f.bar.directMoveInitiator = { [weak f] _, _ in
+            // Membership still reports the source, but the window number now belongs to another process.
+            f?.bar.liveWindowResolver = { _, _, _, _ in
+                SpaceBarWindowRef(windowID: 601, pid: 961, title: "", ownerName: "Other")
+            }
+            return directSubmitted
+        }
+        f.bar.singleWindowMoveInitiator = { _, _ in
+            Issue.record("The original window no longer exists")
+            return nil
+        }
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(!reply.ok && f.requests.isEmpty)
     }
 
     @Test
