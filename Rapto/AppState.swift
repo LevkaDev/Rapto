@@ -1309,6 +1309,11 @@ class AppState: ObservableObject {
             guard let self, let screen = self.screenManager.screen(for: screenID) else { return nil }
             return self.spaceManager.authoritativeSpaceID(forDisplayID: self.screenManager.displayIdentifier(for: screen))
         }
+        self.autoTilingService?.windowsOnOtherDesktops = { [weak self] ids, screenID in
+            guard let self, let screen = self.screenManager.screen(for: screenID) else { return [] }
+            let displayID = self.screenManager.displayIdentifier(for: screen)
+            return self.spaceManager.windowsNotOnCurrentDesktop(among: ids, displayID: displayID)
+        }
         self.autoTilingService?.syncSpacesBeforeRedistribution = { [weak self] in
             guard let self, !self.isPaused else { return false }
             return self.spaceManager.syncSpacesResult() != .unavailable

@@ -2,14 +2,8 @@
 
 ## Version 6.12
 
-### New
--
-
-### Improvements
--
-
-### Fixes
--
+### Fixes: Auto Tiling
+- In Auto Tiling, windows no longer briefly expand or swap sides when you exit full-screen video.
 
 ---
 

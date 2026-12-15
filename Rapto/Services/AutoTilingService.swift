@@ -76,6 +76,50 @@ class AutoTilingService: ObservableObject {
     /// A nil value requests a live refresh without a saved layout.
     private var pendingRedistributions: [String: String?] = [:]
 
+    // MARK: - Workaround: Incomplete window lists after full-screen video
+    // Cause: A player can still be classified as full screen after its desktop reappears.
+    // Context: Keep the saved slots until the player returns or the window check times out.
+
+    private struct FullScreenReturn {
+        let spaceID: String
+        let deadline: ContinuousClock.Instant
+        var confirmExtraWindowsAfter: ContinuousClock.Instant?
+    }
+    private var fullScreenReturns: [String: FullScreenReturn] = [:]
+    var windowsOnOtherDesktops: ((Set<CGWindowID>, String) -> Set<CGWindowID>)?
+
+    func beginFullScreenReturn(forScreenID screenID: String, spaceID: String, now: ContinuousClock.Instant = .now) {
+        guard activeScreens.contains(screenID) else { return }
+        // Allow for the desktop animation and a stale two-second classification.
+        // The regular window check retries every half second without extending this deadline.
+        fullScreenReturns[screenID] = FullScreenReturn(spaceID: spaceID, deadline: now + .seconds(3.5))
+    }
+
+    private func shouldWaitForFullScreenReturn(
+        _ restore: FullScreenReturn, screenID: String, saved: SavedLayoutInfo,
+        eligibleIDs: Set<CGWindowID>, layoutManager: WindowLayoutManager
+    ) -> Bool {
+        let now = ContinuousClock.now
+        guard now < restore.deadline, WindowInfo.currentBootTime > 0,
+              saved.bootTime == WindowInfo.currentBootTime else { return false }
+        let expected = Set(saved.slots.flatMap { $0.groupWindowIDs ?? [] })
+        guard !expected.isEmpty else { return false }
+        let missing = expected.subtracting(eligibleIDs)
+        if !missing.isEmpty {
+            // Closing the player or switching away while it stays on its own
+            // full-screen desktop should let the remaining windows tile immediately.
+            let live = missing.intersection(layoutManager.existingWindowIDs())
+            guard !live.isEmpty else { return false }
+            let elsewhere = windowsOnOtherDesktops?(live, screenID) ?? []
+            return !live.isSubset(of: elsewhere)
+        }
+        // An extra video surface can briefly coexist with the original player.
+        guard eligibleIDs != expected else { return false }
+        if let confirmAfter = restore.confirmExtraWindowsAfter { return now < confirmAfter }
+        fullScreenReturns[screenID]?.confirmExtraWindowsAfter = now + .milliseconds(350)
+        return true
+    }
+
     /// Two visits to the same desktop can have different layouts. Only invalidate the
     /// screen that switched, even though the animation timer is shared by all screens.
     private var desktopGenerations: [String: UInt64] = [:]
@@ -88,6 +132,7 @@ class AutoTilingService: ObservableObject {
 
     func invalidateDesktopWork(forScreenID screenID: String) {
         desktopGenerations[screenID, default: 0] &+= 1
+        fullScreenReturns.removeValue(forKey: screenID)
         dockGroups.removeValue(forKey: screenID)
         frameChecks.removeValue(forKey: screenID)
         pendingRedistributions.removeValue(forKey: screenID)
@@ -1364,6 +1409,10 @@ class AutoTilingService: ObservableObject {
     /// Sync layout after windows are removed from a SPECIFIC screen only
     /// This is the per-screen version to avoid cross-monitor redistribution
     func syncLayoutAfterWindowRemovalForScreen(screenID: String, visibleWindowIDs: Set<CGWindowID>) {
+        if fullScreenReturns[screenID] != nil {
+            queueRedistribution(forScreenID: screenID, savedSpaceID: fullScreenReturns[screenID]?.spaceID)
+            return
+        }
         guard !spaceChangeInProgress, UserSession.isActive else {
             logger.debug("Skipping syncLayoutAfterWindowRemovalForScreen - Space change in progress or session in background")
             return
@@ -1651,7 +1700,9 @@ class AutoTilingService: ObservableObject {
     /// Redistribute windows on a specific screen
     /// Selects template based on window count and uses smart grouping
     /// If savedSpaceID is provided, tries to restore saved layout first (preserves window order on Space return)
-    func redistributeWindows(forScreenID screenID: String, savedSpaceID: String? = nil) {
+    func redistributeWindows(forScreenID screenID: String, savedSpaceID requestedSpaceID: String? = nil) {
+        let fullScreenReturn = fullScreenReturns[screenID]
+        let savedSpaceID = requestedSpaceID ?? fullScreenReturn?.spaceID
         logger.info("redistributeWindows called for screen \(screenID), savedSpaceID: \(savedSpaceID ?? "nil")")
 
         guard activeScreens.contains(screenID) else { return }
@@ -1685,12 +1736,6 @@ class AutoTilingService: ObservableObject {
             return
         }
         
-        layoutManager.setMode(.redistributing)
-        
-        // Clear manual modifications flag since we're recalculating layout
-        // User resize modifications are lost when window count changes
-        layoutManager.clearManualModifications(forScreenID: screenID)
-        
         let savedLayout = savedSpaceID.flatMap { layoutManager.loadSavedLayoutInfo(forSpaceID: $0, screenID: screenID) }
         let preservedIDs = preservedWindowIDs(forScreenID: screenID)
         
@@ -1699,6 +1744,11 @@ class AutoTilingService: ObservableObject {
         
         let windowsOnScreen = filterWindowsOnScreen(allWindows, screen: screen)
         
+        if fullScreenReturn != nil, let savedLayout {
+            for window in savedLayout.orderedMembers(in: windowsOnScreen).values.joined() {
+                WindowClassifier.shared.invalidateFullScreen(for: window)
+            }
+        }
         let eligibleWindows: [WindowInfo]
         if let isWindowEligibleOverride {
             eligibleWindows = windowsOnScreen.filter(isWindowEligibleOverride)
@@ -1714,9 +1764,20 @@ class AutoTilingService: ObservableObject {
         
         logger.info("Screen \(screenID): \(eligibleWindows.count) eligible windows")
 
+        let eligibleIDs = Set(eligibleWindows.map(\.windowID))
+        if let fullScreenReturn, fullScreenReturn.spaceID == savedSpaceID, let savedLayout,
+           shouldWaitForFullScreenReturn(fullScreenReturn, screenID: screenID, saved: savedLayout,
+                                         eligibleIDs: eligibleIDs, layoutManager: layoutManager) {
+            debugLog("AutoTiling", " Waiting for saved windows after full screen on screen \(screenID)")
+            queueRedistribution(forScreenID: screenID, savedSpaceID: savedSpaceID)
+            return
+        }
+        fullScreenReturns.removeValue(forKey: screenID)
+        layoutManager.setMode(.redistributing)
+        layoutManager.clearManualModifications(forScreenID: screenID)
+
         // Activation or a simultaneous addition/removal can bypass the removal-only sync.
         let liveSlots = layoutManager.state(forScreenID: screenID).slots
-        let eligibleIDs = Set(eligibleWindows.map(\.windowID))
         rememberMinimizedMembers(in: liveSlots, visibleIDs: eligibleIDs, screenID: screenID)
         defer { discardDockPositions(eligibleIDs, on: screenID) }
         
@@ -1986,6 +2047,11 @@ class AutoTilingService: ObservableObject {
                     groupedFrontWindowsToRaise.append(activeWindow)
                 }
             }
+        }
+
+        if fullScreenReturn != nil, savedLayoutInfo != nil {
+            // macOS may already have put the original pair back in its saved frames.
+            batchTargets.removeAll { AccessibilityService.framesMatch($0.window.frame, $0.frame) }
         }
 
         var startedTransition = false
