@@ -99,6 +99,7 @@ nonisolated struct DisplaySpaceInfo: Equatable, Sendable {
     let spaceIDs: [String]
     let currentSpaceID: String
     let currentSpaceIndex: Int
+    var isFullScreen = false
 }
 
 nonisolated struct SpaceSnapshot: Equatable, Sendable {
@@ -134,8 +135,8 @@ class SpaceManager: ObservableObject {
     /// Called when the active Space changes (passes primary display's space ID for backward compatibility)
     var onSpaceChanged: ((String) -> Void)?
     
-    /// Called when Space changes on any display (passes displayID and new spaceID)
-    var onDisplaySpaceChanged: ((String, String) -> Void)?
+    /// Display ID, destination Space ID and whether this display is returning from full screen.
+    var onDisplaySpaceChanged: ((String, String, Bool) -> Void)?
 
     /// Called when the ordered regular (non-fullscreen) desktop IDs change for a display.
     var onRegularSpacesOrderUpdated: ((String, [String]) -> Void)?
@@ -512,7 +513,10 @@ class SpaceManager: ObservableObject {
             }
             for change in changedDisplays {
                 logger.info("Display \(change.displayID) Space changed: \(change.previousSpaceID ?? "none") -> \(change.newSpaceID)")
-                onDisplaySpaceChanged?(change.displayID, change.newSpaceID)
+                let fromFullScreen = previousDisplaySpaces[change.displayID]?.isFullScreen == true
+                    && newDisplaySpaces[change.displayID]?.isFullScreen == false
+                    && newDisplaySpaces[change.displayID]?.spaceIDs.contains(change.newSpaceID) == true
+                onDisplaySpaceChanged?(change.displayID, change.newSpaceID, fromFullScreen)
             }
             for displayID in newDisplayOrder {
                 guard let info = newDisplaySpaces[displayID] else { continue }
@@ -581,6 +585,7 @@ class SpaceManager: ObservableObject {
             let displayID = displayInfo["Display Identifier"] as? String ?? "display-\(displayIndex)"
 
             var displaySpaceIDs: [String] = []
+            var fullScreenIDs = Set<String>()
             var canonicalKeyByNumericID: [UInt64: String] = [:]
             for space in spaces {
                 // Type 0 = regular desktop, Type 4 = fullscreen app
@@ -594,6 +599,8 @@ class SpaceManager: ObservableObject {
                     }
                     if spaceType == 0 {
                         displaySpaceIDs.append(spaceID)
+                    } else if spaceType == 4 {
+                        fullScreenIDs.insert(spaceID)
                     }
                 }
             }
@@ -624,7 +631,8 @@ class SpaceManager: ObservableObject {
                 displayID: displayID,
                 spaceIDs: displaySpaceIDs,
                 currentSpaceID: displayCurrentSpaceID,
-                currentSpaceIndex: displayCurrentIndex
+                currentSpaceIndex: displayCurrentIndex,
+                isFullScreen: currentSpaceInfo["type"] as? Int == 4 || fullScreenIDs.contains(displayCurrentSpaceID)
             )
             newDisplaySpaces[displayID] = info
             newDisplayOrder.append(displayID)
@@ -634,7 +642,8 @@ class SpaceManager: ObservableObject {
             for id in mapping.displayIDs where !id.isEmpty && id != shared.displayID {
                 newDisplaySpaces[id] = DisplaySpaceInfo(
                     displayID: id, spaceIDs: shared.spaceIDs,
-                    currentSpaceID: shared.currentSpaceID, currentSpaceIndex: shared.currentSpaceIndex
+                    currentSpaceID: shared.currentSpaceID, currentSpaceIndex: shared.currentSpaceIndex,
+                    isFullScreen: shared.isFullScreen
                 )
             }
         }

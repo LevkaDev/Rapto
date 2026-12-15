@@ -93,6 +93,129 @@ struct AutoTilingDesktopReturnTests {
         }
     }
 
+    @Test("Exiting full screen never expands the right window into the left slot while the player returns")
+    func playerReturns() throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.switchTo("A")
+        let right = scene.windows[1]
+        scene.service.enumerateWindowsProvider = { [right] }
+        let screen = try #require(scene.app.screenManager.screen(for: scene.screenID))
+        scene.app.restoreAutoTilingLayoutOnSpaceReturn(spaceID: "A", screenID: scene.screenID, screen: screen, fromFullScreen: true)
+        #expect(scene.writes.isEmpty)
+        #expect(scene.layout.operationMode == .idle)
+        scene.service.enumerateWindowsProvider = { [windows = scene.windows] in Array(windows.reversed()) }
+        scene.service.runPendingRedistributions()
+        scene.expectAUnchanged()
+        let slots = scene.layout.state(forScreenID: scene.screenID).slots
+        #expect(slots.map { $0.primaryWindow?.windowID } == scene.windows.map(\.windowID))
+    }
+
+    @Test("A transient player overlay must not change a two-window layout to three slots")
+    func extraPlayerWindow() throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.switchTo("A")
+        let player = scene.windows[0]
+        let overlay = WindowInfo(windowID: 910003, ownerPID: player.ownerPID, title: "Video",
+                                 ownerName: player.ownerName, bundleIdentifier: player.bundleIdentifier, frame: player.frame)
+        scene.service.enumerateWindowsProvider = { [windows = scene.windows] in windows + [overlay] }
+        scene.service.beginFullScreenReturn(forScreenID: scene.screenID, spaceID: "A")
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "A")
+        #expect(scene.writes.isEmpty)
+        scene.service.enumerateWindowsProvider = { [windows = scene.windows] in windows }
+        scene.service.runPendingRedistributions()
+        scene.expectAUnchanged()
+    }
+
+    @Test("A temporarily ineligible player gets only one correction and its neighbor never moves")
+    func staleFullScreenStatus() throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.switchTo("A")
+        let player = scene.windows[0].with(frame: scene.frames[0].offsetBy(dx: 30, dy: 0))
+        let right = scene.windows[1]
+        scene.service.enumerateWindowsProvider = { [player, right] }
+        scene.service.isWindowEligibleOverride = { $0.windowID == right.windowID }
+        scene.service.beginFullScreenReturn(forScreenID: scene.screenID, spaceID: "A")
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "A")
+        scene.service.redistributeNow(forScreenID: scene.screenID)
+        scene.service.syncLayoutAfterWindowRemovalForScreen(screenID: scene.screenID, visibleWindowIDs: [right.windowID])
+        scene.service.runPendingRedistributions()
+        #expect(scene.writes.isEmpty)
+        scene.service.isWindowEligibleOverride = { _ in true }
+        scene.service.runPendingRedistributions()
+        #expect(scene.writes == [player.windowID])
+        #expect(scene.layout.state(forScreenID: scene.screenID).slots.map(\.frame) == scene.frames)
+    }
+
+    @Test("A closed window or expired wait lets a one-window desktop expand", arguments: [false, true])
+    func realRemoval(expired: Bool) throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.switchTo("A")
+        let right = scene.windows[1]
+        scene.service.enumerateWindowsProvider = { [right] }
+        scene.service.allTemplates = [PredefinedTemplates.full, scene.template]
+        scene.service.preferences.templateFor1Window = PredefinedTemplates.full.id
+        if !expired { scene.layout.existingWindowIDs = { [right.windowID] } }
+        let start = ContinuousClock.now - .seconds(expired ? 10 : 0)
+        scene.service.beginFullScreenReturn(forScreenID: scene.screenID, spaceID: "A", now: start)
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "A")
+        #expect(scene.writes == [right.windowID])
+        #expect(scene.layout.state(forScreenID: scene.screenID).slots.count == 1)
+    }
+
+    @Test("Switching away while the player stays in full screen does not delay tiling")
+    func playerOnAnotherDesktop() throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.switchTo("A")
+        let right = scene.windows[1]
+        scene.service.enumerateWindowsProvider = { [right] }
+        scene.service.windowsOnOtherDesktops = { [id = scene.windows[0].windowID, display = scene.screenID] ids, screenID in
+            #expect(screenID == display)
+            #expect(ids == [id])
+            return [id]
+        }
+        scene.service.beginFullScreenReturn(forScreenID: scene.screenID, spaceID: "A")
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "A")
+        #expect(scene.writes == [right.windowID])
+    }
+
+    @Test("Switching desktops discards an incomplete full-screen restore")
+    func leaveDuringExit() throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.switchTo("A")
+        scene.service.enumerateWindowsProvider = { [] }
+        scene.service.beginFullScreenReturn(forScreenID: scene.screenID, spaceID: "A")
+        scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "A")
+        scene.switchTo("B")
+        scene.service.enumerateWindowsProvider = { [windows = scene.windows] in windows }
+        scene.service.runPendingRedistributions()
+        #expect(!scene.layout.state(forScreenID: scene.screenID).isActive)
+        scene.service.redistributeNow(forScreenID: scene.screenID)
+        #expect(scene.writes.count == 2)
+    }
+
+    @Test("Only stale full-screen exclusions of the same process are invalidated")
+    func fullScreenCache() throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        let classifier = WindowClassifier()
+        let player = scene.windows[0]
+        classifier.cacheClassification(.notTilable(.fullscreen), for: player.windowID, pid: player.ownerPID)
+        classifier.invalidateFullScreen(for: player)
+        #expect(classifier.getCachedClassification(for: player.windowID) == nil)
+        classifier.cacheClassification(.notTilable(.fullscreen), for: player.windowID, pid: player.ownerPID + 1)
+        classifier.invalidateFullScreen(for: player)
+        #expect(classifier.getCachedClassification(for: player.windowID) == .notTilable(.fullscreen))
+        classifier.cacheClassification(.notTilable(.modal), for: player.windowID, pid: player.ownerPID)
+        classifier.invalidateFullScreen(for: player)
+        #expect(classifier.getCachedClassification(for: player.windowID) == .notTilable(.modal))
+    }
+
     @Test("Returning to a 70/30 desktop cancels the previous desktop's queued redistribution")
     func quickReturn() async throws {
         let scene = try Scene()

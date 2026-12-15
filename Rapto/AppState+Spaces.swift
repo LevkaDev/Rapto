@@ -31,8 +31,8 @@ extension AppState {
             self?.handleSpaceChanged(to: newSpaceID)
         }
         
-        spaceManager.onDisplaySpaceChanged = { [weak self] displayID, newSpaceID in
-            self?.handleDisplaySpaceChanged(displayID: displayID, to: newSpaceID)
+        spaceManager.onDisplaySpaceChanged = { [weak self] displayID, newSpaceID, fromFullScreen in
+            self?.handleDisplaySpaceChanged(displayID: displayID, to: newSpaceID, fromFullScreen: fromFullScreen)
         }
 
         spaceManager.onRegularSpacesOrderUpdated = { [weak self] displayID, regularSpaceIDs in
@@ -125,7 +125,7 @@ extension AppState {
         objectWillChange.send()
     }
     
-    func handleDisplaySpaceChanged(displayID: String, to newSpaceID: String) {
+    func handleDisplaySpaceChanged(displayID: String, to newSpaceID: String, fromFullScreen: Bool = false) {
         // The login window's desktop shows up here during a user switch; the return is reconciled in resyncWindowsAfterSessionReturn
         guard UserSession.isActive else { return }
         let screenForDisplay = screenManager.screen(forDisplayID: displayID)
@@ -196,6 +196,10 @@ extension AppState {
         if modeChanged || needsImportedLayout {
             debugLog("AppState", " Display \(displayID): Applying \(screenConfig.mode.displayName) on desktop \(newSpaceID)")
             handleModeChange(to: screenConfig.mode, for: screen, inheritAutoTilingLayout: false)
+            if fromFullScreen, screenConfig.mode == .autoTiling {
+                // handleModeChange restarts the service before its delayed restore.
+                autoTilingService?.beginFullScreenReturn(forScreenID: screenID, spaceID: newSpaceID)
+            }
         } else if isNewDisplay {
             debugLog("AppState", " Display \(displayID): New display detected, mode=\(screenConfig.mode.displayName) - starting services without clearing layout")
             startServicesForScreen(screenID: screenID, mode: screenConfig.mode, screen: screen)
@@ -213,7 +217,7 @@ extension AppState {
             case .autoTiling:
                 if autoTilingService?.isActive(forScreenID: screenID) ?? false {
                     // Restore saved layout with custom frames if user had resized windows
-                    restoreAutoTilingLayoutOnSpaceReturn(spaceID: newSpaceID, screenID: screenID, screen: screen)
+                    restoreAutoTilingLayoutOnSpaceReturn(spaceID: newSpaceID, screenID: screenID, screen: screen, fromFullScreen: fromFullScreen)
                 }
                 groupIndicatorManager?.updateIndicators()
                 
@@ -677,7 +681,7 @@ extension AppState {
     
     /// Restore auto-tiling layout on Space return, preserving manual resize modifications
     /// Only repositions windows if user had resized and window count matches
-    func restoreAutoTilingLayoutOnSpaceReturn(spaceID: String, screenID: String, screen: NSScreen) {
+    func restoreAutoTilingLayoutOnSpaceReturn(spaceID: String, screenID: String, screen: NSScreen, fromFullScreen: Bool = false) {
         debugLog("AppState", " restoreAutoTilingLayoutOnSpaceReturn: space='\(spaceID)', screen='\(screenID)'")
         
         // Clear the AXUIElement cache before restoring: after being away from a Space,
@@ -700,6 +704,14 @@ extension AppState {
                 _ = autoTilingService?.consumePendingSavedGaps(forScreenID: screenID, spaceID: spaceID)
                 autoTilingService?.updateKnownWindowsWithoutRedistribute()
             }
+            return
+        }
+        if fromFullScreen, let service = autoTilingService {
+            // Use the same guarded restore as a mode change, even if a temporary
+            // video window makes the visible count look right during the animation.
+            service.beginFullScreenReturn(forScreenID: screenID, spaceID: spaceID)
+            service.redistributeWindows(forScreenID: screenID, savedSpaceID: spaceID)
+            markVisibleAreaSynced(spaceID: spaceID, screenID: screenID)
             return
         }
         let savedInfo = loaded.info

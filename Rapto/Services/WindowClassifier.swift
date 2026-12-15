@@ -124,6 +124,16 @@ class WindowClassifier {
         return classification
     }
 
+    /// Full-screen video can end before the two-second classification cache expires.
+    /// Recheck only the returning window, leaving other exclusions in place.
+    func invalidateFullScreen(for window: WindowInfo) {
+        cacheQueue.sync {
+            guard let entry = cache[window.windowID], entry.pid == window.ownerPID,
+                  entry.classification.reasons.contains(.fullscreen) else { return }
+            cache.removeValue(forKey: window.windowID)
+        }
+    }
+
     /// Clears a cached `.axUnavailable` result for one window before a deferred retry, leaving
     /// `.tilable` and `.notTilable` entries untouched.
     func invalidateAXUnavailable(for windowID: CGWindowID) {
