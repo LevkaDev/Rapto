@@ -652,6 +652,7 @@ final class WindowFlowController {
         let iconPixels: CGFloat = hasLivePreviews ? 128 : 512
         var icons: [pid_t: CGImage] = [:]
         var freshSCTitles: [CGWindowID: String] = [:]
+        titleCache = WindowTitleResolver.accessibleTitles(titleCache, for: ordered)
         let items: [WindowFlowItem] = ordered.map { rawEntry in
             var entry = rawEntry
             // Prefer fresh ScreenCaptureKit title over cached title when CGWindowList lacked one
@@ -691,9 +692,7 @@ final class WindowFlowController {
         let openIDs = Set(items.map(\.id))
         thumbnails = thumbnails.filter { openIDs.contains($0.key) }
         thumbnailAccessedAt = thumbnailAccessedAt.filter { openIDs.contains($0.key) }
-        titleCache = titleCache
-            .filter { openIDs.contains($0.key) }
-            .merging(freshSCTitles) { _, new in new }
+        titleCache.merge(freshSCTitles) { _, new in new }
 
         var heroImage: CGImage?
         var screenShot: CGImage?
@@ -902,9 +901,10 @@ final class WindowFlowController {
         if !untitled.isEmpty {
             let windowsByPID = Dictionary(grouping: untitled, by: \.window.pid).mapValues { Set($0.map(\.id)) }
             Task { [weak self, weak view] in
-                let resolved = await Task.detached(priority: .userInitiated) {
+                let titles = await Task.detached(priority: .userInitiated) {
                     WindowTitleResolver.titles(for: windowsByPID)
                 }.value
+                let resolved = WindowTitleResolver.accessibleTitles(titles, for: untitled)
                 guard !resolved.isEmpty, let self else { return }
                 self.titleCache.merge(resolved) { _, new in new }
                 guard self.openGeneration == generation, self.stripView === view else { return }

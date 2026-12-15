@@ -4,7 +4,7 @@
 //
 //  Theme-aware interactive floating notice shown for conflicting macOS Spaces settings
 //  (auto-rearrange Spaces on reorder, or "Displays have separate Spaces" off on 2+ displays).
-//  Offers direct access to System Settings and a permanent "Don't Show Again" option.
+//  Also used for session-only window access reminders with a simple Dismiss action.
 //
 
 import AppKit
@@ -13,6 +13,7 @@ import SwiftUI
 @MainActor
 final class MacOSSpacesNotice {
     private var panel: NSPanel?
+    var isVisible: Bool { panel?.isVisible == true }
     private var hideWork: DispatchWorkItem?
     private var generation: Int = 0
     private var isHovered = false
@@ -26,7 +27,7 @@ final class MacOSSpacesNotice {
         below anchor: NSRect,
         on screen: NSScreen,
         onOpenSettings: @escaping () -> Void,
-        onDontShowAgain: @escaping () -> Void
+        onDontShowAgain: (() -> Void)? = nil
     ) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
 
@@ -42,9 +43,11 @@ final class MacOSSpacesNotice {
                 self?.hide()
                 onOpenSettings()
             },
-            onDontShowAgain: { [weak self] in
+            settingsTitle: onDontShowAgain == nil ? "Open System Settings…" : "Open Settings…",
+            dismissTitle: onDontShowAgain == nil ? "Dismiss" : "Don't Show Again",
+            onDismiss: { [weak self] in
                 self?.hide()
-                onDontShowAgain()
+                onDontShowAgain?()
             },
             onClose: { [weak self] in
                 self?.hide()
@@ -164,7 +167,9 @@ private struct MacOSSpacesNoticeView: View {
     let title: String
     let detail: String
     let onOpenSettings: () -> Void
-    let onDontShowAgain: () -> Void
+    let settingsTitle: String
+    let dismissTitle: String
+    let onDismiss: () -> Void
     let onClose: () -> Void
     let onHoverChanged: (Bool) -> Void
 
@@ -224,13 +229,13 @@ private struct MacOSSpacesNoticeView: View {
 
                 HStack(spacing: 8) {
                     if isNeumorphic {
-                        Button("Open Settings…", action: onOpenSettings)
+                        Button(settingsTitle, action: onOpenSettings)
                             .buttonStyle(NeuButtonStyle(kind: .primary, compact: true))
-                        Button("Don't Show Again", action: onDontShowAgain)
+                        Button(dismissTitle, action: onDismiss)
                             .buttonStyle(NeuButtonStyle(compact: true))
                     } else {
                         Button(action: onOpenSettings) {
-                            Text("Open Settings…")
+                            Text(settingsTitle)
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 11)
@@ -243,8 +248,8 @@ private struct MacOSSpacesNoticeView: View {
                         }
                         .buttonStyle(.plain)
 
-                        Button(action: onDontShowAgain) {
-                            Text("Don't Show Again")
+                        Button(action: onDismiss) {
+                            Text(dismissTitle)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.primary)
                                 .padding(.horizontal, 11)

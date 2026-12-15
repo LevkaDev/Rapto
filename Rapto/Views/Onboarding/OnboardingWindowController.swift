@@ -9,15 +9,16 @@ import SwiftUI
 import AppKit
 
 @MainActor
-final class OnboardingWindowController {
+final class OnboardingWindowController: NSObject, NSWindowDelegate {
     
     static let shared = OnboardingWindowController()
     
     private var window: NSWindow?
     private var hostingController: NSHostingController<AnyView>?
-    private var closeObserver: NSObjectProtocol?
+    private weak var appState: AppState?
+    private var activationObserver: NSObjectProtocol?
     
-    private init() {}
+    private override init() { super.init() }
     
     func show(appState: AppState) {
         if let existingWindow = window {
@@ -63,45 +64,66 @@ final class OnboardingWindowController {
         newWindow.center()
         newWindow.isReleasedWhenClosed = false
         
-        // Normal level to allow system dialogs (Accessibility, Screen Recording) to appear on top
-        newWindow.level = .normal
-        
-        // Showing it again from another desktop brings it there instead of raising it where it was opened
-        newWindow.collectionBehavior = [.moveToActiveSpace]
-        
-        // Closing with the red button doesn't finish onboarding, but lets Settings → Show Onboarding open it again
-        closeObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: newWindow,
+        // Keep setup visible without taking keyboard focus back from the app the user clicked.
+        newWindow.hidesOnDeactivate = false
+        newWindow.level = .floating
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
             queue: .main
-        ) { [weak self] _ in
+        ) { [weak newWindow] notification in
             MainActor.assumeIsolated {
-                self?.didClose()
-                appState.isOnboardingVisible = false
+                guard let newWindow else { return }
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let level = Self.level(forFrontmostApp: app?.bundleIdentifier)
+                guard newWindow.level != level else { return }
+                newWindow.level = level
+                // Changing levels alone can leave setup in front of an already open Settings window.
+                if level == .normal, newWindow.isVisible, !newWindow.isMiniaturized {
+                    newWindow.orderBack(nil)
+                }
             }
         }
         
+        // Showing it again from another desktop brings it there instead of raising it where it was opened
+        newWindow.collectionBehavior = [.moveToActiveSpace]
+
+        self.appState = appState
+        newWindow.delegate = self
         self.window = newWindow
         newWindow.makeKeyAndOrderFront(nil)
         NSApp.activate()
     }
     
-    func bringToFront() {
-        guard let window else { return }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+    static func level(forFrontmostApp bundleID: String?) -> NSWindow.Level {
+        switch bundleID {
+        case "com.apple.systempreferences", "com.apple.SecurityAgent",
+             "com.apple.UserNotificationCenter", "com.apple.coreservices.uiagent":
+            .normal
+        default:
+            .floating
+        }
     }
 
     func close() {
         window?.close()
     }
     
-    private func didClose() {
-        if let closeObserver {
-            NotificationCenter.default.removeObserver(closeObserver)
+    func windowDidBecomeKey(_ notification: Notification) {
+        // Returning to setup from System Settings also works when Rapto is a menu bar app.
+        guard let window, window.level != .floating else { return }
+        window.level = .floating
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let activationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
         }
-        closeObserver = nil
+        activationObserver = nil
         window = nil
         hostingController = nil
+        // Closing with the red button leaves the user's setup and completion state alone.
+        appState?.isOnboardingVisible = false
+        appState = nil
     }
 }

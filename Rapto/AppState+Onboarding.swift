@@ -143,7 +143,6 @@ extension AppState {
         }
 
         hasUndoableFirstArrange = !preArrangeWindowFrames.isEmpty
-        keepOnboardingInFrontIfVisible()
         return true
     }
 
@@ -185,7 +184,6 @@ extension AppState {
                 _ = accessibilityService.setWindowFrame(window, frame: frame)
             }
         }
-        keepOnboardingInFrontIfVisible()
         return true
     }
 
@@ -197,23 +195,9 @@ extension AppState {
         hasUndoableFirstArrange = false
     }
 
-    /// Keeps the onboarding window above newly raised apps (such as Electron windows raised asynchronously).
-    private func keepOnboardingInFrontIfVisible() {
-        guard !isPaused, isOnboardingVisible else { return }
-        let capturedPauseGeneration = pauseGeneration
-        OnboardingWindowController.shared.bringToFront()
-        for delay in [0.15, 0.35] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, !self.isPaused, self.pauseGeneration == capturedPauseGeneration, self.isOnboardingVisible else { return }
-                OnboardingWindowController.shared.bringToFront()
-            }
-        }
-    }
-
     func openTourSandboxWindows() {
         guard !isPaused else { return }
         TourSandboxWindows.shared.openSamplePair(on: screenManager.activeScreen())
-        keepOnboardingInFrontIfVisible()
     }
 
     func closeTourSandboxWindows() {

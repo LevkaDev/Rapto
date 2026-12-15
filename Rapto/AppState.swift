@@ -54,13 +54,16 @@ class AppState: ObservableObject {
     /// Index of the next zone to be filled
     @Published var currentZoneIndex: Int = 0
     
-    @Published var hasAccessibilityPermission: Bool = AXIsProcessTrusted() {
-        didSet {
-            guard hasAccessibilityPermission != oldValue else { return }
-            spaceBarController.hasAccessibilityPermission = hasAccessibilityPermission
-        }
+    var windowAccessReader: () -> WindowAccessScope = { WindowAccess.currentScope }
+    @Published var windowAccessScope: WindowAccessScope = .denied {
+        didSet { spaceBarController.hasAccessibilityPermission = hasAccessibilityPermission }
     }
-    
+    var hasAccessibilityPermission: Bool { windowAccessScope != .denied }
+    var restrictedWindowPIDs: Set<pid_t> = []
+    @Published var restrictedOnboardingApps: [String: String] = [:]
+    var accessNoticePolicy = AutoTilingAccessNoticePolicy()
+    let accessNotice = MacOSSpacesNotice()
+
     // MARK: - Space Management
     
     let spaceManager: SpaceManager
@@ -128,6 +131,10 @@ class AppState: ObservableObject {
         debugLog("AppState", " setMode: screen=\(screenID), spaceID=\(screenSpaceID), mode=\(mode)")
         handleModeChange(to: mode, for: screen)
         if hasFinishedLaunchSetup && !isPaused {
+            if previousMode != mode, windowAccessScope.needsAutoTilingWarning(for: mode),
+               !isOnboardingVisible, !isInteractiveTourActive {
+                accessNoticePolicy.requestModeHint()
+            }
             if mode == .manualAssignment, previousMode != .manualAssignment, !hadChosenManualTemplate {
                 didEnterManualWithoutSavedTemplate(on: screen)
             } else if mode != .manualAssignment {
@@ -716,6 +723,7 @@ class AppState: ObservableObject {
     @Published var isOnboardingVisible: Bool = false {
         didSet {
             guard isOnboardingVisible != oldValue else { return }
+            clearAccessGuidance()
             if isOnboardingVisible {
                 OnboardingWindowController.shared.show(appState: self)
             } else {
@@ -1265,6 +1273,7 @@ class AppState: ObservableObject {
 
         self.accessibilityService = AccessibilityService(configureSystemTimeout: startServices)
         self.spaceBarController = SpaceBarController()
+        self.spaceBarController.hasAccessibilityPermission = false
         self.windowUsageTracker = WindowUsageTracker(spaceBar: spaceBarController)
         self.windowManager = WindowManager()
         self.screenManager = ScreenManager(startMonitoring: startServices)
@@ -1564,6 +1573,12 @@ class AppState: ObservableObject {
 
         // The menu bar icon may be hidden, so onboarding cannot wait for its menu to open.
         checkAndShowOnboardingIfNeeded()
+        #if DEBUG
+        // Replay the welcome screen once on launch without resetting the user's setup.
+        if hasCompletedOnboarding && CommandLine.arguments.contains("--show-onboarding") {
+            DispatchQueue.main.async { [weak self] in self?.showOnboarding() }
+        }
+        #endif
         if hasCompletedOnboarding {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 self?.showNotchDesktopsBarHintIfNeeded()

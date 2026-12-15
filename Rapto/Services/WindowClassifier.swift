@@ -28,6 +28,7 @@ enum ExclusionReason: String, CaseIterable {
     case fullscreen = "fullscreen"
     case hiddenApp = "hidden_app"
     case axUnavailable = "ax_unavailable"
+    case accessRestricted = "access_restricted"
     case noConfidentMatch = "no_confident_match"
     case systemDialog = "system_dialog"
     case floatingWindow = "floating_window"
@@ -111,6 +112,10 @@ class WindowClassifier {
     
     /// Results are cached per window for `cacheTTL` seconds.
     func classify(_ window: WindowInfo) -> WindowClassification {
+        // Access can expire while a window is still in the classification cache.
+        guard WindowAccess.canControl(pid: window.ownerPID) || TourSandboxWindows.contains(window.windowID) else {
+            return .notTilable(.accessRestricted)
+        }
         if let cached = getCachedClassification(for: window.windowID) {
             return cached
         }
@@ -162,6 +167,16 @@ class WindowClassifier {
     func isTilable(_ window: WindowInfo) -> Bool {
         let classification = classify(window)
         return classification.decision == .tilable
+    }
+
+    /// With no access we cannot inspect the actual window role. Use only visible
+    /// metadata for explanations, never as permission to place a window.
+    func isPlausibleRestrictedWindow(_ window: WindowInfo) -> Bool {
+        window.bundleIdentifier != "com.apple.systempreferences"
+            && window.frame.width >= WindowManager.minimumTilableSize
+            && window.frame.height >= WindowManager.minimumTilableSize
+            && !Self.isDialogTitle(window.title, ownerName: window.ownerName)
+            && checkAppSpecificRules(window, axTitle: "") == nil
     }
     
     /// For UI display: unknown windows can be shown but not auto-operated on.

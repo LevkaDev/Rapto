@@ -162,7 +162,11 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if !appState.hasAccessibilityPermission {
+                    if WindowAccess.usesScopedPermissions {
+                        if appState.windowAccessScope != .full || selectedTab == .general || selectedTab == .guide {
+                            WindowAccessBanner(scope: appState.windowAccessScope)
+                        }
+                    } else if !appState.hasAccessibilityPermission {
                         AccessibilityWarningBanner()
                     }
 
@@ -471,7 +475,53 @@ struct SettingsRow<Content: View>: View {
     }
 }
 
-// MARK: - macOS Tiling Warning
+// MARK: - Window control
+
+private struct WindowAccessBanner: View {
+    let scope: WindowAccessScope
+
+    private var symbol: String {
+        switch scope {
+        case .denied: "xmark.circle.fill"
+        case .limited: "exclamationmark.circle.fill"
+        case .full: "checkmark.circle.fill"
+        }
+    }
+
+    private var color: Color {
+        switch scope {
+        case .denied: .red
+        case .limited: .neuWarning
+        case .full: .green
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.title3)
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Window control — \(scope.title)")
+                    .font(.body.weight(.semibold))
+                if scope != .full {
+                    Text(scope.explanation)
+                        .font(.caption)
+                        .foregroundStyle(.neuTextSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("Open System Settings", action: AccessibilityService.openAccessibilitySettings)
+                .buttonStyle(NeuButtonStyle(kind: scope == .denied ? .primary : .standard))
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuRaised(cornerRadius: AppRadius.xl)
+        .padding(.bottom, 24)
+    }
+}
 
 /// Shown at the top of Settings whenever macOS Accessibility permission is turned off
 private struct AccessibilityWarningBanner: View {

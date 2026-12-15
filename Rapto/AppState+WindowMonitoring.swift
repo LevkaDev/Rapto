@@ -12,6 +12,68 @@ import os.log
 import UserNotifications
 
 private let logger = Logger(subsystem: "app.rapto.mac", category: "AppState")
+
+/// Session-only reminders. A desktop switch or a transient empty window list
+/// must not make an already explained app look new.
+nonisolated struct AutoTilingAccessNoticePolicy {
+    struct Message {
+        let title: String
+        let detail: String
+    }
+
+    private var explained: Set<String> = []
+    private var pendingModeHint = false
+    private var explainedMode = false
+    private var lastNamedNotice: TimeInterval?
+    private(set) var displayedIDs: Set<String> = []
+
+    mutating func requestModeHint() { pendingModeHint = !explainedMode }
+    mutating func cancelModeHint() { pendingModeHint = false }
+
+    static func appList(_ apps: [String: String]) -> String {
+        let names = Set(apps.values).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        var shown = names.prefix(3).map { $0.count > 36 ? String($0.prefix(35)) + "…" : $0 }
+        if names.count > shown.count { shown.append("\(names.count - shown.count) more") }
+        return shown.formatted(.list(type: .and).locale(Locale(identifier: "en")))
+    }
+
+    private static func reminder(_ apps: [String: String]) -> Message {
+        Message(
+            title: "Some windows couldn’t be arranged",
+            detail: "Rapto doesn’t have permission to manage \(appList(apps)). Auto Tiling skips these windows."
+        )
+    }
+
+    mutating func updateVisible(blocked: [String: String]) -> Message? {
+        let remaining = blocked.filter { displayedIDs.contains($0.key) }
+        guard !remaining.isEmpty, remaining.count < displayedIDs.count else { return nil }
+        displayedIDs = Set(remaining.keys)
+        return Self.reminder(remaining)
+    }
+
+    mutating func next(blocked: [String: String], now: TimeInterval) -> Message? {
+        let fresh = blocked.filter { !explained.contains($0.key) }
+        if !fresh.isEmpty {
+            // Several apps can open in quick succession, especially when restoring a Workspace.
+            if let lastNamedNotice, now - lastNamedNotice < 60 { return nil }
+            lastNamedNotice = now
+            displayedIDs = Set(fresh.keys)
+            explained.formUnion(displayedIDs)
+            pendingModeHint = false
+            explainedMode = true
+            return Self.reminder(fresh)
+        }
+        guard pendingModeHint else { return nil }
+        pendingModeHint = false
+        explainedMode = true
+        displayedIDs = []
+        return Message(
+            title: "Auto Tiling is limited",
+            detail: "Rapto arranges windows only in apps you allow. Other windows stay where they are."
+        )
+    }
+}
+
 extension AppState {
     // MARK: - Window Monitoring
 
@@ -306,12 +368,111 @@ extension AppState {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
     }
 
+    /// Use the same non-prompting permission snapshot for setup and normal Auto Tiling.
+    private func explainRestrictedWindows(scope: WindowAccessScope, windows: [WindowInfo], blocked: Set<pid_t>) {
+        guard scope == .limited, !isPaused, UserSession.isActive else {
+            clearAccessGuidance()
+            return
+        }
+        if isOnboardingVisible {
+            let apps = restrictedAutoTilingApps(in: windows, blockedPIDs: blocked, on: screenManager.activeScreen())
+            if restrictedOnboardingApps != apps { restrictedOnboardingApps = apps }
+            if accessNotice.isVisible { accessNotice.hide() }
+            return
+        }
+        guard hasFinishedLaunchSetup, !isInteractiveTourActive, !MissionControlWatcher.shared.isOpen,
+              !SpaceBarController.isDrivingMouse,
+              let service = autoTilingService, !service.isPausedForSpaceChange,
+              NSWorkspace.shared.frontmostApplication?.bundleIdentifier != "com.apple.systempreferences" else {
+            if accessNotice.isVisible { accessNotice.hide() }
+            return
+        }
+
+        // Never replace a visible button between mouse down and mouse up.
+        guard NSEvent.pressedMouseButtons == 0 else { return }
+        var apps: [String: String] = [:]
+        var firstScreen: NSScreen?
+        var appsByScreen: [(NSScreen, Set<String>)] = []
+        for screen in screenManager.allScreens() {
+            let screenID = screenManager.identifier(for: screen)
+            guard !isScreenPendingResume(screenID), service.isActive(forScreenID: screenID),
+                  let space = spaceManager.authoritativeSpaceID(forDisplayID: screenManager.displayIdentifier(for: screen)),
+                  configuration(forSpaceID: space, screenID: screenID).mode == .autoTiling else { continue }
+            if firstScreen == nil { firstScreen = screen }
+            let restricted = restrictedAutoTilingApps(in: windows, blockedPIDs: blocked, on: screen)
+            if !restricted.isEmpty { appsByScreen.append((screen, Set(restricted.keys))) }
+            apps.merge(restricted) { first, _ in first }
+        }
+        guard let firstScreen else {
+            clearAccessGuidance()
+            return
+        }
+        let message: AutoTilingAccessNoticePolicy.Message?
+        if accessNotice.isVisible {
+            let shown = accessNoticePolicy.displayedIDs
+            if !shown.isEmpty && shown.isDisjoint(with: apps.keys) { accessNotice.hide() }
+            message = accessNoticePolicy.updateVisible(blocked: apps)
+        } else {
+            guard !spacesNotice.isVisible else { return }
+            message = accessNoticePolicy.next(blocked: apps, now: ProcessInfo.processInfo.systemUptime)
+        }
+        guard let message else { return }
+        let screen = appsByScreen.first { !$0.1.isDisjoint(with: accessNoticePolicy.displayedIDs) }?.0 ?? firstScreen
+        accessNotice.show(
+            title: message.title, detail: message.detail,
+            below: spaceBarController.barAnchor(on: screen), on: screen,
+            onOpenSettings: AccessibilityService.openAccessibilitySettings
+        )
+    }
+
+    func clearAccessGuidance() {
+        if accessNotice.isVisible { accessNotice.hide() }
+        accessNoticePolicy.cancelModeHint()
+        if !restrictedOnboardingApps.isEmpty { restrictedOnboardingApps = [:] }
+    }
+
+    /// A target may become available while the overall scope is still Selected apps.
+    /// Only reconsider already-visible windows whose status actually changed.
+    func refreshRestrictedWindows(scope: WindowAccessScope, integrate: Bool) {
+        let windows = windowManager.enumerateWindows()
+        let visible = Set(windows.map(\.ownerPID))
+        let candidates = visible.union(floatingWindowService?.dockObserverPIDs ?? [])
+        let tracked = candidates.union(axObservers.keys)
+        let blocked: Set<pid_t>
+        switch scope {
+        case .full: blocked = []
+        case .denied: blocked = tracked
+        case .limited: blocked = tracked.filter { !WindowAccess.canControl(pid: $0) }
+        }
+        let restored = restrictedWindowPIDs.subtracting(blocked).intersection(candidates)
+        let lost = blocked.subtracting(restrictedWindowPIDs)
+        restrictedWindowPIDs = blocked
+        for pid in lost {
+            dockOnlyObserverPIDs.remove(pid)
+            if let observer = axObservers.removeValue(forKey: pid) {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+            }
+        }
+        if !lost.isEmpty { accessibilityService.clearAllAXCache() }
+        autoTilingService?.windowAccessChanged(lost: lost, restored: restored)
+        explainRestrictedWindows(scope: scope, windows: windows, blocked: blocked)
+        guard integrate, !restored.isEmpty else { return }
+        for pid in restored {
+            WindowClassifier.shared.invalidateAXUnavailable(forPID: pid)
+            if isManualGroupingObserversActive { setupAXObserver(for: pid) }
+        }
+        syncFloatingDockObservers()
+        if isManualGroupingObserversActive && isGroupingEnabled {
+            checkForWindowsNeedingIntegration(currentWindowsOverride: windows, onlyPIDs: restored)
+        }
+    }
+
     func setupAXObserver(for pid: pid_t, dockOnly: Bool = false) {
         guard startsServices, !isPaused else { return }
         let upgrading = !dockOnly && dockOnlyObserverPIDs.contains(pid)
         guard axObservers[pid] == nil || upgrading else { return }
         // It is watched once it answers again (see appIsRespondingAgain)
-        guard AppResponsiveness.isResponding(pid) else { return }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return }
         
         var observer: AXObserver?
         let result = AXObserverCreate(pid, { (observer, element, notification, refcon) in
@@ -555,7 +716,7 @@ extension AppState {
     
     /// Check for windows on screens with layouts that aren't in any slot
     /// This handles windows moved between screens - integrates them into the target screen's layout
-    func checkForWindowsNeedingIntegration(currentWindowsOverride: [WindowInfo]? = nil) {
+    func checkForWindowsNeedingIntegration(currentWindowsOverride: [WindowInfo]? = nil, onlyPIDs: Set<pid_t>? = nil) {
         guard !isPaused, UserSession.isActive else { return }
         // MARK: - Workaround: The layout in memory can belong to the desktop that was just left
         // Cause: This check runs half a second after a window moved. A desktop switch can
@@ -586,6 +747,7 @@ extension AppState {
             let windowIDsInSlots = Set(layoutState.slots.flatMap { $0.windows.map { $0.windowID } })
             
             for window in currentWindows {
+                if let onlyPIDs, !onlyPIDs.contains(window.ownerPID) { continue }
                 let windowScreen = screenManager.screen(for: window)
                 let windowScreenID = screenManager.identifier(for: windowScreen)
                 

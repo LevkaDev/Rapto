@@ -15,7 +15,7 @@ mkdir "$work/RaptoTests" "$work/tmp"
 for file in TestDefaults AppBundleLookupTests AutomationWindowTitleTests DragHintTests HiddenDesktopWindowsTests \
     OnboardingModeCopyTests ProblemReportTests RaptoCommandTests SettingsBackupTests \
     SharedSpacesTests SlotTests SpaceSyncAndWorkspaceOpenTests StorageIsolationTests WindowLogPrivacyTests \
-    WindowSwitcherMatcherTests WorkspaceSessionTests; do
+    WindowAccessTests WindowAccessCandidateTests SpaceBarAccessTests WindowSwitcherMatcherTests WorkspaceSessionTests; do
     if [[ ! -f "$root/RaptoTests/$file.swift" ]]; then
         echo "Missing test source: $file.swift" >&2
         exit 1

@@ -1985,7 +1985,8 @@ extension AppState {
             let part = parts[targetIndex]
             let visible = cgVisibleFrame(of: screen)
             let frames = part.slots.map { absolute($0.frame, in: visible) }
-            let assignments = matched[targetIndex].map { excludingFloatingWindows($0) }
+            let candidates = matched[targetIndex].map { excludingFloatingWindows($0) }
+            guard let assignments = WindowAccess.permittedAssignments(candidates) else { continue }
             for (slotIndex, windows) in assignments.enumerated() {
                 placed += windows.map { ($0, frames[slotIndex], target.screenID) }
             }

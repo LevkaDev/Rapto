@@ -407,6 +407,7 @@ extension AppState {
         guard let floatingWindowService else {
             return .failed("Floating window service is unavailable.")
         }
+        if let error = WindowAccess.explicitActionError(pid: frontWindow.ownerPID) { return .failed(error) }
         if floatingWindowService.isFloating(windowID: frontWindow.windowID) {
             floatingWindowService.unfloat(window: frontWindow)
             return .performed("Unfloated \(frontWindow.ownerName)")

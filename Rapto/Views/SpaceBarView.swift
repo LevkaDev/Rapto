@@ -91,8 +91,9 @@ struct SpaceBarView: View {
                     .onTapGesture {
                         controller.handleAccessibilityWarningTap(displayID: displayID)
                     }
-                    .help("Accessibility is turned off — Rapto can't move windows. Click for details.")
-                    .accessibilityLabel("Accessibility is turned off")
+                    .help(WindowAccess.usesScopedPermissions ? WindowAccessScope.denied.explanation :
+                          "Accessibility is turned off — Rapto can't move windows. Click for details.")
+                    .accessibilityLabel(WindowAccess.usesScopedPermissions ? "No access" : "Accessibility is turned off")
             }
 
             windowFlowButton

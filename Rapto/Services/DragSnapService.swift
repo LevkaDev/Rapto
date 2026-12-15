@@ -456,6 +456,7 @@ class DragSnapService: ObservableObject {
         snapped: SnappedWindow,
         liveByID: [CGWindowID: WindowInfo]? = nil
     ) -> AXUIElement? {
+        guard WindowAccess.canControl(pid: snapped.pid) else { return nil }
         if let live = liveByID?[windowID] ?? windowManager.enumerateWindows().first(where: { $0.windowID == windowID }),
            let fresh = accessibilityService.getAXWindow(for: live) {
             return fresh
@@ -776,7 +777,7 @@ class DragSnapService: ObservableObject {
                 movedCount += 1
                 continue
             }
-            guard AppResponsiveness.isResponding(snapped.pid),
+            guard WindowAccess.canControl(pid: snapped.pid), AppResponsiveness.isResponding(snapped.pid),
                   let axWin = resolveAXWindow(for: update.windowID, snapped: snapped, liveByID: liveByID) else { continue }
             guard accessibilityService.setWindowFrame(axWindow: axWin, frame: update.targetFrame, windowID: update.windowID) else { continue }
             snappedWindows[update.windowID]?.axWindow = axWin
@@ -983,6 +984,10 @@ class DragSnapService: ObservableObject {
     /// The window details and its AX element are looked up only when the window is dropped.
     private func beginDrag(currentFrame: CGRect) {
         guard let pressed = pressedWindow else { return }
+        guard WindowAccess.canControl(pid: pressed.pid) else {
+            isNotWindowDrag = true
+            return
+        }
         if let bundleID = AppBundleLookup.bundleIdentifier(for: NSRunningApplication(processIdentifier: pressed.pid)),
            windowManager.ignoredBundleIdentifiers.contains(bundleID) {
             isNotWindowDrag = true
@@ -1018,7 +1023,7 @@ class DragSnapService: ObservableObject {
         logger.debug("Restoring size \(size.width)x\(size.height) after unsnap")
         sizeBeforeSnap = size
         // The pointer is still moving. Don't wait for a stationary frame here.
-        guard accessibilityService.allowsWindowControl, AppResponsiveness.isResponding(pid) else { return }
+        guard accessibilityService.allowsWindowControl, WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return }
         _ = WindowFrameWriter.withoutAnimations(pid: pid) {
             WindowFrameWriter.write(axWindow, from: currentFrame, to: CGRect(origin: origin, size: size))
         }

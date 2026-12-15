@@ -1126,9 +1126,15 @@ class AutoTilingService: ObservableObject {
     private var windowObservers: [pid_t: AXObserver] = [:]
     private var windowNotificationWorkItem: DispatchWorkItem?
 
+    func windowAccessChanged(lost: Set<pid_t>, restored: Set<pid_t>) {
+        guard isActive else { return }
+        for pid in lost { stopObservingWindows(of: pid) }
+        for pid in restored { observeWindows(of: pid) }
+    }
+
     private func observeWindows(of pid: pid_t) {
         guard windowObservers[pid] == nil, pid != ProcessInfo.processInfo.processIdentifier else { return }
-        guard AppResponsiveness.isResponding(pid) else { return }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return }
         var observer: AXObserver?
         let result = AXObserverCreate(pid, { _, element, notification, refcon in
             guard let refcon else { return }
@@ -2352,6 +2358,11 @@ class AutoTilingService: ObservableObject {
         if accessibilityService.isWindowAccessible(window) {
             return true
         }
+        // Losing permission does not mean a window closed. Keep its slot on
+        // this display but never admit an inaccessible window as a new arrival.
+        if !WindowAccess.canControl(pid: window.ownerPID) {
+            return knownIDs.contains(window.windowID)
+        }
         if Self.shouldPreserveUnresponsiveWindow(
             window,
             isResponding: AppResponsiveness.isResponding(window.ownerPID),
@@ -2387,7 +2398,11 @@ class AutoTilingService: ObservableObject {
             // A tiled or saved-layout window stays while it can't be told apart for a moment
             // (during a resize, or while a Mac Catalyst app is waking from App Nap), because
             // dropping it collapses the layout and swaps windows when the app finishes waking.
-            switch WindowClassifier.shared.classify(window).decision {
+            let classification = WindowClassifier.shared.classify(window)
+            if classification.reasons.contains(.accessRestricted) {
+                return tiledIDs.contains(window.windowID)
+            }
+            switch classification.decision {
             case .tilable:
                 break
             case .unknown where tiledIDs.contains(window.windowID):

@@ -209,19 +209,20 @@ struct OnboardingShortcutCaps: View {
 
 // MARK: - Permission Demo
 
-/// A System Settings row with the Rapto switch turning on
+/// The scoped illustration is only shown until macOS reports a grant.
 struct PermissionDemo: View {
     let isGranted: Bool
     @State private var pulseOn = false
 
     private var isOn: Bool { isGranted || pulseOn }
+    private var scoped: Bool { WindowAccess.usesScopedPermissions }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 4) {
                 Image(systemName: "hand.raised.fill")
                     .foregroundStyle(.white.opacity(0.5))
-                Text("Privacy & Security  ›  Accessibility")
+                Text(scoped ? "Privacy & Security  ›  System & App Protection Override" : "Privacy & Security  ›  Accessibility")
                     .foregroundStyle(.white.opacity(0.5))
             }
             .font(.system(size: 11, weight: .medium))
@@ -230,21 +231,30 @@ struct PermissionDemo: View {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable()
                     .frame(width: 28, height: 28)
-                Text("Rapto")
+                Text(scoped ? Self.appName : "Rapto")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.9))
                 Spacer()
-                ZStack(alignment: isOn ? .trailing : .leading) {
-                    Capsule()
-                        .fill(isOn ? Color.accentColor : Color.white.opacity(0.2))
-                        .frame(width: 38, height: 22)
-                    Circle()
-                        .fill(.white)
-                        .frame(width: 18, height: 18)
-                        .padding(2)
-                        .shadow(color: .black.opacity(0.25), radius: 1, y: 1)
+                if scoped {
+                    Label(WindowAccessScope.denied.title, systemImage: "xmark.circle.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color(red: 1, green: 0.48, blue: 0.46))
+                } else {
+                    ZStack(alignment: isOn ? .trailing : .leading) {
+                        Capsule()
+                            .fill(isOn ? Color.accentColor : Color.white.opacity(0.2))
+                            .frame(width: 38, height: 22)
+                        Circle()
+                            .fill(.white)
+                            .frame(width: 18, height: 18)
+                            .padding(2)
+                            .shadow(color: .black.opacity(0.25), radius: 1, y: 1)
+                    }
+                    .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isOn)
+                    .demoLoop(every: .seconds(1.6)) {
+                        if !isGranted { pulseOn.toggle() }
+                    }
                 }
-                .animation(.spring(response: 0.3, dampingFraction: 0.7), value: isOn)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -257,11 +267,14 @@ struct PermissionDemo: View {
                     .strokeBorder(isGranted ? Color.green.opacity(0.6) : Color.white.opacity(0.12), lineWidth: 1)
             )
         }
-        .frame(maxWidth: 340)
+        .frame(maxWidth: scoped ? 420 : 340)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .demoLoop(every: .seconds(1.6)) {
-            if !isGranted { pulseOn.toggle() }
-        }
+    }
+
+    /// Settings uses the name on disk. A Mac can have both Rapto and Rapto Debug.
+    static var appName: String {
+        let url = Bundle.main.bundleURL
+        return url.pathExtension == "app" ? url.deletingPathExtension().lastPathComponent : "Rapto"
     }
 }
 

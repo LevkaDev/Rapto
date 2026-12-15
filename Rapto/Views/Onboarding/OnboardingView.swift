@@ -114,6 +114,19 @@ nonisolated struct OnboardingFlow: Equatable {
     }
 }
 
+extension WindowAccessScope {
+    nonisolated enum WelcomeAction: String {
+        case allowAccessibility = "Allow Accessibility…"
+        case openSettings = "Open System Settings…"
+        case continueSetup = "Continue"
+    }
+
+    nonisolated func welcomeAction(scoped: Bool) -> WelcomeAction {
+        if scoped && self != .full { return .openSettings }
+        return self == .denied ? .allowAccessibility : .continueSetup
+    }
+}
+
 struct OnboardingView: View {
     @EnvironmentObject var appState: AppState
 
@@ -122,11 +135,16 @@ struct OnboardingView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var flow = OnboardingFlow(macTilingOptions: MacOSTiling.enabledOptions())
-    @State private var hasAccessibilityPermission = AXIsProcessTrusted()
     @State private var didAskAccessibility = false
     @State private var hoveredMode: TilingMode?
     @State private var autoTilingMaxWindows = OnboardingView.suggestedMaxWindows()
     @State private var shortcuts = OnboardingShortcuts()
+
+    private var welcomeAction: WindowAccessScope.WelcomeAction {
+        appState.windowAccessScope.welcomeAction(scoped: WindowAccess.usesScopedPermissions)
+    }
+
+    private var hasAccessibilityPermission: Bool { appState.hasAccessibilityPermission }
 
     private var dominantProfile: DisplayProfile {
         DisplayProfile.dominant(for: appState.screenManager.allScreens())
@@ -178,12 +196,16 @@ struct OnboardingView: View {
         .task(id: flow.currentStep) {
             guard flow.currentStep == .welcomePermissions || flow.currentStep == .macTiling else { return }
             while !Task.isCancelled {
-                if flow.currentStep == .welcomePermissions { checkPermissions() } else { checkMacTiling() }
+                if flow.currentStep == .welcomePermissions {
+                    appState.refreshAccessibilityPermission()
+                } else {
+                    checkMacTiling()
+                }
                 try? await Task.sleep(for: .seconds(1))
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            checkPermissions()
+            appState.refreshAccessibilityPermission()
             checkMacTiling()
         }
     }
@@ -224,10 +246,14 @@ struct OnboardingView: View {
     private var stepContent: some View {
         switch flow.currentStep {
         case .welcomePermissions:
-            WelcomeAccessibilityStepView(
-                hasAccessibility: hasAccessibilityPermission,
-                onRequestAccessibility: requestAccessibilityPermission
-            )
+            if WindowAccess.usesScopedPermissions {
+                WelcomeWindowAccessStepView(scope: appState.windowAccessScope)
+            } else {
+                WelcomeAccessibilityStepView(
+                    hasAccessibility: hasAccessibilityPermission,
+                    onRequestAccessibility: requestAccessibilityPermission
+                )
+            }
         case .setup:
             AutoTunedModeStepView(
                 selection: $flow.chosenMode,
@@ -238,7 +264,8 @@ struct OnboardingView: View {
                 autoTuneSummary: dominantProfile.autoTuneSummary(
                     screenCount: appState.screenManager.screenCount,
                     desktopCount: appState.desktopCountOnActiveScreen
-                )
+                ),
+                accessScope: appState.windowAccessScope
             )
         case .macTiling:
             MacTilingStepView(
@@ -294,6 +321,20 @@ struct OnboardingView: View {
 
             Spacer()
 
+            if flow.currentStep == .welcomePermissions,
+               WindowAccess.usesScopedPermissions {
+                switch appState.windowAccessScope {
+                case .limited:
+                    Button("Continue with Limited Access", action: goForward)
+                        .buttonStyle(WindowFlowSecondaryButtonStyle())
+                case .full:
+                    Button("Open System Settings…", action: AccessibilityService.openAccessibilitySettings)
+                        .buttonStyle(WindowFlowSecondaryButtonStyle())
+                case .denied:
+                    EmptyView()
+                }
+            }
+
             if flow.showsSkipMacTilingButton {
                 Button("Skip for Now", action: goForward)
                     .buttonStyle(.plain)
@@ -343,7 +384,8 @@ struct OnboardingView: View {
 
     private var primaryTitle: String {
         switch flow.currentStep {
-        case .welcomePermissions: return hasAccessibilityPermission ? "Continue" : "Allow Accessibility…"
+        case .welcomePermissions:
+            return welcomeAction.rawValue
         case .quickStart: return "Start Short Tour"
         default: return "Continue"
         }
@@ -356,10 +398,10 @@ struct OnboardingView: View {
     private func primaryAction() {
         switch flow.currentStep {
         case .welcomePermissions:
-            if hasAccessibilityPermission {
-                goForward()
-            } else {
-                requestAccessibilityPermission()
+            switch welcomeAction {
+            case .allowAccessibility: requestAccessibilityPermission()
+            case .openSettings: AccessibilityService.openAccessibilitySettings()
+            case .continueSetup: goForward()
             }
         case .setup:
             // Wait until Quick Start (Arrange Now / Start Short Tour / Done) to switch the active
@@ -460,32 +502,15 @@ struct OnboardingView: View {
 
     // MARK: - Permissions
 
-    private func checkPermissions() {
-        let hadAccessibility = hasAccessibilityPermission
-        hasAccessibilityPermission = AXIsProcessTrusted()
-
-        if !hadAccessibility && hasAccessibilityPermission {
-            appState.refreshAccessibilityPermission()
-            if flow.currentStep == .welcomePermissions {
-                NSApp.activate()
-            }
-        }
-    }
-
-    /// macOS shows its permission prompt only once, so later clicks open System Settings instead
+    /// Older macOS versions show the Accessibility prompt only once.
     private func requestAccessibilityPermission() {
         if didAskAccessibility {
-            openPrivacySettings("Privacy_Accessibility")
+            AccessibilityService.openAccessibilitySettings()
         } else {
             didAskAccessibility = true
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
         }
-    }
-
-    private func openPrivacySettings(_ anchor: String) {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") else { return }
-        NSWorkspace.shared.open(url)
     }
 }
 

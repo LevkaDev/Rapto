@@ -215,12 +215,14 @@ class FocusModeService: ObservableObject {
         }
         let screen = screenManager.screen(for: frontWindow)
         if let focused = focusedWindow(on: screen) {
+            if let error = WindowAccess.explicitActionError(pid: focused.window.ownerPID) { return .failed(error) }
             restoreWindow(focused)
             return .performed("Exited Focus Mode for \(focused.window.ownerName)")
         } else if isWindowFloating?(frontWindow.windowID) == true {
             debugLog("FocusModeService", "Window \(frontWindow.windowID) is floating, not putting it in focus mode")
             return .failed("Cannot enter Focus Mode for a floating window.")
         } else {
+            if let error = WindowAccess.explicitActionError(pid: frontWindow.ownerPID) { return .failed(error) }
             if expand(frontWindow, on: screen) {
                 return .performed("Entered Focus Mode for \(frontWindow.ownerName)")
             }

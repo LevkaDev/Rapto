@@ -10,7 +10,16 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Changed
+- Distinguish no, selected-app and full window control on macOS 27.3 and later in onboarding, Settings and CLI diagnostics. Check individual app access before automatic window management.
+- Explain why full window control is needed for desktop switching and tiling across apps. Show the limits of selected-app access in setup, Settings and CLI diagnostics.
+- Clarify in setup why macOS mentions photos and browsing history when granting full window control.
+- Confirm full access on the welcome screen and hide the completed permission step.
+- Identify apps that Auto Tiling cannot control, with a shortcut to System Settings and at most one reminder per app each session.
+
 ### Fixed
+- Check full and per-app access for the desktop drag fallback. When event preflight fails, require observed window movement before switching desktops.
+- Keep onboarding above ordinary windows without reactivating Rapto after arranging windows. Yield to System Settings and permission dialogs.
 - Restore keyboard focus to the same window on the other display after a fallback desktop drag with stay. Respect intervening input and desktop changes.
 - Restore the existing Auto Tiling slot after a quick programmatic round trip between displays. Check the live display before automatic placements and retries.
 - Keep the saved Auto Tiling layout while a window returns from full screen so adjacent windows keep their positions and sizes.

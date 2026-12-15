@@ -440,6 +440,7 @@ extension AppState {
             return .failed("A window is still moving. Try again in a moment.")
         }
         for window in [window1, window2].compactMap({ $0 }) {
+            if let error = WindowAccess.explicitActionError(pid: window.ownerPID) { return .failed(error) }
             if focusModeService?.isFocusedWindow(window.windowID) == true
                 || focusModeService?.hasPendingReturn(windowID: window.windowID) == true {
                 return .failed("Wait for the window to return from Focus Mode before swapping.")
@@ -737,7 +738,8 @@ extension AppState {
         let freshOnScreen = allFreshWindows.filter { window in
             screenManager.identifier(for: screenManager.screen(for: window)) == screenID
         }
-        let allWindows = excludingFloatingWindows(freshOnScreen, prioritizedWindows: prioritizedWindows)
+        let candidates = excludingFloatingWindows(freshOnScreen, prioritizedWindows: prioritizedWindows)
+        guard let allWindows = WindowAccess.permittedAssignments([candidates])?.first else { return }
         
         debugLog("AppState"," Total windows to distribute: \(allWindows.count)")
         
@@ -909,11 +911,12 @@ extension AppState {
         debugLog("AppState", " applyTemplateToScreen: template='\(template.name)' to screen '\(screenID)'")
         
         let allWindows = excludingFloatingWindows(activeWindowsProvider?() ?? windowManager.enumerateWindows())
-        let windowsOnScreen = allWindows.filter { window in
+        let candidates = allWindows.filter { window in
             let windowScreen = screenManager.screen(for: window)
             return screenManager.identifier(for: windowScreen) == screenID
         }
-        
+        guard let windowsOnScreen = WindowAccess.permittedAssignments([candidates])?.first else { return }
+
         guard !windowsOnScreen.isEmpty else {
             logger.info("No windows on screen \(screenID) to tile - initializing empty layout")
             // Persist the new empty grid so an older layout cannot return on restart.
@@ -1024,7 +1027,8 @@ extension AppState {
         let screenID = screenManager.identifier(for: screen)
         let screenFrame = screenManager.visibleFrame(for: screen)
         let sortedZones = template.zones.sorted { $0.fillOrder < $1.fillOrder }
-        
+        guard let permitted = WindowAccess.permittedAssignments(slotAssignments) else { return }
+
         layoutManager.setLayout(template: template, windows: [], forScreenID: screenID, spaceID: spaceID(for: screen))
         
         var primaryWindows: [WindowInfo] = []
@@ -1036,8 +1040,8 @@ extension AppState {
             let frame = slotFrames.indices.contains(slotIndex) ? (slotFrames[slotIndex] ?? zoneFrame) : zoneFrame
             layoutManager.updateSlotFrame(slotIndex, frame: frame, forScreenID: screenID)
             
-            let windows = slotAssignments.indices.contains(slotIndex)
-                ? excludingFloatingWindows(slotAssignments[slotIndex])
+            let windows = permitted.indices.contains(slotIndex)
+                ? excludingFloatingWindows(permitted[slotIndex])
                 : []
             for (windowIndex, window) in windows.enumerated() {
                 _ = accessibilityService.setWindowFrame(window, frame: frame)
@@ -1412,6 +1416,7 @@ extension AppState {
                 let windowToFocus = activeWindowsProvider == nil
                     ? (windowManager.refreshWindowInfo(for: firstWindow.windowID) ?? firstWindow)
                     : firstWindow
+                if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
                 guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
                     return .failed("Could not focus \(windowToFocus.ownerName).")
                 }
@@ -1433,6 +1438,7 @@ extension AppState {
         let windowToFocus = activeWindowsProvider == nil
             ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
             : slotWindow
+        if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
         guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
             return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(adjacentSlotIndex + 1).")
         }
@@ -1471,6 +1477,7 @@ extension AppState {
         let windowToFocus = activeWindowsProvider == nil
             ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
             : slotWindow
+        if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
         guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
             return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(slotIndex + 1).")
         }

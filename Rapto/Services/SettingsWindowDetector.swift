@@ -69,14 +69,15 @@ final class SettingsWindowDetector {
         // attaching a menu AXObserver never blocks the main thread for 1 s on a waking app.
         guard !SpaceBarController.isDrivingMouse else { return }
         let pid = app.processIdentifier
-        guard pid != menuObserverPID else { return }
+        let canObserve = app.activationPolicy == .regular && pid != ProcessInfo.processInfo.processIdentifier
+            && WindowAccess.canControl(pid: pid)
+        if pid == menuObserverPID, canObserve { return }
         if let old = menuObserver {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .defaultMode)
         }
         menuObserver = nil
         menuObserverPID = 0
-        guard app.activationPolicy == .regular, pid != ProcessInfo.processInfo.processIdentifier else { return }
-        guard AppResponsiveness.isResponding(pid) else { return }
+        guard canObserve, AppResponsiveness.isResponding(pid) else { return }
         
         var observer: AXObserver?
         guard AXObserverCreate(pid, { _, element, notification, _ in
@@ -96,6 +97,7 @@ final class SettingsWindowDetector {
     }
     
     private func handleMenuNotification(_ notification: String, element: AXUIElement, pid: pid_t) {
+        guard pid == menuObserverPID, WindowAccess.canControl(pid: pid) else { return }
         if notification == kAXMenuItemSelectedNotification as String {
             let isSettings = Self.isSettingsMenuItem(element)
             lock.withLock { settingsMenuItemHighlighted[pid] = isSettings }
@@ -127,6 +129,7 @@ final class SettingsWindowDetector {
     }
     
     private func settingsRequested(pid: pid_t) {
+        guard WindowAccess.canControl(pid: pid) else { return }
         let existing = Self.windowIDs(of: pid)
         lock.withLock { requests[pid] = (Date(), existing) }
         debugLog("SettingsWindowDetector", "Settings requested in PID \(pid), \(existing.count) existing window(s)")
