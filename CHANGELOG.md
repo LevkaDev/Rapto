@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Fixed
+- Restore the existing Auto Tiling slot after a quick programmatic round trip between displays. Check the live display before automatic placements and retries.
+
 ## [6.11] - 2026-12-14
 
 ### Changed

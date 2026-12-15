@@ -545,6 +545,16 @@ class AccessibilityService {
         var isGapChange = false
         var displayBounds: CGRect? = nil
 
+        // Automatic layout must not undo a display change made by the app.
+        // Explicit moves, including cross-display commands, are unrestricted.
+        var stayOnDisplay = false
+
+        nonisolated func canPlace(at current: CGRect?) -> Bool {
+            guard stayOnDisplay else { return true }
+            guard let displayBounds, let current else { return false }
+            return displayBounds.contains(CGPoint(x: current.midX, y: current.midY))
+        }
+
         // Round edges together so adjacent fractional zones agree on the divider.
         // Rounding origin and size independently can move the far edge a full point.
         nonisolated var placementFrame: CGRect {
@@ -630,6 +640,7 @@ class AccessibilityService {
         let initial: CGRect?
         var current: CGRect?
         var accepted = false
+        var departed = false
         var retriedShrink = false
         var retryBounds: CGRect?
 
@@ -719,6 +730,16 @@ class AccessibilityService {
                 WindowFrameWriter.withoutAnimations(pid: items[first].pid) {
                     for index in indices {
                         let item = items[index]
+                        if item.target.stayOnDisplay {
+                            // AX lookup, earlier windows of the same app, and retry delays can
+                            // all outlive the snapshot that chose this display.
+                            let live = WindowManager.liveFrame(of: item.id, visibleOwner: item.pid)
+                            guard item.target.canPlace(at: live) else {
+                                item.departed = true
+                                continue
+                            }
+                            item.current = live
+                        }
                         let frame = item.target.placementFrame
                         // A missing measurement skips this window, so count actual retries per window.
                         let retryShrink = retry && !item.retriedShrink && item.target.isGapChange
@@ -743,6 +764,10 @@ class AccessibilityService {
             for item in pending {
                 let wid = item.id
                 let actual = liveFrames[wid] ?? WindowFrameWriter.frame(of: item.element)
+                guard !item.departed, item.target.canPlace(at: actual) else {
+                    results[wid] = false
+                    continue
+                }
                 if let actual, batchFrameMatches(
                     actual, target: item.target, initial: item.initial,
                     previous: item.accepted && attempt == 3 ? item.current : nil,
