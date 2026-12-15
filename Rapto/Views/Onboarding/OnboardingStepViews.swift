@@ -58,19 +58,28 @@ struct OnboardingShortcuts {
 struct OnboardingHeader: View {
     let title: String
     let subtitle: String
+    var maxWidth: CGFloat = 520
+    var showsCheckmark = false
 
     var body: some View {
         VStack(spacing: 6) {
-            Text(title)
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(.white)
+            HStack(spacing: 8) {
+                if showsCheckmark {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(Color(red: 0.32, green: 0.86, blue: 0.50))
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .foregroundStyle(.white)
+            }
+            .font(.system(size: 22, weight: .bold))
             Text(subtitle)
                 .font(.system(size: 13))
                 .foregroundStyle(.white.opacity(0.72))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .multilineTextAlignment(.center)
-        .frame(maxWidth: 520)
+        .frame(maxWidth: maxWidth)
     }
 }
 
@@ -132,6 +141,130 @@ private struct TipRow: View {
 }
 
 // MARK: - Welcome & Accessibility
+
+extension WindowAccessScope {
+    nonisolated var welcomeTitle: String {
+        switch self {
+        case .denied: "Let Rapto manage your windows"
+        case .limited: "Window control is limited"
+        case .full: "You’re ready to go"
+        }
+    }
+
+    nonisolated var allAppsInstruction: String? {
+        self == .full ? nil : "In macOS, select “Override System Protections”."
+    }
+
+    nonisolated func needsAutoTilingWarning(for mode: TilingMode) -> Bool {
+        self == .limited && mode == .autoTiling
+    }
+}
+
+struct WelcomeWindowAccessStepView: View {
+    let scope: WindowAccessScope
+
+    private var subtitle: String {
+        switch scope {
+        case .denied: "In System Settings, click + to add \(PermissionDemo.appName)."
+        case .limited: "You can keep your current access or change it in System Settings."
+        case .full: "You can change Rapto’s access at any time in System Settings."
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            OnboardingHeader(title: scope.welcomeTitle, subtitle: subtitle, showsCheckmark: scope == .full)
+            VStack(alignment: .leading, spacing: 8) {
+                allApps
+                if scope == .limited {
+                    Divider().overlay(.white.opacity(0.13))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label(scope.title, systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.orange)
+                        Text(scope.explanation)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .windowFlowGlass(cornerRadius: 16)
+            HStack(spacing: 12) {
+                Label("Open source. Works locally. No tracking or analytics.", systemImage: "lock")
+                    .foregroundStyle(.white.opacity(0.82))
+                Spacer(minLength: 0)
+                resourceLink("View Source Code", to: "https://github.com/LevkaDev/Rapto")
+                resourceLink("Privacy Policy", to: "https://rapto.app/privacy")
+            }
+            .font(.system(size: 12, weight: .medium))
+            .tint(WindowFlowThemeTokens.accentSky)
+            .padding(.horizontal, 4)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func resourceLink(_ title: String, to address: String) -> some View {
+        Link(destination: URL(string: address)!) {
+            HStack(spacing: 3) {
+                Text(title)
+                Image(systemName: "arrow.up.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(WindowFlowThemeTokens.accentSky)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
+    private var allApps: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                Image(systemName: "macwindow.on.rectangle")
+                    .foregroundStyle(WindowFlowThemeTokens.accentSky)
+                    .accessibilityHidden(true)
+                Text(WindowAccessScope.full.title)
+                    .font(.system(size: 15, weight: .semibold))
+                Text("Required for full functionality")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(WindowFlowThemeTokens.accentSky)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(WindowFlowThemeTokens.accentBlue.opacity(0.19), in: Capsule())
+                Spacer(minLength: 0)
+                if scope == .full {
+                    Label("Current", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 0.32, green: 0.86, blue: 0.50))
+                }
+            }
+            .foregroundStyle(.white)
+            Text("This permission gives Rapto full control of your Mac.")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("""
+                macOS lists everything this permission allows, including access to photos and browsing history.
+                Rapto does not access your photo library or browsing history.
+                It uses this permission to manage windows and desktops.
+                """)
+                .font(.system(size: 13))
+                .foregroundStyle(.white.opacity(0.88))
+                .fixedSize(horizontal: false, vertical: true)
+            if let instruction = scope.allAppsInstruction {
+                Text(instruction)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(WindowFlowThemeTokens.accentSky)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
 
 struct WelcomeAccessibilityStepView: View {
     let hasAccessibility: Bool
@@ -199,22 +332,32 @@ struct AutoTunedModeStepView: View {
     let suggestedMaxWindows: Int
     let overlayShortcut: String
     let autoTuneSummary: String
+    let accessScope: WindowAccessScope
 
     var body: some View {
-        VStack(spacing: 13) {
+        VStack(spacing: 10) {
             OnboardingHeader(
                 title: "Choose your style",
-                subtitle: "Every desktop can use its own mode — switch or pause Rapto anytime from the menu bar"
+                subtitle: "Every desktop can use its own mode — switch or pause Rapto anytime from the menu bar",
+                maxWidth: 640
             )
 
             HStack(spacing: 7) {
-                Image(systemName: "sparkles")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(WindowFlowThemeTokens.accentSky)
-                Text(autoTuneSummary)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.84))
+                if accessScope.needsAutoTilingWarning(for: selection) {
+                    Label("Auto Tiling skips apps you haven’t allowed.", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Button("Review Access…", action: AccessibilityService.openAccessibilitySettings)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(WindowFlowThemeTokens.accentSky)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(WindowFlowThemeTokens.accentSky)
+                    Text(autoTuneSummary)
+                        .foregroundStyle(.white.opacity(0.84))
+                }
             }
+            .font(.caption.weight(.medium))
             .padding(.horizontal, 12)
             .padding(.vertical, 5)
             .background(Color.white.opacity(0.08), in: Capsule())
@@ -347,10 +490,30 @@ struct QuickStartStepView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            OnboardingHeader(
-                title: "See Rapto in action",
-                subtitle: "Try arranging your open windows right now — or jump into a 30-second mouse tour"
-            )
+            if appState.windowAccessScope.needsAutoTilingWarning(for: mode),
+               !appState.restrictedOnboardingApps.isEmpty {
+                VStack(spacing: 5) {
+                    Text("See Rapto in action")
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(.white)
+                    HStack(spacing: 8) {
+                        Label("No window access for \(AutoTilingAccessNoticePolicy.appList(appState.restrictedOnboardingApps))",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .lineLimit(1)
+                            .foregroundStyle(.orange)
+                        Button("Review Access…", action: AccessibilityService.openAccessibilitySettings)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(WindowFlowThemeTokens.accentSky)
+                            .fixedSize()
+                    }
+                    .font(.system(size: 13, weight: .medium))
+                }
+            } else {
+                OnboardingHeader(
+                    title: "See Rapto in action",
+                    subtitle: "Try arranging your open windows right now — or jump into a 30-second mouse tour"
+                )
+            }
 
             OnboardingCard {
                 HStack(spacing: 12) {
@@ -445,6 +608,8 @@ struct QuickStartStepView: View {
         .onAppear {
             refreshCount()
         }
+        .onChange(of: appState.restrictedOnboardingApps) { _, _ in refreshCount() }
+        .onChange(of: appState.windowAccessScope) { _, _ in refreshCount() }
     }
 
     private func refreshCount() {

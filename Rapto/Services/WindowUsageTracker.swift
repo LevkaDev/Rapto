@@ -400,7 +400,7 @@ final class WindowUsageTracker {
         if frontPID == ownPID {
             return
         }
-        let focusedID = spaceBar.frontmostWindowID()
+        let focusedID = frontPID.flatMap { WindowAccess.canControl(pid: $0) ? spaceBar.frontmostWindowID() : nil }
         let now = ProcessInfo.processInfo.systemUptime
         ranker.focusChanged(to: focusedID, at: now, userIdleSeconds: Self.userIdleSeconds())
         scheduleDwellSettle()
@@ -418,7 +418,7 @@ final class WindowUsageTracker {
     }
 
     private func attachFocusedWindowObserver(for pid: pid_t) {
-        guard pid != 0, pid != ProcessInfo.processInfo.processIdentifier else {
+        guard pid != 0, pid != ProcessInfo.processInfo.processIdentifier, WindowAccess.canControl(pid: pid) else {
             detachFocusedWindowObserver()
             return
         }
@@ -458,7 +458,7 @@ final class WindowUsageTracker {
 
     private func detachFocusedWindowObserver() {
         if let observer = axObserver {
-            if let appElement = axObservedApp {
+            if let appElement = axObservedApp, WindowAccess.canControl(pid: axObservedPID) {
                 AXObserverRemoveNotification(observer, appElement, kAXFocusedWindowChangedNotification as CFString)
             }
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)

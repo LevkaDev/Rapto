@@ -36,16 +36,19 @@ final class AutomationWindowTitles {
     }
 
     private let canRead: () -> Bool
+    private let canReadApp: (pid_t) -> Bool
     private let cacheLifetime: DispatchTimeInterval
     private let lookup: Lookup
     private var cached: Batch?
 
     init(
+        canReadApp: @escaping (pid_t) -> Bool = { WindowAccess.canControl(pid: $0) },
         canRead: @escaping () -> Bool = { AXIsProcessTrusted() },
         cacheLifetime: DispatchTimeInterval = .milliseconds(500),
         lookup: @escaping Lookup = { WindowTitleResolver.readTitles(for: $0, pid: $1, deadline: $2, record: $3) }
     ) {
         self.canRead = canRead
+        self.canReadApp = canReadApp
         self.cacheLifetime = cacheLifetime
         self.lookup = lookup
     }
@@ -63,14 +66,22 @@ final class AutomationWindowTitles {
             return result
         }
 
-        let batch = readTitles(windows)
+        let readable = windows.filter { canReadApp($0.key) }
+        guard !readable.isEmpty else {
+            cached = nil
+            return result
+        }
+        let batch = readTitles(readable)
         await batch.waitForTitles()
         guard canRead() else {
             cached = nil
             return result
         }
+        // Per-app grants can change while another app is still answering.
+        let allowed = Set(readable.keys.filter(canReadApp))
+        if allowed.count != readable.count, cached === batch { cached = nil }
         for (index, entry) in entries.enumerated() where entry.lacksListedTitle {
-            if let title = batch.titles[entry.window.pid]?[entry.id], !title.isEmpty {
+            if allowed.contains(entry.window.pid), let title = batch.titles[entry.window.pid]?[entry.id], !title.isEmpty {
                 result[index].resolvedTitle = title
             }
         }

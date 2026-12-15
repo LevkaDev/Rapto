@@ -36,16 +36,12 @@ struct SilenceNoticesTests {
     @Test("hasAccessibilityPermission propagates immediately to SpaceBarController")
     @MainActor
     func accessibilityPermissionSyncsToSpaceBarController() {
-        let appState = AppState()
-        let original = appState.hasAccessibilityPermission
-        defer {
-            appState.hasAccessibilityPermission = original
-        }
-
-        appState.hasAccessibilityPermission = false
+        let appState = AppState(startServices: false)
+        #expect(!appState.spaceBarController.hasAccessibilityPermission)
+        appState.windowAccessScope = .denied
         #expect(!appState.spaceBarController.hasAccessibilityPermission)
 
-        appState.hasAccessibilityPermission = true
+        appState.windowAccessScope = .full
         #expect(appState.spaceBarController.hasAccessibilityPermission)
     }
 }

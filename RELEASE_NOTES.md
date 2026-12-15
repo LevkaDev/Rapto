@@ -2,6 +2,9 @@
 
 ## Version 6.12
 
+### Improvements
+- On macOS 27.3 and later, Rapto now shows whether it can manage windows in all apps, selected apps, or none.
+
 ### Fixes: Auto Tiling
 - In Auto Tiling, windows no longer briefly expand or swap sides when you exit full-screen video.
 

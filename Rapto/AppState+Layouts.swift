@@ -411,6 +411,7 @@ extension AppState {
     // MARK: - Permission Methods
 
     nonisolated static let accessibilityOffMessage =
+        WindowAccess.usesScopedPermissions ? WindowAccessScope.denied.explanation :
         "Rapto can't move windows: Accessibility is turned off. Turn on Rapto in System Settings → Privacy & Security → Accessibility."
 
     nonisolated static let autoTilingOverlayNotice =
@@ -435,19 +436,24 @@ extension AppState {
         refreshAccessibilityPermission(reapplyModesOnGrant: false)
     }
 
-    /// Re-reads `AXIsProcessTrusted()`, starts/stops the rare recovery poll while permission is off,
-    /// and re-activates screen modes immediately when permission returns.
+    /// Adding an app or changing Ask First can leave the general trust flag unchanged.
     func refreshAccessibilityPermission(reapplyModesOnGrant: Bool = true) {
-        let wasGranted = hasAccessibilityPermission
-        let isGranted = AXIsProcessTrusted()
-        if hasAccessibilityPermission != isGranted {
-            hasAccessibilityPermission = isGranted
-            debugLog("AppState", " Accessibility permission changed: \(isGranted)")
-            if isGranted && !wasGranted && reapplyModesOnGrant {
-                applyInitialModesToAllScreens()
-            }
+        let previous = windowAccessScope
+        let next = windowAccessReader()
+        if next != previous {
+            windowAccessScope = next
+            accessibilityService.clearAllAXCache()
         }
+        guard startsServices else { return }
         updateAccessibilityPollTask()
+        guard !isPaused else { return }
+        if WindowAccess.usesScopedPermissions,
+           next == .limited || next != previous || (next == .full && !restrictedWindowPIDs.isEmpty) {
+            refreshRestrictedWindows(scope: next, integrate: reapplyModesOnGrant && previous != .denied)
+        }
+        if next != .denied && previous == .denied && reapplyModesOnGrant {
+            applyInitialModesToAllScreens()
+        }
     }
 
     /// Observes app activation and runs a rare recovery poll while permission is off so revoked or
@@ -485,7 +491,7 @@ extension AppState {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else {
             return
         }
-        if hasAccessibilityPermission {
+        if windowAccessScope == .full && !WindowAccess.usesScopedPermissions {
             accessibilityPollTask?.cancel()
             accessibilityPollTask = nil
         } else if accessibilityPollTask == nil {
@@ -624,6 +630,15 @@ extension AppState {
             floatingWindowIDs: floatingIDs
         )
         
+        // Finish the permission check before moving the first window. Keep
+        // the selection intact if the user still needs to confirm access.
+        for pid in Set(plan.allWindows.map(\.ownerPID)) {
+            if let error = WindowAccess.explicitActionError(pid: pid) {
+                spaceBarController.showNotice(error, on: activeScreen)
+                return
+            }
+        }
+
         // One screen for placing the windows and for the layout that records them
         let activeScreenID = screenManager.identifier(for: activeScreen)
         

@@ -23,6 +23,22 @@ enum WindowTitleResolver {
     private nonisolated static let otherDesktopsBudget: TimeInterval = 0.15
     private nonisolated static let remoteElementLimit: UInt64 = 1000
 
+    /// Recheck each owner once when reusing a cache or publishing an asynchronous reply.
+    static func accessibleTitles(
+        _ titles: [CGWindowID: String], for entries: [WindowSwitcherEntry]
+    ) -> [CGWindowID: String] {
+        guard !titles.isEmpty else { return [:] }
+        var access: [pid_t: Bool] = [:]
+        var result: [CGWindowID: String] = [:]
+        for entry in entries where entry.lacksListedTitle {
+            guard let title = titles[entry.id] else { continue }
+            let pid = entry.window.pid
+            if access[pid] == nil { access[pid] = WindowAccess.canControl(pid: pid) }
+            if access[pid] == true { result[entry.id] = title }
+        }
+        return result
+    }
+
     /// Titles of the given windows, grouped by the app that owns them. Apps are
     /// asked in parallel. Safe to call off the main thread.
     nonisolated static func titles(for windowsByPID: [pid_t: Set<CGWindowID>]) -> [CGWindowID: String] {
@@ -51,7 +67,7 @@ enum WindowTitleResolver {
         record: (CGWindowID, String) -> Void
     ) {
         var missing = windowIDs
-        guard AppResponsiveness.isResponding(pid) else { return }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return }
         let application = AXUIElementCreateApplication(pid)
         guard setTimeout(application, deadline: deadline) else { return }
 

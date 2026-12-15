@@ -45,8 +45,8 @@ extension AppState {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        if !hasAccessibilityPermission {
-            let warningItem = SpaceBarMenuItem(title: "Accessibility Is Turned Off — Open System Settings…") {
+        if windowAccessScope != .full {
+            let warningItem = SpaceBarMenuItem(title: windowAccessScope.settingsMenuTitle) {
                 AccessibilityService.openAccessibilitySettings()
             }
             warningItem.image = NSImage(

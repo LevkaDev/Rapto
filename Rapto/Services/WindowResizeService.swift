@@ -1110,7 +1110,7 @@ nonisolated final class WindowMover: @unchecked Sendable {
             }
             return
         }
-        guard AppResponsiveness.isResponding(pid) else { return }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return }
         let app = AXUIElementCreateApplication(pid)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, Self.enhancedAttribute, &value) == .success,
@@ -1135,6 +1135,7 @@ nonisolated final class WindowMover: @unchecked Sendable {
         if let applyHandler {
             applyHandler(job.windowID, job.frame)
         } else {
+            guard WindowAccess.canControl(pid: job.app) else { return }
             // The drag owns the app's animation setting until finish/cancel. Don't
             // toggle it per frame, and keep checking for Pause before every write.
             func setPosition(_ origin: CGPoint) {
@@ -1233,7 +1234,7 @@ nonisolated final class WindowMover: @unchecked Sendable {
         for pid in pids {
             if let restoreEnhancedHandler {
                 restoreEnhancedHandler(pid)
-            } else {
+            } else if WindowAccess.canControl(pid: pid) {
                 AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), Self.enhancedAttribute, kCFBooleanTrue)
             }
         }

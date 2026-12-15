@@ -63,6 +63,39 @@ struct AutomationWindowTitleTests {
         #expect(calls.withLock { $0 } == 3)
     }
 
+    @Test("Only authorized apps are queried and a cached title disappears when its app loses access")
+    func selectiveAccess() async {
+        let calls = Mutex<[pid_t]>([])
+        var allowed: pid_t = 101
+        let resolver = AutomationWindowTitles(
+            canReadApp: { $0 == allowed }, canRead: { true }, cacheLifetime: .seconds(30)
+        ) { ids, pid, _, record in
+            calls.withLock { $0.append(pid) }
+            for id in ids { record(id, "Document \(pid)") }
+        }
+        let entries = [entry(11, pid: 101), entry(12, pid: 102)]
+        let first = await resolver.resolve(entries)
+        #expect(first.map(\.title) == ["Document 101", "Editor"])
+        allowed = 102
+        let second = await resolver.resolve(entries)
+        #expect(second.map(\.title) == ["Editor", "Document 102"])
+        #expect(calls.withLock { $0 } == [101, 102])
+    }
+
+    @Test("A permission change during lookup discards only the affected app's titles")
+    func selectiveRevocationDuringRead() async {
+        var checked = false
+        let resolver = AutomationWindowTitles(canReadApp: { pid in
+            if pid == 101 { return true }
+            defer { checked = true }
+            return !checked
+        }, canRead: { true }) { ids, pid, _, record in
+            for id in ids { record(id, "Document \(pid)") }
+        }
+        let result = await resolver.resolve([entry(11, pid: 101), entry(12, pid: 102)])
+        #expect(result.map(\.title) == ["Document 101", "Editor"])
+    }
+
     @Test("Losing access while reading titles discards the reply")
     func revokedDuringRead() async {
         var checks = 0

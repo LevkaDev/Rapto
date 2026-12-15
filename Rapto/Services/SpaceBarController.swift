@@ -643,6 +643,7 @@ final class SpaceBarController: ObservableObject {
     var managedDisplaysOverride: (mapping: SpaceDisplayMapping, displays: [[String: Any]])?
     var snapshotProvider: (() -> [SpaceBarDisplay])?
     var accessibilityTrustedProvider: (() -> Bool)?
+    var windowAccessErrorProvider: (pid_t) -> String? = { WindowAccess.explicitActionError(pid: $0) }
     var isOnAllDesktopsProvider: ((CGWindowID) -> Bool)?
     var frontmostPIDProvider: (() -> pid_t?)?
     var focusedWindowIDProvider: ((pid_t) -> CGWindowID?)?
@@ -664,6 +665,16 @@ final class SpaceBarController: ObservableObject {
 
     private func isAccessibilityTrusted() -> Bool {
         accessibilityTrustedProvider?() ?? AXIsProcessTrusted()
+    }
+
+    /// Only a user action can ask for access. Resolve its target first and never
+    /// resume the command against whichever window is in front after the prompt.
+    private func windowAccessError(pid: pid_t, displayID: String, notify: Bool = true) -> RaptoCommandError? {
+        guard let error = windowAccessErrorProvider(pid) else { return nil }
+        if notify, !Self.isRunningUnderXCTest, let screen = screen(forDisplayID: displayID) {
+            showNotice(error, on: screen)
+        }
+        return RaptoCommandError(error, exitCode: 1)
     }
 
     private func readSnapshot(rememberOrder: Bool) -> [SpaceBarDisplay] {
@@ -941,7 +952,9 @@ final class SpaceBarController: ObservableObject {
         }
         guard isAccessibilityTrusted() else {
             askForSwitchPermissionIfNeeded()
-            return .failure(RaptoCommandError("Cannot switch desktops: Accessibility permission is turned off.", exitCode: 1))
+            return .failure(RaptoCommandError(WindowAccess.usesScopedPermissions
+                ? WindowAccessScope.denied.explanation
+                : "Cannot switch desktops: Accessibility permission is turned off.", exitCode: 1))
         }
         if let reply {
             guard !moveBusy else {
@@ -982,8 +995,9 @@ final class SpaceBarController: ObservableObject {
         let key = "\(spaceID)-\(glyph.pid)"
         let index = cycleIndex[key] ?? 0
         let candidate = glyph.windows[index % glyph.windows.count]
+        guard let window = resolveLiveWindow(candidate, pid: glyph.pid, on: spaceID, displayID: displayID),
+              windowAccessError(pid: window.pid, displayID: displayID) == nil else { return }
         cycleIndex[key] = (index + 1) % glyph.windows.count
-        guard let window = resolveLiveWindow(candidate, pid: glyph.pid, on: spaceID, displayID: displayID) else { return }
         if !AppResponsiveness.isResponding(glyph.pid), let screen = screen(forDisplayID: displayID) {
             showNotice(AppResponsiveness.notRespondingMessage(appName: glyph.appName), on: screen)
         }
@@ -1307,7 +1321,7 @@ final class SpaceBarController: ObservableObject {
         if let focusedWindowIDProvider {
             return focusedWindowIDProvider(pid)
         }
-        guard AppResponsiveness.isResponding(pid) else { return nil }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return nil }
         let application = AXUIElementCreateApplication(pid)
         if let timeout { AXUIElementSetMessagingTimeout(application, timeout) }
         var value: CFTypeRef?
@@ -1385,7 +1399,13 @@ final class SpaceBarController: ObservableObject {
         guard isAccessibilityTrusted() else {
             logger.notice("Move: not trusted for accessibility")
             askForSwitchPermissionIfNeeded()
-            return .failure(RaptoCommandError("Cannot move windows between desktops: Accessibility permission is turned off.", exitCode: 1))
+            return .failure(RaptoCommandError(WindowAccess.usesScopedPermissions
+                ? WindowAccessScope.denied.explanation
+                : "Cannot move windows between desktops: Accessibility permission is turned off.", exitCode: 1))
+        }
+        // A direct move can reach WindowServer without making an Accessibility request.
+        if let error = windowAccessError(pid: window.pid, displayID: displayID, notify: reply == nil) {
+            return .failure(error)
         }
         logger.notice("Move: \(window.ownerName, privacy: .public) window \(window.windowID) from \(sourceID) to \(targetID), follow \(follow)")
         let home = follow ? targetID : current
@@ -1446,6 +1466,7 @@ final class SpaceBarController: ObservableObject {
 
     /// A CG window number alone is not enough if an app quits during the wait.
     private func directFrame(_ window: SpaceBarWindowRef, on space: UInt64, displayID: String) -> CGRect? {
+        guard WindowAccess.canControl(pid: window.pid) else { return nil }
         if let liveWindowResolver {
             guard let live = liveWindowResolver(window, window.pid, space, displayID),
                   live.windowID == window.windowID, live.pid == window.pid else { return nil }
@@ -1629,6 +1650,20 @@ final class SpaceBarController: ObservableObject {
         current: UInt64?, home: UInt64?, follow: Bool, keys: (source: String?, target: String?),
         command: DesktopMoveConfirmation?
     ) {
+        // Direct moves do not synthesize input. Check this only for the drag fallback,
+        // before switching away from the user's desktop or waking a background app.
+        if let access = WindowAccess.desktopDragAccess(pid: window.pid) {
+            let preflight = CGPreflightPostEventAccess()
+            logger.notice("Drag fallback for window \(window.windowID): full access \(access.scope == .full), target \(access.targetAllowed), event preflight \(preflight)")
+            if let reason = access.denialReason {
+                if let command {
+                    finishCommandMove(command, .failure(reason))
+                } else if let screen = screen(forDisplayID: displayID) {
+                    showNotice(reason, on: screen)
+                }
+                return
+            }
+        }
         // Capture before the first swipe, including when the source desktop is hidden.
         let focus = follow ? nil : focusOnOtherDisplay(than: displayID, moving: window.windowID)
         if (moveInitiator != nil && command == nil) ||
@@ -1969,7 +2004,8 @@ final class SpaceBarController: ObservableObject {
         guard !isPaused, !moveBusy else { return }
         let snapshot = readSnapshot(rememberOrder: false)
         guard let window = resolveFrontmostGlyphWindow(for: glyph, on: sourceID, displayID: displayID, snapshot: snapshot),
-              !refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID) else { return }
+              !refuseIfOnAllDesktops(window: window, appName: glyph.appName, displayID: displayID),
+              windowAccessError(pid: window.pid, displayID: displayID) == nil else { return }
         let pinnedGlyph = SpaceBarGlyph(
             pid: glyph.pid,
             bundleIdentifier: glyph.bundleIdentifier,
@@ -1978,7 +2014,7 @@ final class SpaceBarController: ObservableObject {
             windows: [window]
         )
         addDesktop(displayID: displayID) { [weak self] newID in
-            guard let self else { return }
+            guard let self, WindowAccess.canControl(pid: window.pid) else { return }
             let latestSpaces = self.readSnapshot(rememberOrder: false).first { $0.id == displayID }?.spaces
                 ?? self.displays.first { $0.id == displayID }?.spaces
                 ?? []
@@ -2043,6 +2079,12 @@ final class SpaceBarController: ObservableObject {
         guard AXIsProcessTrusted() else {
             askForSwitchPermissionIfNeeded()
             completion(.failed(reason: "accessibility permission required"))
+            return
+        }
+        // Mission Control needs access to system UI and an Escape event to close.
+        if WindowAccess.usesScopedPermissions, !Self.isRunningUnderXCTest,
+           !CGPreflightPostEventAccess() || WindowAccess.currentScope != .full {
+            completion(.failed(reason: "Rapto can’t control Mission Control. Check System & App Protection Override."))
             return
         }
         guard let before = desktopLayout(on: displayID)?.ids else {
@@ -2258,7 +2300,7 @@ final class SpaceBarController: ObservableObject {
             let application = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(application, probeTimeout)
 
-            while !cancelToken.isCancelled && Date() < deadline {
+            while !cancelToken.isCancelled && Date() < deadline && WindowAccess.canControl(pid: pid) {
                 var windowsRef: CFTypeRef?
                 let attemptStarted = CFAbsoluteTimeGetCurrent()
                 let result = AXUIElementCopyAttributeValue(application, kAXWindowsAttribute as CFString, &windowsRef)
@@ -2282,7 +2324,7 @@ final class SpaceBarController: ObservableObject {
                         }
                         self.isWaitingForAXWake = false
                         self.wakeProbeCancel = nil
-                        if let axWin = wrapped?.value {
+                        if let axWin = wrapped?.value, WindowAccess.canControl(pid: pid) {
                             self.wakingAXWindow = axWin
                             let elapsed = Date().timeIntervalSince(started)
                             logger.notice("Move: \(ownerName, privacy: .public) window \(windowID) woke after \(String(format: "%.2f", elapsed), privacy: .public)s")
@@ -2315,6 +2357,7 @@ final class SpaceBarController: ObservableObject {
               !AppResponsiveness.shared.notRespondingPIDs.contains(pid) else { return }
         let timeout = Self.wakeAXTimeout
         DispatchQueue.global(qos: .userInitiated).async {
+            guard WindowAccess.canControl(pid: pid) else { return }
             let application = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(application, timeout)
             var role: CFTypeRef?
@@ -2346,6 +2389,11 @@ final class SpaceBarController: ObservableObject {
                 }
                 if let command { self.recordCommandLanding(command, moved: moved) }
             }
+            return
+        }
+        if let reason = WindowAccess.desktopDragAccess(pid: window.pid)?.denialReason {
+            if let command { failBeforeCarry(command, reason) }
+            else if let screen = screen(forDisplayID: displayID) { showNotice(reason, on: screen) }
             return
         }
         guard !AppResponsiveness.shared.notRespondingPIDs.contains(window.pid) else {
@@ -2436,6 +2484,18 @@ final class SpaceBarController: ObservableObject {
         NotificationCenter.default.post(name: .spaceBarMoveDidEnd, object: nil)
     }
 
+    /// Access can expire between drag steps. Always release any held mouse button
+    /// and restore the cursor before stopping the move.
+    private func canContinueDrag(_ token: SpaceBarMoveLifecycle.MoveToken, pid: pid_t) -> Bool {
+        guard !isPaused, moveLifecycle.isActiveMove(token) else { return false }
+        if let reason = WindowAccess.desktopDragAccess(pid: pid)?.denialReason {
+            abortActiveMove()
+            failCommandMove(token, reason)
+            return false
+        }
+        return true
+    }
+
     /// The title bar spot belongs to the window only once it is in front, so retry briefly.
     private func grabWhenRaised(
         _ window: SpaceBarWindowRef, axWindow: AXUIElement?, frame: CGRect,
@@ -2443,7 +2503,7 @@ final class SpaceBarController: ObservableObject {
         deadline: Date, started: Date = Date(), completedNudges: Int = 0, didRetrySlowAX: Bool = false,
         token: SpaceBarMoveLifecycle.MoveToken
     ) {
-        guard !isPaused, moveLifecycle.isActiveMove(token) else { return }
+        guard canContinueDrag(token, pid: window.pid) else { return }
         let effectiveAX = axWindow ?? wakingAXWindow
         let liveFrame = effectiveAX.flatMap { self.frame(of: $0) } ?? cgWindowFrame(windowID: window.windowID) ?? frame
         let windows = SpaceBarController.windowsFrontToBack()
@@ -2681,7 +2741,7 @@ final class SpaceBarController: ObservableObject {
     private static let cachedWakeRetryDelay: TimeInterval = 0.15
 
     private func pressAndCarry(from point: CGPoint, grab: Grab) {
-        guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
+        guard canContinueDrag(grab.token, pid: grab.window.pid) else { return }
         let before = originSnapshot(for: grab)
         guard press(at: point, grab: grab) else { return }
         let target = DesktopMoveGrabPlanner.probeDragTarget(
@@ -2693,7 +2753,7 @@ final class SpaceBarController: ObservableObject {
 
     private func waitForFollow(from point: CGPoint, grab: Grab, before: OriginSnapshot, started: Date, stage: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.followPoll) { [weak self] in
-            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
+            guard let self, self.canContinueDrag(grab.token, pid: grab.window.pid) else { return }
             let waited = Date().timeIntervalSince(started)
             let now = self.originSnapshot(for: grab)
             let stageOffset = DesktopMoveGrabPlanner.followStageOffsets[stage]
@@ -2708,7 +2768,7 @@ final class SpaceBarController: ObservableObject {
                 self.moveLifecycle.noteGrabConfirmed(for: grab.token)
                 var confirmed = grab
                 confirmed.confirmedDrag = true
-                self.carry(from: point, grab: confirmed)
+                self.carry(from: point, grab: confirmed, observedMovement: true)
                 return
             }
             if let nextStage = DesktopMoveGrabPlanner.nextFollowStage(elapsed: waited, currentStage: stage) {
@@ -2729,13 +2789,13 @@ final class SpaceBarController: ObservableObject {
                     )
                     if action == .carryCachedSpot {
                         logger.notice("Move: trusting cached grab spot for \(grab.appKey, privacy: .public), carrying directly")
-                        self.carry(from: point, grab: grab)
+                        self.carry(from: point, grab: grab, observedMovement: false)
                         return
                     }
                     self.tryFallbacks(after: point, before: before, grab: grab)
                     return
                 }
-                self.carry(from: point, grab: grab)
+                self.carry(from: point, grab: grab, observedMovement: false)
                 return
             }
             self.waitForFollow(from: point, grab: grab, before: before, started: started, stage: stage)
@@ -2749,13 +2809,13 @@ final class SpaceBarController: ObservableObject {
     //          follower like Hark), re-grab that same winning spot. Otherwise invalidate any stale
     //          cache entry and lazily probe structural empty gaps and multi-row candidates.
     private func tryFallbacks(after point: CGPoint, before: OriginSnapshot, grab: Grab) {
-        guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
+        guard canContinueDrag(grab.token, pid: grab.window.pid) else { return }
         let outside = DesktopMoveGrabPlanner.releasePoint(for: point, windowFrame: grab.frame, screenBounds: grab.screenBounds)
         postMouse(.leftMouseDragged, at: outside, source: grab.source)
         postMouse(.leftMouseUp, at: outside, source: grab.source)
         moveLifecycle.noteMouseUp(for: grab.token)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
+            guard let self, self.canContinueDrag(grab.token, pid: grab.window.pid) else { return }
             let after = self.originSnapshot(for: grab)
             let followedLate = DesktopMoveGrabPlanner.didWindowFollow(
                 beforeAX: before.ax, nowAX: after.ax,
@@ -2764,7 +2824,7 @@ final class SpaceBarController: ObservableObject {
             )
             self.putBack(grab)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
+                guard let self, self.canContinueDrag(grab.token, pid: grab.window.pid) else { return }
                 if followedLate {
                     logger.notice("Move: window followed late at \(String(describing: point), privacy: .public)")
                     self.grabMemory.remember(point: point, in: grab.frame, buttonFrame: grab.buttonFrame, for: grab.appKey)
@@ -2841,7 +2901,7 @@ final class SpaceBarController: ObservableObject {
     //          go outside the window, so nothing under it is clicked. A window that moved only on
     //          that way out follows late (Hark): the spot does drag it, so we re-grab it.
     private func probe(_ points: [CGPoint], at index: Int, grab: Grab) {
-        guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
+        guard canContinueDrag(grab.token, pid: grab.window.pid) else { return }
         guard index < points.count else {
             // None followed within the wait. Moving from the first spot is what worked before
             // spots were probed, for windows that are only slow to follow.
@@ -2867,7 +2927,7 @@ final class SpaceBarController: ObservableObject {
     private func checkProbe(_ points: [CGPoint], at index: Int, grab: Grab, before: OriginSnapshot, stage: Int, attempt: Int) {
         // The app needs a moment to move its window after the drag event
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
+            guard let self, self.canContinueDrag(grab.token, pid: grab.window.pid) else { return }
             let point = points[index]
             let now = self.originSnapshot(for: grab)
             if DesktopMoveGrabPlanner.didWindowFollow(
@@ -2880,7 +2940,7 @@ final class SpaceBarController: ObservableObject {
                 self.moveLifecycle.noteGrabConfirmed(for: grab.token)
                 var confirmed = grab
                 confirmed.confirmedDrag = true
-                self.carry(from: point, grab: confirmed)
+                self.carry(from: point, grab: confirmed, observedMovement: true)
                 return
             }
             if attempt < 1 {
@@ -2898,7 +2958,7 @@ final class SpaceBarController: ObservableObject {
             self.postMouse(.leftMouseUp, at: outside, source: grab.source)
             self.moveLifecycle.noteMouseUp(for: grab.token)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
+                guard let self, self.canContinueDrag(grab.token, pid: grab.window.pid) else { return }
                 let after = self.originSnapshot(for: grab)
                 let followedLate = DesktopMoveGrabPlanner.didWindowFollow(
                     beforeAX: before.ax, nowAX: after.ax,
@@ -2907,7 +2967,7 @@ final class SpaceBarController: ObservableObject {
                 )
                 self.putBack(grab)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-                    guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(grab.token) else { return }
+                    guard let self, self.canContinueDrag(grab.token, pid: grab.window.pid) else { return }
                     if followedLate {
                         logger.notice("Move: window followed late at \(String(describing: point), privacy: .public)")
                         self.grabMemory.remember(point: point, in: grab.frame, buttonFrame: grab.buttonFrame, for: grab.appKey)
@@ -2949,8 +3009,28 @@ final class SpaceBarController: ObservableObject {
     }
 
     /// The mouse is down on `point` and the window follows it: switch the desktop under it.
-    private func carry(from point: CGPoint, grab: Grab) {
+    private func carry(from point: CGPoint, grab: Grab, observedMovement: Bool) {
         guard !isPaused, moveLifecycle.isActiveMove(grab.token) else { return }
+        if let access = WindowAccess.desktopDragAccess(pid: grab.window.pid),
+           !access.canCarry(observedMovement: observedMovement, eventPreflight: CGPreflightPostEventAccess()) {
+            let reason = access.denialReason ?? "Rapto couldn’t confirm the window was dragging. Try dragging it manually first."
+            logger.notice("Drag fallback stopped before desktop switch for window \(grab.window.windowID), movement \(observedMovement)")
+            // Aborting releases the mouse and clears activeDragFocus. Keep it only
+            // when the press failed and permission is still in effect.
+            let focus = access.denialReason == nil ? activeDragFocus : nil
+            abortActiveMove()
+            if pendingCommandMove != nil {
+                failCommandMove(grab.token, reason, focus: focus)
+            } else {
+                if let focus, let home = grab.home {
+                    restoreDragFocus(focus, afterReturningTo: home, on: grab.displayID)
+                }
+                if let screen = screen(forDisplayID: grab.displayID) {
+                    showNotice(reason, on: screen)
+                }
+            }
+            return
+        }
         if grab.confirmedDrag {
             moveLifecycle.noteGrabConfirmed(for: grab.token)
         }
@@ -2968,7 +3048,7 @@ final class SpaceBarController: ObservableObject {
         // The Dock ignores the instant swipe while a mouse button is held, so this
         // uses the system shortcut, which macOS animates.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            guard let self, !self.isPaused, self.moveLifecycle.isActiveMove(move.token) else { return }
+            guard let self, self.canContinueDrag(move.token, pid: move.window.pid) else { return }
             self.switchByHotKey(&move)
             move.phaseStarted = Date()
             self.waitForCarry(move)
@@ -3189,7 +3269,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func undoProbeShift(_ move: WindowMove, dropFrame: CGRect?) {
-        guard canCheckDrop(move),
+        guard canCheckDrop(move), WindowAccess.canControl(pid: move.window.pid),
               let axWin = move.axWindow ?? quickAXWindow(pid: move.window.pid, windowID: move.window.windowID, timeout: 0.1),
               let now = cgWindowFrame(windowID: move.window.windowID) ?? frame(of: axWin) else { return }
         let bounds = screen(forDisplayID: move.displayID).map { axRect(of: $0.frame) }
@@ -3365,12 +3445,21 @@ final class SpaceBarController: ObservableObject {
         return obstacles
     }
 
+    /// A system-wide hit can reach a different app if another window covers
+    /// the grab point after the window list was read.
+    private func grabHitTestRoot(pid: pid_t) -> AXUIElement {
+        if WindowAccess.usesScopedPermissions, WindowAccess.currentScope == .limited {
+            return AXUIElementCreateApplication(pid)
+        }
+        return AXUIElementCreateSystemWide()
+    }
+
     /// Fast, non-blocking primary grab plan. Computes fallback candidates lazily only if needed.
     private func primaryGrabPlan(
         in window: AXUIElement, frame: CGRect, button: CGRect?, pid: pid_t,
         appKey: String, windows: [(pid: pid_t, frame: CGRect)], didRetrySlowAX: Bool
     ) -> GrabPlanOutcome {
-        let systemWide = AXUIElementCreateSystemWide()
+        let hitTestRoot = grabHitTestRoot(pid: pid)
         let rejected = grabMemory.rejectedPoints(for: appKey, in: frame, buttonFrame: button)
         let isRejected: (CGPoint) -> Bool = { point in
             rejected.contains { abs($0.x - point.x) < 24 && abs($0.y - point.y) < 24 }
@@ -3379,7 +3468,7 @@ final class SpaceBarController: ObservableObject {
         // 0. Per-app session anchor memory: re-verify it is still on top and not over a control.
         if let cached = grabMemory.resolve(for: appKey, in: frame, buttonFrame: button),
            SpaceBarController.windowIsOnTop(pid: pid, at: cached, among: windows),
-           let info = classifySpot(at: cached, frame: frame, buttonFrame: button, pid: pid, systemWide: systemWide),
+           let info = classifySpot(at: cached, frame: frame, buttonFrame: button, pid: pid, hitTestRoot: hitTestRoot),
            info.tier != .control {
             return .ready(GrabPlan(points: [cached], isGuess: false, usedCache: true))
         }
@@ -3391,7 +3480,7 @@ final class SpaceBarController: ObservableObject {
             let nextToButtons = [10.0, 28.0, 56.0].map { CGPoint(x: button.maxX + $0, y: button.midY) }
             for point in nextToButtons where frame.contains(point) && !isRejected(point) {
                 guard SpaceBarController.windowIsOnTop(pid: pid, at: point, among: windows),
-                      let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, systemWide: systemWide) else { continue }
+                      let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, hitTestRoot: hitTestRoot) else { continue }
                 if info.tier == .chrome {
                     return .ready(GrabPlan(points: [point], isGuess: false))
                 }
@@ -3407,7 +3496,7 @@ final class SpaceBarController: ObservableObject {
         if let titlePoint = titleElementCenter(in: window, frame: frame),
            !isRejected(titlePoint),
            SpaceBarController.windowIsOnTop(pid: pid, at: titlePoint, among: windows),
-           let info = classifySpot(at: titlePoint, frame: frame, buttonFrame: button, pid: pid, systemWide: systemWide),
+           let info = classifySpot(at: titlePoint, frame: frame, buttonFrame: button, pid: pid, hitTestRoot: hitTestRoot),
            info.tier == .chrome {
             return .ready(GrabPlan(points: [titlePoint], isGuess: false))
         }
@@ -3419,7 +3508,7 @@ final class SpaceBarController: ObservableObject {
             let primaryGaps = DesktopMoveGrabPlanner.emptyGapMidpoints(in: frame, rowY: primaryRow, obstacles: obstacles)
             for point in primaryGaps.prefix(3) where frame.contains(point) && !isRejected(point) {
                 guard SpaceBarController.windowIsOnTop(pid: pid, at: point, among: windows),
-                      let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, systemWide: systemWide) else { continue }
+                      let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, hitTestRoot: hitTestRoot) else { continue }
                 if info.tier == .chrome {
                     return .ready(GrabPlan(points: [point], isGuess: false))
                 }
@@ -3432,7 +3521,7 @@ final class SpaceBarController: ObservableObject {
         var firstChromeAlongTop: CGPoint?
         for point in alongTop where frame.contains(point) && !isRejected(point) {
             guard SpaceBarController.windowIsOnTop(pid: pid, at: point, among: windows),
-                  let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, systemWide: systemWide) else { continue }
+                  let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, hitTestRoot: hitTestRoot) else { continue }
             if info.tier == .chrome && info.inToolbar {
                 return .ready(GrabPlan(points: [point], isGuess: false))
             }
@@ -3457,7 +3546,7 @@ final class SpaceBarController: ObservableObject {
             obstacles: obstacles,
             pid: pid,
             windows: windows,
-            systemWide: systemWide,
+            hitTestRoot: hitTestRoot,
             limit: Self.probeLimit
         )
         if probePoints.isEmpty && !rejected.isEmpty {
@@ -3469,7 +3558,7 @@ final class SpaceBarController: ObservableObject {
                 obstacles: obstacles,
                 pid: pid,
                 windows: windows,
-                systemWide: systemWide,
+                hitTestRoot: hitTestRoot,
                 limit: Self.probeLimit
             )
         }
@@ -3481,7 +3570,7 @@ final class SpaceBarController: ObservableObject {
         after failed: CGPoint, in window: AXUIElement, frame: CGRect, button: CGRect?, pid: pid_t, appKey: String
     ) -> [CGPoint] {
         let windows = SpaceBarController.windowsFrontToBack()
-        let systemWide = AXUIElementCreateSystemWide()
+        let hitTestRoot = grabHitTestRoot(pid: pid)
         let obstacles = topStripObstacles(in: window, frame: frame)
         let rejected = grabMemory.rejectedPoints(for: appKey, in: frame, buttonFrame: button)
         var extraLeading: [CGPoint] = []
@@ -3500,7 +3589,7 @@ final class SpaceBarController: ObservableObject {
             obstacles: obstacles,
             pid: pid,
             windows: windows,
-            systemWide: systemWide,
+            hitTestRoot: hitTestRoot,
             limit: Self.fallbackLimit
         )
         if !candidates.isEmpty || rejected.isEmpty {
@@ -3515,7 +3604,7 @@ final class SpaceBarController: ObservableObject {
             obstacles: obstacles,
             pid: pid,
             windows: windows,
-            systemWide: systemWide,
+            hitTestRoot: hitTestRoot,
             limit: Self.fallbackLimit
         )
     }
@@ -3531,7 +3620,7 @@ final class SpaceBarController: ObservableObject {
         obstacles: [CGRect],
         pid: pid_t,
         windows: [(pid: pid_t, frame: CGRect)],
-        systemWide: AXUIElement,
+        hitTestRoot: AXUIElement,
         limit: Int
     ) -> [CGPoint] {
         var raw: [CGPoint] = []
@@ -3562,7 +3651,7 @@ final class SpaceBarController: ObservableObject {
         var classified: [(point: CGPoint, tier: GrabHitTier)] = []
         for point in dedupedRaw {
             guard SpaceBarController.windowIsOnTop(pid: pid, at: point, among: windows),
-                  let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, systemWide: systemWide),
+                  let info = classifySpot(at: point, frame: frame, buttonFrame: button, pid: pid, hitTestRoot: hitTestRoot),
                   info.tier != .control else { continue }
             classified.append((point, info.tier))
         }
@@ -3640,24 +3729,24 @@ final class SpaceBarController: ObservableObject {
 
     /// Performs one Accessibility hit test and classifies its full ancestor chain up to `AXWindow`.
     private func classifySpot(
-        at point: CGPoint, frame: CGRect, buttonFrame: CGRect?, pid: pid_t, systemWide: AXUIElement
+        at point: CGPoint, frame: CGRect, buttonFrame: CGRect?, pid: pid_t, hitTestRoot: AXUIElement
     ) -> (tier: GrabHitTier, inToolbar: Bool)? {
         guard frame.contains(point) else { return nil }
         var hit: AXUIElement?
-        let status = AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &hit)
+        let status = AXUIElementCopyElementAtPosition(hitTestRoot, Float(point.x), Float(point.y), &hit)
         guard status == .success, let hit else {
             logger.notice("Move: nothing at \(String(describing: point), privacy: .public) (\(status.rawValue))")
             return nil
         }
         var hitPID: pid_t = 0
         AXUIElementGetPid(hit, &hitPID)
+        guard hitPID == pid else { return nil }
         let chain = hitChain(of: hit)
         let tier = DesktopMoveGrabPlanner.classifyHitNodes(
             chain, windowFrame: frame, buttonFrame: buttonFrame, hitPoint: point
         )
         let summary = chain.prefix(5).map(\.role).joined(separator: " < ")
         logger.notice("Move: at \(String(describing: point), privacy: .public) pid \(hitPID) tier \(String(describing: tier), privacy: .public) roles \(summary, privacy: .public)")
-        guard hitPID == pid else { return nil }
         let inToolbar = chain.contains { $0.role == kAXToolbarRole }
         return (tier, inToolbar)
     }
@@ -3873,7 +3962,8 @@ final class SpaceBarController: ObservableObject {
 
     /// macOS drops the desktop swipe unless this app is allowed to control the computer.
     private func askForSwitchPermissionIfNeeded() {
-        guard !Self.isRunningUnderXCTest, !AXIsProcessTrusted(), !didAskForSwitchPermission else { return }
+        guard !WindowAccess.usesScopedPermissions, !Self.isRunningUnderXCTest,
+              !AXIsProcessTrusted(), !didAskForSwitchPermission else { return }
         didAskForSwitchPermission = true
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
@@ -4014,6 +4104,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     private func performFocus(pid: pid_t, windowID: UInt32) {
+        guard WindowAccess.canControl(pid: pid) else { return }
         focusViaWindowServer(pid: pid, windowID: windowID)
         // The window server call above still brings a hung app's window to the front
         guard AppResponsiveness.isResponding(pid) else { return }
@@ -4030,7 +4121,7 @@ final class SpaceBarController: ObservableObject {
     private func quickAXWindowProbe(
         pid: pid_t, windowID: UInt32, timeout: Float = quickAXTimeout
     ) -> (element: AXUIElement?, outcome: DesktopMoveAXProbeOutcome) {
-        guard !AppResponsiveness.shared.notRespondingPIDs.contains(pid) else {
+        guard WindowAccess.canControl(pid: pid), !AppResponsiveness.shared.notRespondingPIDs.contains(pid) else {
             return (nil, .unavailable)
         }
         let application = AXUIElementCreateApplication(pid)
@@ -4514,7 +4605,8 @@ final class SpaceBarController: ObservableObject {
               ) else { return nil }
 
         let windows = windowsFrontToBack()
-        guard windowIsOnTop(pid: candidate.pid, at: verifyPoint, among: windows) else { return nil }
+        guard windowIsOnTop(pid: candidate.pid, at: verifyPoint, among: windows),
+              WindowAccess.canControl(pid: candidate.pid) else { return nil }
 
         let application = AXUIElementCreateApplication(candidate.pid)
         AXUIElementSetMessagingTimeout(application, timeout)
@@ -5304,6 +5396,7 @@ final class SpaceBarController: ObservableObject {
         if !candidatePIDs.isEmpty {
             DispatchQueue.concurrentPerform(iterations: candidatePIDs.count) { index in
                 let pid = candidatePIDs[index]
+                guard WindowAccess.canControl(pid: pid) else { return }
                 let appEl = AXUIElementCreateApplication(pid)
                 AXUIElementSetMessagingTimeout(appEl, 0.05)
                 var extrasVal: AnyObject?
@@ -5333,7 +5426,7 @@ final class SpaceBarController: ObservableObject {
         }
 
         var leftMenuFrames: [CGRect] = []
-        if let frontPID {
+        if let frontPID, WindowAccess.canControl(pid: frontPID) {
             let appEl = AXUIElementCreateApplication(frontPID)
             AXUIElementSetMessagingTimeout(appEl, 0.05)
             var barVal: AnyObject?
@@ -5624,7 +5717,7 @@ final class SpaceBarController: ObservableObject {
     }
 
     /// Bring one window to the front, switching to its desktop first if that desktop is hidden.
-    /// Returns an explicit error when paused or when switching desktops without Accessibility permission.
+    /// Check the selected app before switching desktops or reporting success to a command.
     func focusWindowResult(
         _ window: SpaceBarWindowRef,
         on spaceID: UInt64,
@@ -5639,14 +5732,19 @@ final class SpaceBarController: ObservableObject {
         let onCurrent = isOnCurrentDesktop ?? spaceIsCurrent(spaceID, on: displayID)
         if !onCurrent && !isAccessibilityTrusted() {
             askForSwitchPermissionIfNeeded()
-            return .failure(RaptoCommandError("Cannot switch desktops to focus \(window.ownerName): Accessibility permission is turned off.", exitCode: 1))
+            return .failure(RaptoCommandError(WindowAccess.usesScopedPermissions
+                ? WindowAccessScope.denied.explanation
+                : "Cannot switch desktops to focus \(window.ownerName): Accessibility permission is turned off.", exitCode: 1))
+        }
+        if let error = windowAccessError(pid: window.pid, displayID: displayID, notify: false) {
+            return .failure(error)
         }
         if let focusInitiator {
             focusInitiator(window, spaceID, displayID)
             completion?()
             return .success(())
         }
-        focusWindow(window, on: spaceID, displayID: displayID, fastSettle: fastSettle, completion: completion)
+        focusAccessibleWindow(window, on: spaceID, displayID: displayID, fastSettle: fastSettle, completion: completion)
         return .success(())
     }
 
@@ -5659,6 +5757,18 @@ final class SpaceBarController: ObservableObject {
         completion: (() -> Void)? = nil
     ) {
         guard !isPaused else { return }
+        guard windowAccessError(pid: window.pid, displayID: displayID) == nil else {
+            // Window Flow waits for this callback before removing its curtain.
+            completion?()
+            return
+        }
+        focusAccessibleWindow(window, on: spaceID, displayID: displayID, fastSettle: fastSettle, completion: completion)
+    }
+
+    private func focusAccessibleWindow(
+        _ window: SpaceBarWindowRef, on spaceID: UInt64, displayID: String,
+        fastSettle: Bool, completion: (() -> Void)?
+    ) {
         if spaceIsCurrent(spaceID, on: displayID) {
             clearPendingAction(notify: .cancelled)
             performFocus(pid: window.pid, windowID: window.windowID)

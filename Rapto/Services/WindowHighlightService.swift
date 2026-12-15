@@ -632,7 +632,8 @@ class WindowHighlightService: ObservableObject {
         guard buttonArea.contains(point) else { return false }
         
         // A timeout set on the system-wide element would apply to every AX call Rapto makes
-        guard currentHighlightedPID != 0, AppResponsiveness.isResponding(currentHighlightedPID) else { return false }
+        guard currentHighlightedPID != 0, WindowAccess.canControl(pid: currentHighlightedPID),
+              AppResponsiveness.isResponding(currentHighlightedPID) else { return false }
         let app = AXUIElementCreateApplication(currentHighlightedPID)
         AXUIElementSetMessagingTimeout(app, 0.1)
         var element: AXUIElement?
@@ -750,7 +751,7 @@ class WindowHighlightService: ObservableObject {
         guard lastKnownFrame != .zero, let element = observedWindowElement,
               let primaryScreen = NSScreen.screens.first else { return false }
         let point = CGPoint(x: location.x, y: primaryScreen.frame.height - location.y)
-        guard lastKnownFrame.contains(point) else { return false }
+        guard lastKnownFrame.contains(point), WindowAccess.canControl(pid: observedPID) else { return false }
         if closeButtonCache?.windowFrame != lastKnownFrame {
             closeButtonCache = (lastKnownFrame, closeButtonFrame(of: element))
             debugLog("WindowHighlight", "Close button of window \(currentHighlightedWindowID ?? 0): \(closeButtonCache?.button.map { "\($0)" } ?? "none")")
@@ -794,10 +795,12 @@ class WindowHighlightService: ObservableObject {
     private func watchForClose() {
         closeWatchTask?.cancel()
         guard let element = observedWindowElement, let windowID = currentHighlightedWindowID else { return }
+        let pid = observedPID
         closeWatchTask = Task { @MainActor [weak self] in
             for _ in 0..<20 {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 guard !Task.isCancelled, let self, self.currentHighlightedWindowID == windowID else { return }
+                guard self.observedPID == pid, WindowAccess.canControl(pid: pid) else { return }
                 AXUIElementSetMessagingTimeout(element, 0.1)
                 var roleRef: CFTypeRef?
                 // On Quit from the Dock, Dia takes its window off screen while the element stays valid
@@ -852,8 +855,8 @@ class WindowHighlightService: ObservableObject {
             return
         }
         
-        if runningApp.isHidden {
-            logger.debug("Verify: app hidden, hiding highlight")
+        if runningApp.isHidden || !WindowAccess.canControl(pid: currentHighlightedPID) {
+            logger.debug("Verify: app hidden or unavailable, hiding highlight")
             hideHighlight()
             return
         }
@@ -931,7 +934,7 @@ class WindowHighlightService: ObservableObject {
     /// Observe the app's focus, minimize, restore and window-created events, and move/resize/destroy of its focused window
     private func startObservingWindowEvents(pid: pid_t) {
         stopObservingWindowEvents()
-        guard AppResponsiveness.isResponding(pid) else { return }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return }
         
         let callback: AXObserverCallback = { (observer, element, notification, refcon) in
             guard let refcon = refcon else { return }
@@ -1006,7 +1009,7 @@ class WindowHighlightService: ObservableObject {
         
         // Removing a notification asks the app too. One that is not answering is not asked:
         // the observer is released below either way
-        let answers = observedPID == 0 || AppResponsiveness.isResponding(observedPID)
+        let answers = observedPID != 0 && WindowAccess.canControl(pid: observedPID) && AppResponsiveness.isResponding(observedPID)
         
         if answers, let windowElement = observedWindowElement {
             AXObserverRemoveNotification(observer, windowElement, kAXMovedNotification as CFString)
@@ -1014,7 +1017,7 @@ class WindowHighlightService: ObservableObject {
             AXObserverRemoveNotification(observer, windowElement, kAXUIElementDestroyedNotification as CFString)
         }
         
-        if answers, observedPID != 0 {
+        if answers {
             let appElement = AXUIElementCreateApplication(observedPID)
             AXObserverRemoveNotification(observer, appElement, kAXFocusedWindowChangedNotification as CFString)
             AXObserverRemoveNotification(observer, appElement, kAXWindowMiniaturizedNotification as CFString)
@@ -1030,6 +1033,10 @@ class WindowHighlightService: ObservableObject {
     
     private func handleWindowEvent(element: AXUIElement, notification: String) {
         guard observedPID != 0, !isInLayoutTransition else { return }
+        guard WindowAccess.canControl(pid: observedPID) else {
+            hideHighlight()
+            return
+        }
         
         logger.debug("AX event: \(notification)")
         
@@ -1139,9 +1146,9 @@ class WindowHighlightService: ObservableObject {
     /// Get window frame via Accessibility API (cheaper than CGWindowList)
     /// Uses cached window element when available for better performance
     private func getWindowFrameViaAX(pid: pid_t) -> CGRect? {
-        guard AppResponsiveness.isResponding(pid) else { return nil }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return nil }
         let windowElement: AXUIElement
-        if let cached = observedWindowElement {
+        if let cached = observedWindowElement, observedPID == pid {
             windowElement = cached
         } else {
             let appElement = AXUIElementCreateApplication(pid)
@@ -1182,7 +1189,7 @@ class WindowHighlightService: ObservableObject {
     /// Get the focused window frame via Accessibility API
     /// Useful after wake when CGWindowList may return stale bounds
     private func getFocusedWindowFrameViaAX(pid: pid_t, expectedWindowID: CGWindowID) -> CGRect? {
-        guard AppResponsiveness.isResponding(pid) else { return nil }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return nil }
         let appElement = AXUIElementCreateApplication(pid)
         var focusedWindowRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
@@ -1224,7 +1231,7 @@ class WindowHighlightService: ObservableObject {
     
     private func isDialogInFront(pid: pid_t) -> Bool {
         var focusedRef: CFTypeRef?
-        guard AppResponsiveness.isResponding(pid),
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid),
               AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
               let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else {
             return false
@@ -1280,6 +1287,10 @@ class WindowHighlightService: ObservableObject {
         
         if frontApp.bundleIdentifier == Bundle.main.bundleIdentifier {
             logger.debug("updateHighlight: Rapto is frontmost, hiding")
+            hideHighlight()
+            return
+        }
+        guard WindowAccess.canControl(pid: frontApp.processIdentifier) else {
             hideHighlight()
             return
         }

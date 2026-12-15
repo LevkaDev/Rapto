@@ -77,10 +77,12 @@ class AccessibilityService {
         return trusted
     }
     
-    /// Request accessibility permissions by prompting the user
-    /// This will open System Preferences if permissions are not granted
     func requestPermission() {
         guard allowsWindowControl else { return }
+        if WindowAccess.usesScopedPermissions {
+            Self.openAccessibilitySettings()
+            return
+        }
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
     }
@@ -96,7 +98,7 @@ class AccessibilityService {
     /// Position of the app's focused window (AX, top-left origin), or nil if it has none.
     /// Uses the AX focused window, not the first window by z-order
     func getFocusedWindowPosition(for pid: pid_t) -> CGPoint? {
-        guard AppResponsiveness.isResponding(pid) else { return nil }
+        guard WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid) else { return nil }
         let app = AXUIElementCreateApplication(pid)
         
         var focusedWindowRef: CFTypeRef?
@@ -132,7 +134,7 @@ class AccessibilityService {
     /// Windows on other Spaces return empty window list from AXUIElementCopyAttributeValue
     func isWindowAccessible(_ window: WindowInfo) -> Bool {
         if TourSandboxWindows.contains(window.windowID) { return true }
-        guard AppResponsiveness.isResponding(window.ownerPID) else { return false }
+        guard WindowAccess.canControl(pid: window.ownerPID), AppResponsiveness.isResponding(window.ownerPID) else { return false }
         let app = AXUIElementCreateApplication(window.ownerPID)
         
         var windowsRef: CFTypeRef?
@@ -224,7 +226,7 @@ class AccessibilityService {
         if TourSandboxWindows.contains(window.windowID) { return nil }
         debugLog("AccessibilityService", "🔎 getAXWindow: windowID=\(window.windowID), title='\(window.title)', CACHE_SIZE=\(axElementCache.count)")
         
-        guard AppResponsiveness.isResponding(window.ownerPID) else { return nil }
+        guard WindowAccess.canControl(pid: window.ownerPID), AppResponsiveness.isResponding(window.ownerPID) else { return nil }
         
         // Check cache first (for apps without _AXWindowID like iTerm2)
         if let cachedElement = axElementCache[window.windowID],
@@ -582,7 +584,7 @@ class AccessibilityService {
             guard let window else { return true }
             var element = cached
             if apply == nil && !TourSandboxWindows.contains(window.windowID) {
-                guard AppResponsiveness.isResponding(window.ownerPID) else { return false }
+                guard WindowAccess.canControl(pid: window.ownerPID), AppResponsiveness.isResponding(window.ownerPID) else { return false }
                 let used = Set(moves.compactMap { $0.axWindow.map(ObjectIdentifier.init) })
                 element = cached ?? getAXWindow(for: window, excludeElements: used)
                 guard let element, !used.contains(ObjectIdentifier(element)) else { return false }
@@ -702,7 +704,7 @@ class AccessibilityService {
                 results[wid] = ok
                 continue
             }
-            guard AppResponsiveness.isResponding(target.window.ownerPID),
+            guard WindowAccess.canControl(pid: target.window.ownerPID), AppResponsiveness.isResponding(target.window.ownerPID),
                   let axWindow = target.axWindow ?? getAXWindow(for: target.window),
                   axWindowID(of: axWindow).map({ $0 == wid }) ?? true else {
                 debugLog("AccessibilityService", "❌ batchSetWindowFrames could not find AXWindow for '\(target.window.title)' windowID=\(wid)")
@@ -867,7 +869,7 @@ class AccessibilityService {
             setWindowFrame(window, frame: frame)
             return
         }
-        guard AppResponsiveness.isResponding(window.ownerPID),
+        guard WindowAccess.canControl(pid: window.ownerPID), AppResponsiveness.isResponding(window.ownerPID),
               let element = cached ?? getAXWindow(for: window),
               axWindowID(of: element).map({ $0 == id }) ?? true,
               let current = getWindowFrameFromCGWindowList(for: id) else { return }
@@ -896,7 +898,7 @@ class AccessibilityService {
         guard allowsWindowControl else { return false }
         var pid: pid_t = 0
         guard AXUIElementGetPid(axWindow, &pid) == .success, pid > 0,
-              AppResponsiveness.isResponding(pid),
+              WindowAccess.canControl(pid: pid), AppResponsiveness.isResponding(pid),
               axWindowID(of: axWindow).map({ $0 == windowID }) ?? true else { return false }
         let expected = expectedFrame(frame, windowID: windowID)
         let initial = getWindowFrameFromCGWindowList(for: windowID) ?? WindowFrameWriter.frame(of: axWindow)
@@ -999,7 +1001,7 @@ class AccessibilityService {
 
     @discardableResult
     func raiseWindow(axWindow: AXUIElement) -> Bool {
-        guard allowsWindowControl else { return false }
+        guard allowsWindowControl, WindowAccess.canControl(element: axWindow) else { return false }
         let result = AXUIElementPerformAction(axWindow, kAXRaiseAction as CFString)
         let success = result == .success
         if success {
@@ -1263,7 +1265,7 @@ class AccessibilityService {
         guard allowsWindowControl else { return false }
         debugLog("AccessibilityService", "raiseNonFrontmostWindowAtPosition: target windowID=\(window.windowID), title='\(window.title)', skipCount=\(skipCount)")
         
-        guard AppResponsiveness.isResponding(window.ownerPID) else { return false }
+        guard WindowAccess.canControl(pid: window.ownerPID), AppResponsiveness.isResponding(window.ownerPID) else { return false }
         let app = AXUIElementCreateApplication(window.ownerPID)
         
         var windowsRef: CFTypeRef?
@@ -1412,7 +1414,7 @@ class AccessibilityService {
         }
         debugLog("AccessibilityService", "raiseWindowByZOrder called for windowID: \(window.windowID), PID: \(window.ownerPID)")
         
-        guard AppResponsiveness.isResponding(window.ownerPID) else { return false }
+        guard WindowAccess.canControl(pid: window.ownerPID), AppResponsiveness.isResponding(window.ownerPID) else { return false }
         let app = AXUIElementCreateApplication(window.ownerPID)
         
         var windowsRef: CFTypeRef?

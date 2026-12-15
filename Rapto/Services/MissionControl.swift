@@ -17,7 +17,8 @@ enum MissionControl {
     /// The `mc.display` elements of the open Mission Control, empty when it is closed.
     static func displays() -> [AXUIElement] {
         for bundleID in ["com.apple.WindowManager", "com.apple.dock"] {
-            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { continue }
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first,
+                  WindowAccess.canControl(pid: app.processIdentifier) else { continue }
             let top = children(of: AXUIElementCreateApplication(app.processIdentifier))
             let candidates = top + top
                 .filter { identifier(of: $0) == "mc" }

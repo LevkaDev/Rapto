@@ -308,11 +308,12 @@ enum RaptoCommandExecutor {
     private static func executeDoctor(appState: AppState, asJSON: Bool) -> RaptoControlResponse {
         var checks: [DoctorCheck] = []
 
-        let hasAccessibility = AXIsProcessTrusted()
+        let scope = appState.windowAccessReader()
+        let scoped = WindowAccess.usesScopedPermissions || scope == .limited
         checks.append(DoctorCheck(
             id: "accessibility",
-            status: hasAccessibility ? "ok" : "error",
-            message: hasAccessibility
+            status: scope.doctorStatus,
+            message: scoped ? "Window control — \(scope.title). \(scope.explanation)" : scope == .full
                 ? "Accessibility permission granted"
                 : "Accessibility permission is off (System Settings → Privacy & Security → Accessibility)"
         ))
@@ -636,6 +637,7 @@ enum RaptoCommandExecutor {
             return .failure("No active window found to move.")
         }
 
+        if let error = WindowAccess.explicitActionError(pid: target.window.ownerPID) { return .failure(error) }
         let screen = target.screen
         let screenID = appState.screenManager.identifier(for: screen)
         let currentSpaceID = appState.spaceID(for: screen)

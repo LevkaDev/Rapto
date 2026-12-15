@@ -174,11 +174,11 @@ struct MenuBarView: View {
     }
     
     var body: some View {
-        if !appState.hasAccessibilityPermission {
+        if appState.windowAccessScope != .full {
             Button {
                 AccessibilityService.openAccessibilitySettings()
             } label: {
-                Label("Accessibility Is Turned Off — Open System Settings…", systemImage: "exclamationmark.triangle.fill")
+                Label(appState.windowAccessScope.settingsMenuTitle, systemImage: "exclamationmark.triangle.fill")
             }
             Divider()
         }

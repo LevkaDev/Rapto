@@ -133,6 +133,7 @@ final class AppResponsiveness: ObservableObject {
             while true {
                 Thread.sleep(forTimeInterval: 1.0)
                 if kill(pid, 0) != 0, errno == ESRCH { break }
+                guard WindowAccess.canControl(pid: pid) else { break }
                 let started = CFAbsoluteTimeGetCurrent()
                 var value: CFTypeRef?
                 let error = AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXRoleAttribute as CFString, &value)

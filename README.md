@@ -63,7 +63,12 @@ brew install --cask levkadev/tap/rapto
 ## Requirements
 
 - macOS 26 or later, Apple Silicon or Intel.
-- **Accessibility** permission, to move and resize windows.
+- **Window control** permission, to move and resize windows. On macOS 27.3 and later, open
+  System Settings → Privacy & Security → System & App Protection Override. For full
+  functionality, add Rapto and select “Override System Protections”. This gives Rapto
+  full control of your Mac. With access to selected apps, Rapto can arrange windows
+  only in those apps and can’t switch desktops. On earlier versions, allow Rapto in
+  Accessibility.
 - **Screen Recording** permission, optional: it lets Rapto show live previews of your windows
   in Window Flow and the layout overlay, and match the highlight border to each window's corners.
   Without it, Window Flow still works as an app-icon overlay. The images stay in memory and are

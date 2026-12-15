@@ -229,6 +229,7 @@ final class WindowSwitcherController {
     func show() {
         guard !spaceBar.isPaused else { return }
         var entries = spaceBar.switcherWindows()
+        titleCache = WindowTitleResolver.accessibleTitles(titleCache, for: entries)
         for index in entries.indices where entries[index].lacksListedTitle {
             entries[index].resolvedTitle = titleCache[entries[index].id]
         }
@@ -276,18 +277,18 @@ final class WindowSwitcherController {
         }
         let request = titleRequest
         let windowsByPID = Dictionary(grouping: untitled, by: \.window.pid).mapValues { Set($0.map(\.id)) }
-        let openIDs = Set(untitled.map(\.id))
         Task.detached(priority: .userInitiated) { [weak self] in
             let titles = WindowTitleResolver.titles(for: windowsByPID)
-            await self?.didResolveTitles(titles, request: request, openIDs: openIDs)
+            await self?.didResolveTitles(titles, request: request, entries: untitled)
         }
     }
 
-    private func didResolveTitles(_ titles: [CGWindowID: String], request: Int, openIDs: Set<CGWindowID>) {
+    private func didResolveTitles(_ titles: [CGWindowID: String], request: Int, entries: [WindowSwitcherEntry]) {
         guard request == titleRequest else { return }
-        titleCache = titleCache.filter { openIDs.contains($0.key) }.merging(titles) { _, new in new }
-        model.applyTitles(titles)
-        debugLog("WindowSwitcher", "Read \(titles.count) of \(openIDs.count) missing titles through Accessibility")
+        let resolved = WindowTitleResolver.accessibleTitles(titles, for: entries)
+        titleCache.merge(resolved) { _, new in new }
+        model.applyTitles(resolved)
+        debugLog("WindowSwitcher", "Read \(resolved.count) of \(entries.count) missing titles through Accessibility")
     }
 
     func close() {

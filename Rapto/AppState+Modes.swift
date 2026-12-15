@@ -116,6 +116,7 @@ extension AppState {
     func handlePauseStateChanged() {
         if isPaused {
             pauseGeneration &+= 1
+            clearAccessGuidance()
             didRunGlobalResumeSetupForCurrentCycle = false
             pendingSlotCycles.removeAll()
             // Capture connected screens at Pause so displays unplugged while paused (even Auto Tiling
@@ -1045,9 +1046,10 @@ extension AppState {
     }
 
     private func putWindowsBack(_ snapshot: ManualLayoutSnapshot, template: GridTemplate, screen: NSScreen, screenID: String, spaceID: String) -> Bool {
-        let windowsOnScreen = excludingFloatingWindows(
+        let candidates = excludingFloatingWindows(
             filterWindowsOnScreen(windowManager.enumerateWindows(), screen: screen)
         )
+        guard let windowsOnScreen = WindowAccess.permittedAssignments([candidates])?.first else { return false }
         guard layoutManager.restoreManualLayout(snapshot, template: template, currentWindows: windowsOnScreen, forScreenID: screenID, spaceID: spaceID) else {
             return false
         }
@@ -1409,6 +1411,7 @@ extension AppState {
                 // Now CGWindowListCopyWindowInfo should return correct window list
                 debugLog("AppState", " Space transition complete, redistributing windows for auto-tiling")
                 self.autoTilingService?.redistributeWindows(forScreenID: screenID, savedSpaceID: capturedSpaceID)
+                if self.windowAccessScope == .limited { self.refreshAccessibilityPermission() }
                 self.markVisibleAreaSynced(spaceID: capturedSpaceID, screenID: screenID)
             }
             
