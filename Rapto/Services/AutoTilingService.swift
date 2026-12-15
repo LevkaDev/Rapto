@@ -134,6 +134,7 @@ class AutoTilingService: ObservableObject {
         desktopGenerations[screenID, default: 0] &+= 1
         fullScreenReturns.removeValue(forKey: screenID)
         dockGroups.removeValue(forKey: screenID)
+        frameChecks.removeValue(forKey: screenID)
         pendingRedistributions.removeValue(forKey: screenID)
         redistributeWorkItems.removeValue(forKey: screenID)?.cancel()
     }
@@ -219,6 +220,20 @@ class AutoTilingService: ObservableObject {
         init(_ window: WindowInfo) {
             id = window.windowID
             pid = window.ownerPID
+        }
+    }
+
+    private enum FrameCheck {
+        case departed
+        case aligned(slot: CGRect)
+        case displaced(slot: CGRect, frame: CGRect)
+    }
+
+    private var frameChecks: [String: [Member: FrameCheck]] = [:]
+
+    private func forgetFrameCheck(_ windowID: CGWindowID) {
+        for screen in frameChecks.keys {
+            frameChecks[screen] = frameChecks[screen]?.filter { $0.key.id != windowID }
         }
     }
 
@@ -489,6 +504,7 @@ class AutoTilingService: ObservableObject {
     /// being read as a closed window and collapsed
     func forgetWindow(_ windowID: CGWindowID) {
         discardDockPositions([windowID])
+        forgetFrameCheck(windowID)
         for screenID in knownWindowIDsPerScreen.keys {
             knownWindowIDsPerScreen[screenID]?.remove(windowID)
         }
@@ -522,6 +538,7 @@ class AutoTilingService: ObservableObject {
     /// misclassify it as a newly opened window and redirect it to another display.
     func markWindowKnown(_ windowID: CGWindowID, onScreenID screenID: String) {
         discardDockPositions([windowID])
+        forgetFrameCheck(windowID)
         Self.syncKnownWindow(
             &knownWindowIDsPerScreen,
             windowID: windowID,
@@ -558,6 +575,20 @@ class AutoTilingService: ObservableObject {
         returningFloatedLayout = nil
     }
 
+    @discardableResult
+    private func placeOnCurrentDisplay(_ window: WindowInfo, frame: CGRect, screenID: String) -> Bool {
+        guard let screen = screenManager.screen(for: screenID) else { return false }
+        let bounds = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
+        let target = AccessibilityService.BatchFrameTarget(
+            window: window, axWindow: nil, frame: frame, displayBounds: bounds, stayOnDisplay: true
+        )
+        let results = batchSetFramesHandler?([target]) ?? accessibilityService.batchSetWindowFrames([target])
+        guard results[window.windowID] == true else { return false }
+        let placed = accessibilityService.expectedFrame(frame, windowID: window.windowID)
+        layoutManager?.updateWindowFrame(window.windowID, newFrame: placed, forScreenID: screenID)
+        return true
+    }
+
     /// The focused window goes back to its slot, so a layout that changes under it doesn't leave it covering the others
     private func leaveFocusMode(onScreenID screenID: String) {
         guard let layoutManager, isWindowFocused != nil else { return }
@@ -569,7 +600,7 @@ class AutoTilingService: ObservableObject {
                 debugLog("AutoTiling", " Layout changes on \(screenID): window \(slotWindow.windowID) leaves focus mode")
                 onFocusEnded?(slotWindow.windowID)
                 if let window = currentWindows.first(where: { $0.windowID == slotWindow.windowID }) {
-                    _ = accessibilityService.setWindowFrame(window, frame: slot.frame)
+                    placeOnCurrentDisplay(window, frame: slot.frame, screenID: screenID)
                 }
             }
         }
@@ -903,11 +934,88 @@ class AutoTilingService: ObservableObject {
         }
     }
 
-    private func compareWindowsWithKnown(verifyDelay: TimeInterval) async {
+    func observeDisplayMove(windowID: CGWindowID, pid: pid_t, frame: CGRect) {
+        guard isActive, !spaceChangeInProgress, !windowMoveInProgress(), let layoutManager else { return }
+        for screenID in activeScreens where knownWindowIDsPerScreen[screenID]?.contains(windowID) == true {
+            guard let screen = screenManager.screen(for: screenID) else { continue }
+            let bounds = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
+            guard !bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) else { continue }
+            let slots = layoutManager.state(forScreenID: screenID).slots
+            if let window = slots.lazy.flatMap(\.windows).first(where: {
+                $0.windowID == windowID && $0.ownerPID == pid
+            }) {
+                frameChecks[screenID, default: [:]][Member(window)] = .departed
+            }
+        }
+    }
+
+    private func restoreReturnedWindows(on screenID: String, windows: [WindowInfo]) {
+        guard screenManager.screenCount > 1, !spaceChangeInProgress,
+              !windowMoveInProgress(), !ResizeEchoGate.shared.isClosed,
+              pendingRedistributions[screenID] == nil,
+              let layoutManager, layoutManager.canPerform(operation: .snappingBack) else { return }
+        let state = layoutManager.state(forScreenID: screenID)
+        let previous = frameChecks[screenID] ?? [:]
+        var next: [Member: FrameCheck] = [:]
+        var returns: [(WindowInfo, CGRect)] = []
+        for window in windows {
+            let member = Member(window)
+            guard isWindowFocused?(member.id) != true, isWindowFloating?(member.id) != true,
+                  let slot = state.slots.first(where: { $0.windows.contains { Member($0) == member } })
+            else { continue }
+            let expected = accessibilityService.expectedFrame(slot.frame, windowID: member.id)
+            if AccessibilityService.framesMatch(window.frame, expected) {
+                next[member] = .aligned(slot: slot.frame)
+                continue
+            }
+            switch previous[member] {
+            case .departed:
+                break
+            case .aligned(let target), .displaced(let target, _):
+                // Some apps move and resize twice between polls without an AX move.
+                // Require a previously confirmed slot, a shift beyond the same 4 pt
+                // tolerance as snap-back, and two matching samples of a smaller window.
+                guard target == slot.frame,
+                      hypot(window.frame.minX - expected.minX, window.frame.minY - expected.minY) > 4,
+                      window.frame.width < slot.frame.width - 4 || window.frame.height < slot.frame.height - 4
+                else { continue }
+                guard case .displaced(_, let last) = previous[member], last == window.frame else {
+                    next[member] = .displaced(slot: slot.frame, frame: window.frame)
+                    continue
+                }
+            case nil:
+                continue
+            }
+            returns.append((window, slot.frame))
+        }
+
+        // Re-arm only on a confirmed placement or a new departure. Never keep
+        // asking an app that refused a size to accept it on every timer tick.
+        if !returns.isEmpty {
+            let desktop = desktopGeneration(forScreenID: screenID)
+            guard syncSpacesBeforeRedistribution?() != false, activeScreens.contains(screenID),
+                  !spaceChangeInProgress, desktopGeneration(forScreenID: screenID) == desktop,
+                  pendingRedistributions[screenID] == nil, layoutManager.canPerform(operation: .snappingBack)
+            else { return }
+            if let currentSpaceIDForScreen {
+                guard let space = currentSpaceIDForScreen(screenID), state.belongsTo(spaceID: space) else { return }
+            }
+        }
+        frameChecks[screenID] = next
+        for (window, frame) in returns {
+            debugLog("AutoTiling", "Restoring returned window \(window.windowID) to its slot")
+            placeOnCurrentDisplay(window, frame: frame, screenID: screenID)
+        }
+    }
+
+    func compareWindowsWithKnown(verifyDelay: TimeInterval) async {
         // A window being dragged is between screens; it is handled after the drop
         guard !windowMoveInProgress() else { return }
-        let currentWindows = self.windowManager.enumerateWindows()
-        let filteredWindows = self.filterEligibleWindows(currentWindows)
+        func snapshot() -> [WindowInfo] {
+            let windows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
+            return isWindowEligibleOverride.map { windows.filter($0) } ?? filterEligibleWindows(windows)
+        }
+        var filteredWindows = snapshot()
         
         for screenID in self.activeScreens {
             guard pendingRedistributions[screenID] == nil,
@@ -918,12 +1026,16 @@ class AutoTilingService: ObservableObject {
             // Filter by accessibility to exclude windows on other Spaces, while keeping
             // already-tiled windows whose app is temporarily waking from App Nap
             let eligibleWindows = windowsOnScreen.filter {
-                self.isAccessibleOrPreserved($0, knownIDs: preservedIDs)
+                isWindowEligibleOverride != nil || self.isAccessibleOrPreserved($0, knownIDs: preservedIDs)
             }
             let currentIDs = Set(eligibleWindows.map { $0.windowID })
             let knownIDs = self.knownWindowIDsPerScreen[screenID] ?? []
             
             if currentIDs != knownIDs {
+                let changed = knownIDs.symmetricDifference(currentIDs)
+                for window in filteredWindows where changed.contains(window.windowID) {
+                    observeDisplayMove(windowID: window.windowID, pid: window.ownerPID, frame: window.frame)
+                }
                 logger.debug("Window count changed on screen \(screenID) (\(knownIDs.count) -> \(currentIDs.count)), verifying...")
                 let capturedGen = self.lifecycleGeneration
                 let desktop = desktopGeneration(forScreenID: screenID)
@@ -931,17 +1043,18 @@ class AutoTilingService: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(verifyDelay * 1_000_000_000))
                 
                 guard self.isActive, self.lifecycleGeneration == capturedGen, !self.spaceChangeInProgress, !self.windowMoveInProgress() else { return }
+                // The next display must not consume a departure observed during
+                // this wait using a frame captured before the wait.
+                filteredWindows = snapshot()
                 guard self.activeScreens.contains(screenID),
                       self.desktopGeneration(forScreenID: screenID) == desktop,
                       self.pendingRedistributions[screenID] == nil,
                       let verifyScreen = self.screenManager.screen(for: screenID) else { continue }
                 
                 let verifyPreservedIDs = self.preservedWindowIDs(forScreenID: screenID)
-                let verifyWindows = self.windowManager.enumerateWindows()
-                let verifyFiltered = self.filterEligibleWindows(verifyWindows)
-                let verifyOnScreen = self.filterWindowsOnScreen(verifyFiltered, screen: verifyScreen)
+                let verifyOnScreen = self.filterWindowsOnScreen(filteredWindows, screen: verifyScreen)
                 let verifyEligible = verifyOnScreen.filter {
-                    self.isAccessibleOrPreserved($0, knownIDs: verifyPreservedIDs)
+                    isWindowEligibleOverride != nil || self.isAccessibleOrPreserved($0, knownIDs: verifyPreservedIDs)
                 }
                 let verifyIDs = Set(verifyEligible.map { $0.windowID })
                 // Re-read known IDs after the verify sleep so explicit placements (e.g. `rapto move slot`)
@@ -949,6 +1062,7 @@ class AutoTilingService: ObservableObject {
                 let latestKnownIDs = self.knownWindowIDsPerScreen[screenID] ?? []
 
                 if verifyIDs != latestKnownIDs {
+                    frameChecks.removeValue(forKey: screenID)
                     self.knownWindowIDsPerScreen[screenID] = verifyIDs
 
                     let addedWindows = verifyIDs.subtracting(latestKnownIDs)
@@ -997,8 +1111,10 @@ class AutoTilingService: ObservableObject {
                         self.syncLayoutAfterWindowRemovalForScreen(screenID: screenID, visibleWindowIDs: verifyIDs)
                     }
                 } else {
-                    logger.debug("Window change on screen \(screenID) was transient, ignoring")
+                    restoreReturnedWindows(on: screenID, windows: verifyEligible)
                 }
+            } else {
+                restoreReturnedWindows(on: screenID, windows: eligibleWindows)
             }
         }
     }
@@ -1014,9 +1130,23 @@ class AutoTilingService: ObservableObject {
         guard windowObservers[pid] == nil, pid != ProcessInfo.processInfo.processIdentifier else { return }
         guard AppResponsiveness.isResponding(pid) else { return }
         var observer: AXObserver?
-        let result = AXObserverCreate(pid, { _, _, _, refcon in
+        let result = AXObserverCreate(pid, { _, element, notification, refcon in
             guard let refcon else { return }
             let service = Unmanaged<AutoTilingService>.fromOpaque(refcon).takeUnretainedValue()
+            // This observer runs on the main run loop. Capture a brief departure
+            // before debouncing can hide it. Leave all writes to the window check.
+            if notification as String == kAXWindowMovedNotification as String ||
+                notification as String == kAXWindowResizedNotification as String {
+                MainActor.assumeIsolated {
+                    guard !ResizeEchoGate.shared.isClosed, !service.windowMoveInProgress(),
+                          NSScreen.screens.count > 1, let id = service.accessibilityService.axWindowID(of: element),
+                          let frame = service.windowManager.frame(of: id) else { return }
+                    var pid: pid_t = 0
+                    guard AXUIElementGetPid(element, &pid) == .success else { return }
+                    service.observeDisplayMove(windowID: id, pid: pid, frame: frame)
+                }
+                return
+            }
             Task { @MainActor in
                 service.windowNotificationArrived()
             }
@@ -1029,7 +1159,9 @@ class AutoTilingService: ObservableObject {
             kAXWindowCreatedNotification,
             kAXUIElementDestroyedNotification,
             kAXWindowMiniaturizedNotification,
-            kAXWindowDeminiaturizedNotification
+            kAXWindowDeminiaturizedNotification,
+            kAXWindowMovedNotification,
+            kAXWindowResizedNotification
         ]
         // An app that isn't ready for Accessibility yet takes none; it is tried again after launch
         // Each request waits for the app, so stop at the first one a hung app never answers
@@ -1202,14 +1334,9 @@ class AutoTilingService: ObservableObject {
                     }
                     
                     // Window stayed on same screen - snap it back
-                    // setWindowFrame looks up the AXWindow once, so apps with multiple AX windows get the right one
                     debugLog("AutoTiling", "Snapping back '\(window.ownerName)' to slot \(slot.index + 1)")
-                    let success = accessibilityService.setWindowFrame(window, frame: targetFrame)
-                    if success {
-                        layoutManager.updateWindowFrame(window.windowID, newFrame: accessibilityService.expectedFrame(targetFrame, windowID: window.windowID), forScreenID: screenID)
-                        if firstSnappedSlot == nil {
-                            firstSnappedSlot = (targetFrame, screenID)
-                        }
+                    if placeOnCurrentDisplay(window, frame: targetFrame, screenID: screenID), firstSnappedSlot == nil {
+                        firstSnappedSlot = (targetFrame, screenID)
                     }
                 }
             }
@@ -1312,10 +1439,15 @@ class AutoTilingService: ObservableObject {
             return
         }
         
-        let allWindows = windowManager.enumerateWindows()
+        let allWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
         let windowsOnScreen = filterWindowsOnScreen(allWindows, screen: screen)
-        let visibleWindowsOnScreen = windowsOnScreen.filter { visibleWindowIDs.contains($0.windowID) }
-        let screenWindowCount = visibleWindowsOnScreen.count
+        // The verified IDs are already in the cache. Dropping another window
+        // now would leave a known ID with no slot if it immediately came back.
+        guard visibleWindowIDs.isSubset(of: windowsOnScreen.map(\.windowID)) else {
+            queueRedistribution(forScreenID: screenID)
+            return
+        }
+        let screenWindowCount = visibleWindowIDs.count
         
         let currentState = layoutManager.state(forScreenID: screenID)
         let currentSlotCount = currentState.slots.count
@@ -1362,7 +1494,7 @@ class AutoTilingService: ObservableObject {
             } else {
                 for (slotIndex, window) in layoutManager.windowsNeedingRepositioning(forScreenID: screenID) {
                     let slot = layoutManager.state(forScreenID: screenID).slots[slotIndex]
-                    _ = accessibilityService.setWindowFrame(window, frame: slot.frame)
+                    placeOnCurrentDisplay(window, frame: slot.frame, screenID: screenID)
                     logger.debug("Repositioned window \(window.windowID) to slot \(slotIndex + 1)")
                 }
             }
@@ -1440,10 +1572,14 @@ class AutoTilingService: ObservableObject {
         // The WindowInfo objects in newSlotAssignments may have stale positions from when they were
         // added to their slots. Windows may have moved due to snap-back or other operations.
         // If we don't refresh, AccessibilityService won't find them by position matching.
-        let freshWindows = windowManager.enumerateWindows()
+        let freshWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
         let freshWindowsByID: [CGWindowID: WindowInfo] = Dictionary(
-            uniqueKeysWithValues: freshWindows.map { ($0.windowID, $0) }
+            uniqueKeysWithValues: filterWindowsOnScreen(freshWindows, screen: screen).map { ($0.windowID, $0) }
         )
+        guard visibleWindowIDs.isSubset(of: freshWindowsByID.keys) else {
+            queueRedistribution(forScreenID: screenID)
+            return
+        }
         
         var newSlots: [Slot] = []
         for (index, zone) in sortedZones.enumerated() {
@@ -1493,7 +1629,8 @@ class AutoTilingService: ObservableObject {
                         window: window,
                         axWindow: axWindowCache[window.windowID],
                         frame: slot.frame,
-                        displayBounds: displayBounds
+                        displayBounds: displayBounds,
+                        stayOnDisplay: true
                     )
                 )
             }
@@ -1870,7 +2007,8 @@ class AutoTilingService: ObservableObject {
                         window: window,
                         axWindow: axWindowCache[window.windowID],
                         frame: slot.frame,
-                        displayBounds: displayBounds
+                        displayBounds: displayBounds,
+                        stayOnDisplay: true
                     )
                 )
                 if window.ownerPID == frontmostPID {
@@ -1887,7 +2025,8 @@ class AutoTilingService: ObservableObject {
                             window: window,
                             axWindow: axWindowCache[window.windowID],
                             frame: slot.frame,
-                            displayBounds: displayBounds
+                            displayBounds: displayBounds,
+                            stayOnDisplay: true
                         )
                     )
                 }
@@ -1898,7 +2037,8 @@ class AutoTilingService: ObservableObject {
                             window: frontmost,
                             axWindow: axWindowCache[frontmost.windowID],
                             frame: slot.frame,
-                            displayBounds: displayBounds
+                            displayBounds: displayBounds,
+                            stayOnDisplay: true
                         )
                     )
                     frontmostWindowToRaise = frontmost

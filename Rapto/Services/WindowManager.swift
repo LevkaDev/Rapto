@@ -40,15 +40,23 @@ class WindowManager {
             return recent.frame
         }
         
-        var frame: CGRect?
-        if let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
-           let bounds = info.first?[kCGWindowBounds as String] as? NSDictionary,
-           let rect = CGRect(dictionaryRepresentation: bounds),
-           rect.width > 0, rect.height > 0 {
-            frame = rect
-        }
+        let frame = Self.liveFrame(of: windowID)
         recentFrameQuery = (windowID, frame, now)
         return frame
+    }
+
+    /// Batch placement must bypass the mouse-event cache before each write.
+    nonisolated static func liveFrame(of windowID: CGWindowID, visibleOwner: pid_t? = nil) -> CGRect? {
+        guard let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowID) as? [[String: Any]],
+              let row = info.first,
+              let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: bounds),
+              rect.width > 0, rect.height > 0 else { return nil }
+        if let visibleOwner {
+            guard row[kCGWindowIsOnscreen as String] as? Bool == true,
+                  row[kCGWindowOwnerPID as String] as? pid_t == visibleOwner else { return nil }
+        }
+        return rect
     }
     
     private var recentFrameQuery: (windowID: CGWindowID, frame: CGRect?, time: CFTimeInterval)?
