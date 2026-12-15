@@ -81,13 +81,15 @@ downloads a small feed file from GitHub). The full policy is at
 macOS has no public API for desktops (Spaces), so Rapto, like other window managers, calls a
 small set of undocumented system functions. They are declared at the top of the files that
 use them, mainly `SpaceBarController.swift`, `SpaceManager.swift`, `DockSpaceSwipe.swift` and
-`WindowTitleResolver.swift`, with direct desktop moves in `DirectDesktopMove.swift`:
+`WindowTitleResolver.swift`, with direct desktop moves in `DirectDesktopMove.swift` and
+`SingleWindowDesktopMove.swift`.
 
 | Functions | Used for |
 | --- | --- |
 | `CGSMainConnectionID`, `CGSCopyManagedDisplaySpaces`, `CGSGetActiveSpace`, `CGSCopySpacesForWindows` | Listing desktops, finding the current one and the desktop a window is on |
 | Synthetic Dock swipe events | Switching desktops |
 | `SLSBridgedMoveWindowsToManagedSpaceOperation` | Moving one window between ordinary desktops without switching desktops. Rapto checks the window's destination and keeps the drag method for systems that cannot move it directly. |
+| `SLSProcessAssignToSpace` | On macOS 27.3.x, temporarily assigning a process to a desktop on the same display. Available with one display or two displays with separate Spaces. Other document windows of the same process must already be on the destination desktop. Rapto skips apps with a Dock assignment. |
 | `CGSGetSymbolicHotKeyValue`, `CGSIsSymbolicHotKeyEnabled`, `CGSSetSymbolicHotKeyEnabled` | Reading and toggling the system desktop shortcuts |
 | `_AXUIElementGetWindow`, `_AXUIElementCreateWithRemoteToken` | Matching an Accessibility window to its window number, and reaching windows on other desktops to read their titles |
 | `GetProcessForPID`, `_SLPSSetFrontProcessWithOptions` | Bringing one window of an app to the front without its other windows |

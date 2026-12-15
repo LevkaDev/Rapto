@@ -14,6 +14,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Restore keyboard focus to the same window on the other display after a fallback desktop drag with stay. Respect intervening input and desktop changes.
 - Restore the existing Auto Tiling slot after a quick programmatic round trip between displays. Check the live display before automatic placements and retries.
 - Keep the saved Auto Tiling layout while a window returns from full screen so adjacent windows keep their positions and sizes.
+- On macOS 27.3.x, move windows by temporarily assigning the process to a desktop on one display or two displays with separate Spaces. Check the Dock assignment, desktop lists and sibling windows before and after the move. Keep per-window moves on other configurations.
+- Recognize the inactive panels that Path Finder (Setapp) and Orca keep off screen. Verify their identity and position before confirming a direct move.
 
 ## [6.11] - 2026-12-14
 

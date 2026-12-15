@@ -648,6 +648,10 @@ final class SpaceBarController: ObservableObject {
     var focusedWindowIDProvider: ((pid_t) -> CGWindowID?)?
     var liveWindowResolver: ((SpaceBarWindowRef?, pid_t, UInt64, String) -> SpaceBarWindowRef?)?
     var directMoveInitiator: ((CGWindowID, UInt64) -> Bool)?
+    var singleWindowMoveInitiator: ((SpaceBarWindowRef, UInt64) -> SingleWindowDesktopMove.Assignment?)?
+    var desktopMoveEnvironmentOverride: DesktopMoveEnvironment?
+    var desktopMoveFramesOverride: [(String, CGRect)]?
+    private var desktopMoveEnvironment: DesktopMoveEnvironment { desktopMoveEnvironmentOverride ?? .current }
     var moveInitiator: ((SpaceBarWindowRef, UInt64, String, UInt64?, @escaping (Bool) -> Void) -> Void)?
     var windowSpaceIDsProvider: ((CGWindowID) -> [UInt64])?
     var switchInitiator: ((UInt64, String) -> Void)?
@@ -773,6 +777,10 @@ final class SpaceBarController: ObservableObject {
 
     private func finishStart() {
         started = true
+        #if DEBUG
+        let environment = desktopMoveEnvironment
+        logger.notice("Desktop move method at startup: \(environment.method.rawValue, privacy: .public), displays: \(environment.displayCount)")
+        #endif
         grabMemory = DesktopMoveGrabMemory.load()
         applyStyle()
         observe()
@@ -1476,18 +1484,62 @@ final class SpaceBarController: ObservableObject {
         let generation = navigationTracker.switchGeneration
         let foreground = frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
         let submit = directMoveInitiator ?? DirectDesktopMove.submit
-        guard submit(id, move.target) else {
-            drag()
-            return
+        // Choose before submitting. A display change during verification must never
+        // turn a rejected window request into an assignment for the whole process.
+        let environment = desktopMoveEnvironment
+        let needsBothDisplays = environment.method == .process && environment.displayCount == 2
+        let dual = needsBothDisplays ? dualDesktopLayout(for: move) : nil
+        logger.notice("Desktop move method for window \(id): \(environment.method.rawValue, privacy: .public), displays: \(environment.displayCount)")
+        if needsBothDisplays, dual == nil {
+            logger.notice("Single-window move skipped for \(id): could not confirm both displays and their desktops")
         }
+        let submitted = environment.method == .window && submit(id, move.target)
         // Supersede delayed focus and return-home callbacks from an earlier mouse drag.
         let token = moveLifecycle.beginMove()
         moveLifecycle.finishActiveMove(token)
         directMoveTask = Task { @MainActor [weak self] in
-            let result = await DirectDesktopMove.verify(source: move.source, target: move.target) {
-                self?.moveMemberships(id) ?? []
+            var result = DirectDesktopMove.Outcome.unchanged
+            if submitted {
+                result = await DirectDesktopMove.verify(source: move.source, target: move.target) {
+                    self?.moveMemberships(id) ?? []
+                }
             }
             guard let self, !Task.isCancelled, !self.isPaused else { return }
+            let sameDisplays = {
+                let live = self.desktopMoveEnvironment
+                return live.displayCount == environment.displayCount && live.separateSpaces == environment.separateSpaces
+                    && live.method == environment.method
+                    && (dual == nil || self.dualDesktopLayout(for: move) == dual)
+            }
+            if environment.method == .process {
+                // The first task after a bar drop may run before AppKit publishes mouse-up.
+                // Never wait on an unrelated drag or proceed while a button is still down.
+                if !Self.isRunningUnderXCTest, self.activeGlyphDrag == nil,
+                   NSEvent.pressedMouseButtons == 1 {
+                    try? await Task.sleep(for: .milliseconds(16))
+                    guard !Task.isCancelled, !self.isPaused else { return }
+                }
+                let canAssign = {
+                    let currentPID = self.frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+                    return !self.isPaused && !Task.isCancelled && self.canStartDesktopDrag && currentPID == foreground
+                        && (!needsBothDisplays || dual != nil) && sameDisplays()
+                        && self.navigationTracker.switchGeneration == generation
+                        && self.desktopLayout(on: move.displayID) == layout && self.isAccessibilityTrusted()
+                        && self.moveMemberships(id) == [move.source]
+                        && self.directFrame(move.window, on: move.source, displayID: move.displayID) == frame
+                }
+                if canAssign(), let assignment = self.trySingleWindowMove(
+                    move, bundleID: bundleID, dual: dual, stillCurrent: canAssign
+                ) {
+                    result = await DirectDesktopMove.verify(source: move.source, target: move.target) {
+                        self.moveMemberships(id)
+                    }
+                    guard !Task.isCancelled, !self.isPaused else { return }
+                    if !assignment.confirm(result) || !sameDisplays() { result = .unconfirmed }
+                    logger.notice("Single-window assignment for window \(id): \(String(describing: result), privacy: .public), siblings on target: \(assignment.siblings.count)")
+                }
+            }
+            guard !Task.isCancelled, !self.isPaused else { return }
             self.directMoveTask = nil
             let unchanged = self.navigationTracker.switchGeneration == generation
                 && self.desktopLayout(on: move.displayID) == layout
@@ -1505,6 +1557,10 @@ final class SpaceBarController: ObservableObject {
             case .unchanged:
                 // Some OS versions silently reject the request. Only retry with the exact same
                 // window if neither the user nor WindowServer has moved on in the meantime.
+                guard sameDisplays() else {
+                    self.failDirectMove(command)
+                    return
+                }
                 let currentPID = self.frontmostPIDProvider?() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
                 guard unchanged, self.canStartDesktopDrag, currentPID == foreground,
                       self.moveMemberships(id) == [move.source],
@@ -1519,6 +1575,58 @@ final class SpaceBarController: ObservableObject {
                 self.failDirectMove(command)
             }
         }
+    }
+
+    private func dualDesktopLayout(for move: DirectRequest) -> DualDesktopLayout? {
+        let frames = desktopMoveFramesOverride ?? NSScreen.screens.compactMap { screen -> (String, CGRect)? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+            else { return nil }
+            return (ScreenManager.displayUUID(for: screen), CGDisplayBounds(id))
+        }
+        // A shared "Main" row must never stand in for either physical display here.
+        let raw = managedDisplaysOverride?.displays ?? SpaceManager.managedDisplays(connection: SpaceBarMainConnectionID())
+        return DualDesktopLayout(frames: frames, raw: raw, displayID: move.displayID,
+                                 source: move.source, target: move.target, current: move.current)
+    }
+
+    private func trySingleWindowMove(
+        _ move: DirectRequest, bundleID: String?, dual: DualDesktopLayout?, stillCurrent: () -> Bool
+    ) -> SingleWindowDesktopMove.Assignment? {
+        if let singleWindowMoveInitiator { return singleWindowMoveInitiator(move.window, move.target) }
+        guard !Self.isRunningUnderXCTest, snapshotProvider == nil, moveInitiator == nil,
+              directMoveInitiator == nil, orderedIn != nil, let primary = NSScreen.screens.first else { return nil }
+        let connection = SpaceBarMainConnectionID()
+        return SingleWindowDesktopMove.submit(
+            window: move.window, source: move.source, target: move.target, current: move.current, bundleID: bundleID,
+            displays: dual?.bounds ?? [CGRect(origin: .zero, size: primary.frame.size)],
+            connection: connection, library: spaceBarSkyLight,
+            readAX: { self.eligibleAXWindowIDs(pid: move.window.pid) }, ordered: isOrderedIn,
+            spaces: { id in
+                let ids = [NSNumber(value: id)] as CFArray
+                let values = SpaceBarCopySpacesForWindows(connection, spaceBarWindowSelector, ids)
+                return (values as? [NSNumber])?.map(\.uint64Value)
+            }, stillCurrent: stillCurrent
+        )
+    }
+
+    private func eligibleAXWindowIDs(pid: pid_t) -> Set<CGWindowID>? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+              let windows = value as? [AXUIElement] else { return nil }
+        var ids = Set<CGWindowID>()
+        for element in windows {
+            AXUIElementSetMessagingTimeout(element, 0.15)
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(element, &owner) == .success, owner == pid,
+                  let id = Self.axWindowNumber(element), id != 0, ids.insert(id).inserted else { return nil }
+            for attribute in [kAXMinimizedAttribute, "AXFullScreen"] {
+                guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
+                      let flag = value as? Bool, !flag else { return nil }
+            }
+        }
+        return ids
     }
 
     private func failDirectMove(_ command: DesktopMoveConfirmation?) {
@@ -4069,20 +4177,17 @@ final class SpaceBarController: ObservableObject {
         return Self.matchingAXWindow(windowID: windowID, in: windows)
     }
 
+    private nonisolated static func axWindowNumber(_ window: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        if SpaceBarAXGetWindow(window, &id) == .success { return id }
+        var idRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, "_AXWindowID" as CFString, &idRef) == .success,
+              let number = idRef as? NSNumber else { return nil }
+        return number.uint32Value
+    }
+
     private nonisolated static func matchingAXWindow(windowID: UInt32, in windows: [AXUIElement]) -> AXUIElement? {
-        for window in windows {
-            var id: CGWindowID = 0
-            if SpaceBarAXGetWindow(window, &id) == .success {
-                if id == windowID { return window }
-                continue
-            }
-            var idRef: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(window, "_AXWindowID" as CFString, &idRef) == .success,
-                  let number = idRef as? NSNumber,
-                  number.uint32Value == windowID else { continue }
-            return window
-        }
-        return nil
+        windows.first { axWindowNumber($0) == windowID }
     }
 
     /// Resolves the `SpaceManager` space key (UUID or `"space-<id>"`) for a CGS desktop ID on `displayID`.
