@@ -5,6 +5,9 @@
 ### Fixes: Auto Tiling
 - In Auto Tiling, windows no longer briefly expand or swap sides when you exit full-screen video.
 
+### Fixes: Desktops and workspaces
+- When you send a window to another desktop without following it, you can keep typing in the window on your other display.
+
 ---
 
 ## Version 6.11

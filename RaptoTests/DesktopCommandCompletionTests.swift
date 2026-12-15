@@ -40,6 +40,53 @@ struct DesktopCommandCompletionTests {
             }
         }
 
+        var focusCalls: [CGWindowID] = []
+        var foregroundPID: pid_t = 961
+        var readingWindowID: CGWindowID = 701
+        var otherSpace = 201
+        var onDrag: (() -> Void)?
+
+        func showDisplays() {
+            let mapping = SpaceDisplayMapping(displayIDs: [displayID, "Other"], screensHaveSeparateSpaces: true)
+            func display(_ name: String, _ id: Int, _ ids: [Int]) -> [String: Any] {
+                ["Display Identifier": name, "Current Space": ["id64": id],
+                 "Spaces": ids.map { ["id64": $0, "type": 0] }]
+            }
+            bar.managedDisplaysOverride = (mapping, [
+                display(displayID, 100 + current, [101, 102, 103]),
+                display("Other", otherSpace, [201, 202])
+            ])
+        }
+
+        func prepareDrag() {
+            showDisplays()
+            bar.frontmostPIDProvider = { [weak self] in self?.foregroundPID }
+            bar.focusedWindowIDProvider = { [weak self] pid in pid == 961 ? self?.readingWindowID : 601 }
+            bar.windowSpaceIDsProvider = { [weak self] id in
+                guard let self else { return [] }
+                return id == 601 ? [UInt64(100 + source)] : [201]
+            }
+            bar.focusInitiator = { [weak self] window, space, display in
+                #expect(window.pid == 961 && space == 201 && display == "Other")
+                self?.focusCalls.append(window.windowID)
+            }
+            bar.switchInitiator = { [weak self] id, _ in
+                self?.requests.append(id)
+                self?.current = Int(id) - 100
+                self?.foregroundPID = 960
+                self?.showDisplays()
+            }
+            bar.moveInitiator = { [weak self] _, target, _, _, finish in
+                guard let self else { return }
+                foregroundPID = 960
+                source = Int(target) - 100
+                current = source
+                showDisplays()
+                onDrag?()
+                finish(true)
+            }
+        }
+
         func updateDisplay() {
             let mapping = SpaceDisplayMapping(displayIDs: [displayID, "Other"], screensHaveSeparateSpaces: false)
             let raw: [String: Any] = [
@@ -52,6 +99,77 @@ struct DesktopCommandCompletionTests {
         func run(_ args: String...) async -> RaptoControlResponse {
             await RaptoCommandExecutor.handleCLI(arguments: args, appState: state)
         }
+    }
+
+    @Test("A fallback drag with stay restores the exact window on the other display", arguments: [1, 2, 3])
+    func dragStayRestoresFocus(home: Int) async {
+        let f = Fixture()
+        f.current = home
+        f.prepareDrag()
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(reply.ok && f.source == 2 && f.current == home)
+        #expect(f.focusCalls == [701])
+    }
+
+    @Test("The bar and the CLI both preserve focus after a fallback drag")
+    func barDragRestoresFocus() async throws {
+        let f = Fixture()
+        f.prepareDrag()
+        let glyph = SpaceBarGlyph(pid: f.window.pid, appName: f.window.ownerName, icon: NSImage(), windows: [f.window])
+        f.bar.move(glyph, from: 101, to: 102, displayID: f.displayID, follow: false)
+        for _ in 0..<150 where f.focusCalls.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(f.current == 1 && f.source == 2)
+        #expect(f.focusCalls == [701])
+    }
+
+    @Test("A new selection on the other display takes priority over saved focus")
+    func dragStayRespectsNewSelection() async {
+        let f = Fixture()
+        f.current = 2
+        f.prepareDrag()
+        f.onDrag = { [unowned f] in
+            f.foregroundPID = 961
+            f.readingWindowID = 702
+        }
+        let result = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(result.ok && f.focusCalls.isEmpty)
+    }
+
+    @Test("Following a drag never restores the old focus")
+    func dragFollowLeavesFocusAlone() async {
+        let f = Fixture()
+        f.prepareDrag()
+        let reply = await f.run("move-to-space", "2", "--window", "601", "--follow")
+        #expect(reply.ok && f.current == 2)
+        #expect(f.focusCalls.isEmpty)
+    }
+
+    @Test("A drag cannot restore a closed window, use a sibling or switch another display",
+          arguments: ["closed", "sibling", "otherDesktop", "untrusted", "sticky"])
+    func dragStayRejectsInvalidFocus(change: String) async {
+        let f = Fixture()
+        f.prepareDrag()
+        f.onDrag = { [unowned f] in
+            switch change {
+            case "closed":
+                f.bar.liveWindowResolver = { _, _, _, _ in nil }
+            case "sibling":
+                f.bar.liveWindowResolver = { _, pid, _, _ in
+                    SpaceBarWindowRef(windowID: 702, pid: pid, title: "", ownerName: "Sibling")
+                }
+            case "otherDesktop":
+                f.otherSpace = 202
+            case "untrusted":
+                f.bar.accessibilityTrustedProvider = { false }
+            default:
+                f.bar.windowSpaceIDsProvider = { id in id == 601 ? [102] : [201, 202] }
+            }
+        }
+        let result = await f.run("move-to-space", "2", "--window", "601", "--stay")
+        #expect(result.ok == (change != "untrusted"))
+        #expect(f.focusCalls.isEmpty)
     }
 
     @Test
