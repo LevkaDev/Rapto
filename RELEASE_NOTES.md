@@ -1,12 +1,33 @@
 # Release Notes
 
-## Version 6.12
+## Version 6.13
+
+### New
+-
 
 ### Improvements
-- On macOS 27.3 and later, Rapto now shows whether it can manage windows in all apps, selected apps, or none.
+-
+
+### Fixes
+-
+
+---
+
+## Version 6.12
+
+### New
+- macOS 27.3 support. Rapto now works with the new window control permissions. Setup explains why full access is needed to switch desktops and arrange windows across all apps.
+
+### Improvements
+- On macOS 27.3, you can once again send a window to another desktop without switching to it. In some cases, such as when an app has multiple windows open, Rapto uses the previous method and you may briefly see the other desktop.
 
 ### Fixes: Auto Tiling
-- In Auto Tiling, windows no longer briefly expand or swap sides when you exit full-screen video.
+- Windows no longer briefly expand or swap sides when you exit full-screen video.
+- When an app quickly moves a window to another display and back, the window returns to its original slot.
+
+### Fixes: Manual and groups
+- When you choose a layout on an empty desktop, the first windows you open now go straight into their slots.
+- Closing a window or quitting an app now frees up any slots left empty and keeps the remaining windows in order.
 
 ### Fixes: Desktops and workspaces
 - When you send a window to another desktop without following it, you can keep typing in the window on your other display.

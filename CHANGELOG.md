@@ -10,6 +10,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+## [6.12] - 2026-12-16
+
 ### Changed
 - Distinguish no, selected-app and full window control on macOS 27.3 and later in onboarding, Settings and CLI diagnostics. Check individual app access before automatic window management.
 - Explain why full window control is needed for desktop switching and tiling across apps. Show the limits of selected-app access in setup, Settings and CLI diagnostics.
