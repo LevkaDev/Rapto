@@ -76,6 +76,30 @@ class AutoTilingService: ObservableObject {
     /// A nil value requests a live refresh without a saved layout.
     private var pendingRedistributions: [String: String?] = [:]
 
+    // MARK: - Workaround: Full-screen entry before the desktop changes
+    // Cause: A player can leave the tiling list before macOS announces its full-screen Space.
+    // Context: Keep both slots intact for the outgoing desktop's save. The regular window
+    // check retries after syncing Spaces. Bound the wait in case the transition is cancelled.
+    private var fullScreenEntries: [String: (window: WindowInfo, deadline: ContinuousClock.Instant)] = [:]
+
+    private func deferForFullScreenEntry(on screenID: String, visibleIDs: Set<CGWindowID>) -> Bool {
+        guard fullScreenReturns[screenID] == nil, let layoutManager else { return false }
+        let state = layoutManager.state(forScreenID: screenID)
+        let missing = state.slots.flatMap(\.windows).filter { !visibleIDs.contains($0.windowID) }
+        guard !missing.isEmpty else { return false }
+        let existing = layoutManager.existingWindowIDs()
+        guard let player = missing.first(where: {
+            existing.contains($0.windowID) && accessibilityService.isWindowFullScreen($0)
+        }) else { return false }
+        let now = ContinuousClock.now
+        // Allow one Space animation and a half-second window check, without extending on retries.
+        let deadline = fullScreenEntries[screenID]?.deadline ?? now + .seconds(1.2)
+        guard now < deadline else { return false }
+        fullScreenEntries[screenID] = (player, deadline)
+        queueRedistribution(forScreenID: screenID)
+        return true
+    }
+
     // MARK: - Workaround: Incomplete window lists after full-screen video
     // Cause: A player can still be classified as full screen after its desktop reappears.
     // Context: Keep the saved slots until the player returns or the window check times out.
@@ -132,6 +156,7 @@ class AutoTilingService: ObservableObject {
 
     func invalidateDesktopWork(forScreenID screenID: String) {
         desktopGenerations[screenID, default: 0] &+= 1
+        fullScreenEntries.removeValue(forKey: screenID)
         fullScreenReturns.removeValue(forKey: screenID)
         dockGroups.removeValue(forKey: screenID)
         frameChecks.removeValue(forKey: screenID)
@@ -1062,6 +1087,7 @@ class AutoTilingService: ObservableObject {
                 let latestKnownIDs = self.knownWindowIDsPerScreen[screenID] ?? []
 
                 if verifyIDs != latestKnownIDs {
+                    if deferForFullScreenEntry(on: screenID, visibleIDs: verifyIDs) { continue }
                     frameChecks.removeValue(forKey: screenID)
                     self.knownWindowIDsPerScreen[screenID] = verifyIDs
 
@@ -1750,6 +1776,10 @@ class AutoTilingService: ObservableObject {
         
         let windowsOnScreen = filterWindowsOnScreen(allWindows, screen: screen)
         
+        // A cancelled transition has no Space change to clear the player's stale classification.
+        if let entry = fullScreenEntries[screenID] {
+            WindowClassifier.shared.invalidateFullScreen(for: entry.window)
+        }
         if fullScreenReturn != nil, let savedLayout {
             for window in savedLayout.orderedMembers(in: windowsOnScreen).values.joined() {
                 WindowClassifier.shared.invalidateFullScreen(for: window)
@@ -1771,6 +1801,12 @@ class AutoTilingService: ObservableObject {
         logger.info("Screen \(screenID): \(eligibleWindows.count) eligible windows")
 
         let eligibleIDs = Set(eligibleWindows.map(\.windowID))
+        // An activation can also trigger a live redistribution without a removal notification.
+        if savedSpaceID == nil, returningFloatedLayout == nil,
+           deferForFullScreenEntry(on: screenID, visibleIDs: eligibleIDs) {
+            return
+        }
+        fullScreenEntries.removeValue(forKey: screenID)
         if let fullScreenReturn, fullScreenReturn.spaceID == savedSpaceID, let savedLayout,
            shouldWaitForFullScreenReturn(fullScreenReturn, screenID: screenID, saved: savedLayout,
                                          eligibleIDs: eligibleIDs, layoutManager: layoutManager) {
