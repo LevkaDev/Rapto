@@ -3,7 +3,7 @@
 ## Version 6.13
 
 ### New
--
+- You can now check how windows are arranged across your displays with a single command in Terminal.
 
 ### Improvements
 -
