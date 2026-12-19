@@ -11,6 +11,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ## [Unreleased]
 
 ### Added
+- Add `--strict` to `mode` and `layout` with session, display and desktop checks, exact layout IDs and optional JSON results.
 - Add `rapto snapshot --json` with optional `--display <id>` to read current desktop layouts, slots, window groups and gaps in one versioned response, including while paused.
 
 ### Fixed

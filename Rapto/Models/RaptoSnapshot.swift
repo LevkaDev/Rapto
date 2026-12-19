@@ -104,11 +104,11 @@ nonisolated struct RaptoSnapshotState: Equatable, Sendable {
                 let reply = RaptoControlResponse.success(String(decoding: data, as: UTF8.self) + "\n")
                 // The socket wraps stdout in a second JSON string and terminates the reply with a newline.
                 guard try encoder.encode(reply).count < RaptoControlClient.maxResponseBytes else {
-                    return SnapshotError.failure("responseTooLarge", "Snapshot exceeds the reply limit.")
+                    return RaptoJSONError.failure("responseTooLarge", "Snapshot exceeds the reply limit.")
                 }
                 return reply
             } catch {
-                return SnapshotError.failure("encodingFailed", "Could not encode the snapshot.")
+                return RaptoJSONError.failure("encodingFailed", "Could not encode the snapshot.")
             }
         }
     }
@@ -116,7 +116,7 @@ nonisolated struct RaptoSnapshotState: Equatable, Sendable {
 
 @MainActor
 final class RaptoSnapshotSession {
-    private let id = UUID()
+    let id = UUID()
     private var revision: UInt64 = 0
     private var lastState: RaptoSnapshotState?
 
@@ -125,10 +125,10 @@ final class RaptoSnapshotSession {
     ) -> RaptoControlResponse {
         let displays = state.displays.filter { displayID == nil || $0.id == displayID }
         if let displayID, displays.isEmpty {
-            return SnapshotError.failure("notFound", "Display is not connected.", displayID: displayID)
+            return RaptoJSONError.failure("notFound", "Display is not connected.", displayID: displayID)
         }
         guard Set(displays.map(\.id)).count == displays.count else {
-            return SnapshotError.failure("ambiguousTarget", "Display ID is ambiguous.", displayID: displayID)
+            return RaptoJSONError.failure("ambiguousTarget", "Display ID is ambiguous.", displayID: displayID)
         }
         // Filter only the output. A change on a different screen is still a new revision.
         let next = state == lastState ? revision : revision + 1

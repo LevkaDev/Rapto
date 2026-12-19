@@ -203,7 +203,9 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
             response = reply
         } else if waitResult == .timedOut {
             task.cancel()
-            response = .failure("Timed out waiting for Rapto to finish the command.")
+            response = request.isStrictJSON
+                ? RaptoJSONError.failure("timeout", "Timed out. Check the current state before continuing.")
+                : .failure("Timed out waiting for Rapto to finish the command.")
         } else {
             response = .failure("Internal error.")
         }

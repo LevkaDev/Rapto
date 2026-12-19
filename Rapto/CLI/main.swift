@@ -21,6 +21,11 @@ Inspect:
   layouts [--json]                  List available layouts and the active layout
   workspaces [--json]               List saved workspaces
 
+Strict actions (put all options before the command):
+  --strict [--json] --if-session <uuid> --display <id> --if-desktop <id> mode <manual|auto|snap|off>
+  --strict [--json] --if-session <uuid> --display <id> --if-desktop <id> layout <uuid>
+  Use IDs from snapshot --json and layouts --json. Read a new snapshot before the next change.
+
 Control:
   mode <manual|auto|snap|off|cycle> Change the active desktop's tiling mode
   layout <name|id|restore>          Apply a layout by name or UUID, or restore the current layout

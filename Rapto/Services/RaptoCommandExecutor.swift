@@ -35,8 +35,9 @@ enum RaptoCommandExecutor {
     static func handleCLI(arguments: [String], appState: AppState) async -> RaptoControlResponse {
         switch RaptoCommandParser.parse(cliArguments: arguments) {
         case .failure(let error):
-            if arguments.first?.lowercased() == "snapshot", arguments.contains("--json") {
-                return SnapshotError.failure("invalidArguments", error.message, exitCode: error.exitCode)
+            if RaptoControlRequest(argv: arguments).isStrictJSON ||
+                (arguments.first?.lowercased() == "snapshot" && arguments.contains("--json")) {
+                return RaptoJSONError.failure("invalidArguments", error.message, exitCode: error.exitCode)
             }
             return .failure(error.message, exitCode: error.exitCode)
         case .success(let command):
@@ -73,6 +74,9 @@ enum RaptoCommandExecutor {
         desktopReply: DesktopCommandReply? = nil
     ) -> RaptoControlResponse {
         if appState.isPaused && !command.isAllowedWhilePaused {
+            if case .strict(let action) = command {
+                return action.failure("paused", pausedErrorMessage)
+            }
             return .failure(pausedErrorMessage)
         }
         switch command {
@@ -106,6 +110,9 @@ enum RaptoCommandExecutor {
 
         case .listWorkspaces(let asJSON):
             return executeListWorkspaces(appState: appState, asJSON: asJSON)
+
+        case .strict(let action):
+            return action.execute(in: appState)
 
         case .setMode(let target):
             return executeSetMode(target, appState: appState)

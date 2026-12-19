@@ -55,7 +55,7 @@ struct RaptoSnapshotTests {
             let result = reply(session, displays, only: id)
             #expect(result.exitCode == 1)
             #expect(result.stdout.isEmpty)
-            let error = try JSONDecoder().decode(SnapshotError.self, from: Data(result.stderr.utf8))
+            let error = try JSONDecoder().decode(RaptoJSONError.self, from: Data(result.stderr.utf8))
             #expect(error.code == code)
             #expect(error.displayID == id)
         }
@@ -155,7 +155,7 @@ struct RaptoSnapshotTests {
         #expect(response.exitCode == 1)
         #expect(response.stdout.isEmpty)
         #expect(!response.stderr.contains("private-location"))
-        let error = try JSONDecoder().decode(SnapshotError.self, from: Data(response.stderr.utf8))
+        let error = try JSONDecoder().decode(RaptoJSONError.self, from: Data(response.stderr.utf8))
         #expect(error.code == "unavailable")
     }
 
