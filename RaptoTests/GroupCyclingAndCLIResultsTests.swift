@@ -534,6 +534,75 @@ struct GroupCyclingAndCLIResultsTests {
         #expect(raised == moved.windowID)
     }
 
+    @Test("Focus follows the exposed window after a move without changing the order for cycling",
+          arguments: [TilingMode.manualAssignment, .autoTiling])
+    func focusExposedGroupMember(mode: TilingMode) {
+        let app = AppState(startServices: false)
+        let ctx = activeScreenFrame(for: app)
+        let (left, right) = ctx.cgVisibleFrame.divided(atDistance: ctx.cgVisibleFrame.width / 2, from: .minXEdge)
+        let (upper, lower) = left.divided(atDistance: left.height / 2, from: .minYEdge)
+        let moved = makeWindow(id: 621, pid: 971, frame: upper)
+        let first = makeWindow(id: 622, pid: 972, frame: upper)
+        let middle = makeWindow(id: 623, pid: 973, frame: upper)
+        let exposed = makeWindow(id: 624, pid: 974, frame: upper)
+        let below = makeWindow(id: 625, pid: 975, frame: lower)
+        let slots = [
+            Slot(id: UUID(), index: 0, frame: upper, windows: [moved, first, middle, exposed]),
+            Slot(id: UUID(), index: 1, frame: lower, windows: [below]),
+            Slot(id: UUID(), index: 2, frame: right)
+        ]
+        app.setConfiguration(ScreenConfiguration(mode: mode), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
+        app.layoutManager.setLayoutWithSlots(template: PredefinedTemplates.thirdsVertical, slots: slots,
+                                             forScreenID: ctx.screenID, spaceID: ctx.spaceID)
+        app.frontmostAppPIDProvider = { moved.ownerPID }
+        app.focusedWindowPositionProvider = { _ in upper.origin }
+        app.actionPositionWindowHandler = { _, _, _ in true }
+        #expect(app.moveToAdjacentSlot(direction: .right).isPerformed)
+
+        var front = below
+        app.frontmostAppPIDProvider = { front.ownerPID }
+        app.activeWindowsProvider = { [below, moved.with(frame: right), exposed, middle, first] }
+        app.actionRaiseWindowHandler = { window, _ in front = window; return true }
+        #expect(app.focusWindowInDirection(.up).isPerformed)
+        #expect(front.windowID == exposed.windowID)
+        let source = app.layoutManager.state(forScreenID: ctx.screenID).slots[0]
+        #expect(source.windows.map(\.windowID) == [622, 623, 624])
+        #expect(app.cycleActiveWindowGroup(direction: .forward).isPerformed)
+        #expect(front.windowID == first.windowID)
+        #expect(app.cycleActiveWindowGroup(direction: .backward).isPerformed)
+        #expect(front.windowID == exposed.windowID)
+    }
+
+    @Test("Slot focus and entry from outside the layout use the visible group member or fall back to the primary")
+    func focusVisibleMemberBySlot() {
+        let app = AppState(startServices: false)
+        let ctx = activeScreenFrame(for: app)
+        let first = makeWindow(id: 631, pid: 981, frame: ctx.cgVisibleFrame)
+        let top = makeWindow(id: 632, pid: 981, frame: ctx.cgVisibleFrame)
+        let unrelated = makeWindow(id: 633, pid: 981, frame: ctx.cgVisibleFrame)
+        let outside = makeWindow(id: 634, pid: 982, frame: ctx.cgVisibleFrame)
+        app.setConfiguration(ScreenConfiguration(mode: .manualAssignment), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
+        app.layoutManager.setLayout(template: PredefinedTemplates.halvesVertical, windows: [first],
+                                    forScreenID: ctx.screenID, spaceID: ctx.spaceID)
+        app.layoutManager.addWindowToSlot(top, slotIndex: 0, forScreenID: ctx.screenID)
+        app.layoutManager.existingWindowIDs = { [631, 632, 633, 634] }
+        app.frontmostAppPIDProvider = { outside.ownerPID }
+        app.activeWindowsProvider = { [outside, unrelated, top, first] }
+        var raised: [CGWindowID] = []
+        app.actionRaiseWindowHandler = { window, useZOrder in
+            #expect(useZOrder)
+            raised.append(window.windowID)
+            return true
+        }
+        #expect(app.focusWindowInDirection(.right).isPerformed)
+        #expect(app.focusWindowInSlot(0).isPerformed)
+        app.activeWindowsProvider = { [outside, unrelated, top] }
+        #expect(app.focusWindowInSlot(0).isPerformed)
+        app.activeWindowsProvider = { [outside, unrelated] }
+        #expect(app.focusWindowInSlot(0).isPerformed)
+        #expect(raised == [632, 632, 632, 631])
+    }
+
     @Test("layout restore fails honestly when no layout, empty layout, or AX restore fails, and succeeds otherwise")
     func restoreLayoutHonestResults() {
         let appState = AppState(startServices: false)

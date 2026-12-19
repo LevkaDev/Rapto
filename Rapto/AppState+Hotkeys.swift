@@ -1343,6 +1343,26 @@ extension AppState {
         debugLog("AppState", " Resized slot \(slotIndex) on screen \(screenID) \(direction)")
     }
     
+    private func focusWindow(in slot: Slot, visibleWindows: [WindowInfo], slotNumber: Int? = nil) -> RaptoActionResult {
+        // The group keeps its cycling order when a window leaves. The frontmost
+        // remaining member can be anywhere in that order.
+        let visible = visibleWindows.first { candidate in
+            slot.windows.contains { $0.windowID == candidate.windowID && $0.ownerPID == candidate.ownerPID }
+        }
+        guard let window = visible ?? slot.primaryWindow else {
+            return .failed("Slot \(slot.index + 1) is empty.")
+        }
+        if let error = WindowAccess.explicitActionError(pid: window.ownerPID) { return .failed(error) }
+        let sameAppSiblings = slot.windows.contains {
+            $0.ownerPID == window.ownerPID && $0.windowID != window.windowID
+        }
+        let location = slotNumber.map { " in Slot \($0)" } ?? ""
+        guard raiseWindowForAction(window, useZOrder: sameAppSiblings) else {
+            return .failed("Could not focus \(window.ownerName)\(location).")
+        }
+        return .performed("Focused \(window.ownerName)\(location)")
+    }
+
     @discardableResult
     func focusWindowInDirection(_ direction: HotkeyManager.SwapDirection) -> RaptoActionResult {
         guard !isPaused else {
@@ -1368,17 +1388,10 @@ extension AppState {
         let currentSlotIndex = screenState.slotIndex(for: focusedWindow.windowID)
             ?? screenState.findSlotIndex(forPID: focusedWindow.ownerPID)
         guard let currentSlotIndex else {
-            if let firstWindow = screenState.slots.first(where: { !$0.windows.isEmpty })?.primaryWindow {
-                let windowToFocus = activeWindowsProvider == nil
-                    ? (windowManager.refreshWindowInfo(for: firstWindow.windowID) ?? firstWindow)
-                    : firstWindow
-                if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
-                guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
-                    return .failed("Could not focus \(windowToFocus.ownerName).")
-                }
-                return .performed("Focused \(windowToFocus.ownerName)")
+            guard let firstSlot = screenState.slots.first(where: { !$0.isEmpty }) else {
+                return .failed("No windows in the active layout on \(windowScreen.localizedName).")
             }
-            return .failed("No windows in the active layout on \(windowScreen.localizedName).")
+            return focusWindow(in: firstSlot, visibleWindows: windows)
         }
         
         guard let adjacentSlotIndex = screenState.adjacentSlotIndex(from: currentSlotIndex, direction: direction, forFocus: true) else {
@@ -1386,20 +1399,14 @@ extension AppState {
             return .failed("No occupied slot \(directionLabel(direction)) of Slot \(currentSlotIndex + 1).")
         }
         
-        let slots = screenState.slots
-        guard adjacentSlotIndex < slots.count,
-              let slotWindow = slots[adjacentSlotIndex].primaryWindow else {
+        guard let slot = screenState.slot(at: adjacentSlotIndex), !slot.isEmpty else {
             return .failed("No occupied slot \(directionLabel(direction)) of Slot \(currentSlotIndex + 1).")
         }
-        let windowToFocus = activeWindowsProvider == nil
-            ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
-            : slotWindow
-        if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
-        guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
-            return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(adjacentSlotIndex + 1).")
+        let result = focusWindow(in: slot, visibleWindows: windows, slotNumber: adjacentSlotIndex + 1)
+        if result.isPerformed {
+            debugLog("AppState", " Focused window in slot \(adjacentSlotIndex) on screen \(screenID)")
         }
-        debugLog("AppState", " Focused window in slot \(adjacentSlotIndex) on screen \(screenID)")
-        return .performed("Focused \(windowToFocus.ownerName) in Slot \(adjacentSlotIndex + 1)")
+        return result
     }
     
     /// Focus the window in a specific slot by index (0-based)
@@ -1412,7 +1419,8 @@ extension AppState {
         let activeScreen = screenForAction()
         let screenID = screenManager.identifier(for: activeScreen)
         let currentSpaceID = spaceID(for: activeScreen)
-        removeClosedManualGroupMembers(on: screenID)
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        removeClosedManualGroupMembers(on: screenID, visibleWindows: windows)
         let screenState = layoutManager.state(forScreenID: screenID)
         
         guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID), !screenState.slots.isEmpty else {
@@ -1426,20 +1434,11 @@ extension AppState {
             return .failed("Slot \(slotIndex + 1) does not exist on this desktop (available: 1–\(slots.count)).")
         }
         
-        guard let slotWindow = slots[slotIndex].primaryWindow else {
-            debugLog("AppState", " Focus slot ignored - slot \(slotIndex) is empty")
-            return .failed("Slot \(slotIndex + 1) is empty.")
+        let result = focusWindow(in: slots[slotIndex], visibleWindows: windows, slotNumber: slotIndex + 1)
+        if result.isPerformed {
+            debugLog("AppState", " Focused window in slot \(slotIndex + 1) on screen \(screenID)")
         }
-        
-        let windowToFocus = activeWindowsProvider == nil
-            ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
-            : slotWindow
-        if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
-        guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
-            return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(slotIndex + 1).")
-        }
-        debugLog("AppState", " Focused window in slot \(slotIndex + 1) on screen \(screenID)")
-        return .performed("Focused \(windowToFocus.ownerName) in Slot \(slotIndex + 1)")
+        return result
     }
     
     /// Cycle through tiling modes (None → Manual → Auto → Drag → None)
