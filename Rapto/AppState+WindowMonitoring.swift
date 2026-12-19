@@ -305,9 +305,8 @@ extension AppState {
         scheduleNewWindowCheck()
     }
     
-    /// Schedule a debounced update of group indicators
-    /// Used when windows are moved/resized (e.g., exiting fullscreen)
-    private func debounceIndicatorUpdate() {
+    /// Read the final window order and frames once after a burst of cycles, moves or resizes.
+    func debounceIndicatorUpdate() {
         guard !isPaused else { return }
         indicatorUpdateWorkItem?.cancel()
         indicatorUpdateWorkItem = DispatchWorkItem { [weak self] in

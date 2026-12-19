@@ -224,6 +224,58 @@ struct GroupCyclingAndCLIResultsTests {
         #expect(raisedLog.map(\.id) == [302, 303, 302, 301])
     }
 
+    private final class RecordingIndicators: FloatingGroupIndicatorManager {
+        var frontID: CGWindowID = 301
+        var updates: [CGWindowID] = []
+
+        override func updateIndicators() {
+            updates.append(frontID)
+        }
+    }
+
+    @Test("A same-app cycle refreshes the highlight once the window order catches up")
+    func sameAppCycleRefreshesIndicator() throws {
+        let state = AppState(startServices: false)
+        let ctx = activeScreenFrame(for: state)
+        let first = makeWindow(id: 301, title: "Document", frame: ctx.cgVisibleFrame)
+        let second = makeWindow(id: 302, title: "Document", frame: ctx.cgVisibleFrame)
+        state.layoutManager.setLayout(template: PredefinedTemplates.halvesVertical, windows: [first],
+                                      forScreenID: ctx.screenID, spaceID: ctx.spaceID)
+        state.layoutManager.addWindowToSlot(second, slotIndex: 0, forScreenID: ctx.screenID)
+        let indicators = RecordingIndicators(appState: state)
+        state.groupIndicatorManager = indicators
+        state.activeWindowsProvider = { [first, second] }
+        state.frontmostAppPIDProvider = { first.ownerPID }
+        state.spaceBarController.frontmostPIDProvider = { first.ownerPID }
+        state.spaceBarController.focusedWindowIDProvider = { _ in indicators.frontID }
+        var raises: [CGWindowID] = []
+        state.actionRaiseWindowHandler = { window, _ in
+            raises.append(window.windowID)
+            return true
+        }
+
+        #expect(state.cycleActiveWindowGroup(direction: .forward).isPerformed)
+        #expect(indicators.updates == [301])
+        let refresh = try #require(state.indicatorUpdateWorkItem)
+        // Simulate WindowServer publishing the new order after the raise returns.
+        indicators.frontID = 302
+        refresh.perform()
+        refresh.cancel()
+        #expect(indicators.updates == [301, 302])
+        #expect(raises == [302])
+
+        #expect(state.cycleActiveWindowGroup(direction: .backward).isPerformed)
+        let previous = try #require(state.indicatorUpdateWorkItem)
+        indicators.frontID = 301
+        #expect(state.cycleActiveWindowGroup(direction: .forward).isPerformed)
+        let latest = try #require(state.indicatorUpdateWorkItem)
+        #expect(previous.isCancelled)
+        #expect(!latest.isCancelled)
+        state.isPaused = true
+        #expect(latest.isCancelled)
+        #expect(state.indicatorUpdateWorkItem == nil)
+    }
+
     @Test("Accessibility z-order selector matches exact window ID or colocated z-index across 3 same-app windows")
     func accessibilityZOrderSelectorMatchesThirdSameAppWindow() {
         let slotOrigin = CGPoint(x: 20, y: 40)
