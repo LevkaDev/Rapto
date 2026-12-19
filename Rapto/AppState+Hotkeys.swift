@@ -391,7 +391,7 @@ extension AppState {
             return .failed("The active window is not in a layout slot.")
         }
         
-        guard let targetSlotIndex = findAdjacentSlotOnScreen(from: sourceSlotIndex, direction: direction, screenID: screenID) else {
+        guard let targetSlotIndex = screenState.adjacentSlotIndex(from: sourceSlotIndex, direction: direction, forFocus: false) else {
             debugLog("AppState"," Swap ignored - no adjacent slot found in direction \(direction)")
             return .failed("No adjacent slot \(directionLabel(direction)) of Slot \(sourceSlotIndex + 1).")
         }
@@ -537,7 +537,7 @@ extension AppState {
             return .failed("The active window is not in a layout slot.")
         }
         
-        guard let targetSlotIndex = findAdjacentSlotOnScreen(from: sourceSlotIndex, direction: direction, screenID: screenID) else {
+        guard let targetSlotIndex = screenState.adjacentSlotIndex(from: sourceSlotIndex, direction: direction, forFocus: false) else {
             debugLog("AppState"," Move ignored - no adjacent slot found in direction \(direction)")
             return .failed("No adjacent slot \(directionLabel(direction)) of Slot \(sourceSlotIndex + 1).")
         }
@@ -547,6 +547,8 @@ extension AppState {
         let placed = positionForExplicitMove(focusedWindow, slotIndex: targetSlotIndex, screenID: screenID)
         guard placed.isPerformed else { return placed }
         layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
+        // Returning focus to the group should select the window that just moved to the front.
+        layoutManager.setActiveWindow(focusedWindow.windowID, in: targetSlotIndex, forScreenID: screenID)
 
         let screenSpaceID = spaceID(for: focusedScreen)
         layoutManager.saveLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID)
@@ -584,61 +586,6 @@ extension AppState {
         return .performed()
     }
 
-    private func findAdjacentSlotOnScreen(from slotIndex: Int, direction: HotkeyManager.SwapDirection, screenID: String) -> Int? {
-        let screenState = layoutManager.state(forScreenID: screenID)
-        let slots = screenState.slots
-        guard slotIndex < slots.count else { return nil }
-        
-        let currentSlot = slots[slotIndex]
-        let currentFrame = currentSlot.frame
-        
-        guard currentFrame.width > 0 && currentFrame.height > 0 else { return nil }
-        
-        let currentCenter = CGPoint(x: currentFrame.midX, y: currentFrame.midY)
-        var bestCandidate: (index: Int, distance: CGFloat)?
-        
-        for (index, slot) in slots.enumerated() {
-            guard index != slotIndex else { continue }
-            // Allow swapping with empty slots - this moves window to empty slot
-            
-            let targetFrame = slot.frame
-            guard targetFrame.width > 0 && targetFrame.height > 0 else { continue }
-            
-            let targetCenter = CGPoint(x: targetFrame.midX, y: targetFrame.midY)
-            
-            let isValidDirection: Bool
-            switch direction {
-            case .left:
-                isValidDirection = targetCenter.x < currentCenter.x
-            case .right:
-                isValidDirection = targetCenter.x > currentCenter.x
-            case .up:
-                isValidDirection = targetCenter.y < currentCenter.y
-            case .down:
-                isValidDirection = targetCenter.y > currentCenter.y
-            }
-            
-            guard isValidDirection else { continue }
-            
-            let dx = abs(targetCenter.x - currentCenter.x)
-            let dy = abs(targetCenter.y - currentCenter.y)
-            
-            let distance: CGFloat
-            switch direction {
-            case .left, .right:
-                distance = dx + dy * 0.5
-            case .up, .down:
-                distance = dy + dx * 0.5
-            }
-            
-            if bestCandidate == nil || distance < bestCandidate!.distance {
-                bestCandidate = (index, distance)
-            }
-        }
-        
-        return bestCandidate?.index
-    }
-    
     /// Refreshes WindowInfo before raising to ensure current position is used
     func raiseWindowViaAccessibility(_ window: WindowInfo) {
         let windowToRaise = windowManager.refreshWindowInfo(for: window.windowID) ?? window
@@ -1396,6 +1343,26 @@ extension AppState {
         debugLog("AppState", " Resized slot \(slotIndex) on screen \(screenID) \(direction)")
     }
     
+    private func focusWindow(in slot: Slot, visibleWindows: [WindowInfo], slotNumber: Int? = nil) -> RaptoActionResult {
+        // The group keeps its cycling order when a window leaves. The frontmost
+        // remaining member can be anywhere in that order.
+        let visible = visibleWindows.first { candidate in
+            slot.windows.contains { $0.windowID == candidate.windowID && $0.ownerPID == candidate.ownerPID }
+        }
+        guard let window = visible ?? slot.primaryWindow else {
+            return .failed("Slot \(slot.index + 1) is empty.")
+        }
+        if let error = WindowAccess.explicitActionError(pid: window.ownerPID) { return .failed(error) }
+        let sameAppSiblings = slot.windows.contains {
+            $0.ownerPID == window.ownerPID && $0.windowID != window.windowID
+        }
+        let location = slotNumber.map { " in Slot \($0)" } ?? ""
+        guard raiseWindowForAction(window, useZOrder: sameAppSiblings) else {
+            return .failed("Could not focus \(window.ownerName)\(location).")
+        }
+        return .performed("Focused \(window.ownerName)\(location)")
+    }
+
     @discardableResult
     func focusWindowInDirection(_ direction: HotkeyManager.SwapDirection) -> RaptoActionResult {
         guard !isPaused else {
@@ -1421,38 +1388,25 @@ extension AppState {
         let currentSlotIndex = screenState.slotIndex(for: focusedWindow.windowID)
             ?? screenState.findSlotIndex(forPID: focusedWindow.ownerPID)
         guard let currentSlotIndex else {
-            if let firstWindow = screenState.slots.first(where: { !$0.windows.isEmpty })?.primaryWindow {
-                let windowToFocus = activeWindowsProvider == nil
-                    ? (windowManager.refreshWindowInfo(for: firstWindow.windowID) ?? firstWindow)
-                    : firstWindow
-                if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
-                guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
-                    return .failed("Could not focus \(windowToFocus.ownerName).")
-                }
-                return .performed("Focused \(windowToFocus.ownerName)")
+            guard let firstSlot = screenState.slots.first(where: { !$0.isEmpty }) else {
+                return .failed("No windows in the active layout on \(windowScreen.localizedName).")
             }
-            return .failed("No windows in the active layout on \(windowScreen.localizedName).")
+            return focusWindow(in: firstSlot, visibleWindows: windows)
         }
         
-        guard let adjacentSlotIndex = findAdjacentSlot(from: currentSlotIndex, direction: direction, screenID: screenID) else {
+        guard let adjacentSlotIndex = screenState.adjacentSlotIndex(from: currentSlotIndex, direction: direction, forFocus: true) else {
             debugLog("AppState", " No adjacent slot in direction \(direction) on screen \(screenID)")
             return .failed("No occupied slot \(directionLabel(direction)) of Slot \(currentSlotIndex + 1).")
         }
         
-        let slots = screenState.slots
-        guard adjacentSlotIndex < slots.count,
-              let slotWindow = slots[adjacentSlotIndex].primaryWindow else {
+        guard let slot = screenState.slot(at: adjacentSlotIndex), !slot.isEmpty else {
             return .failed("No occupied slot \(directionLabel(direction)) of Slot \(currentSlotIndex + 1).")
         }
-        let windowToFocus = activeWindowsProvider == nil
-            ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
-            : slotWindow
-        if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
-        guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
-            return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(adjacentSlotIndex + 1).")
+        let result = focusWindow(in: slot, visibleWindows: windows, slotNumber: adjacentSlotIndex + 1)
+        if result.isPerformed {
+            debugLog("AppState", " Focused window in slot \(adjacentSlotIndex) on screen \(screenID)")
         }
-        debugLog("AppState", " Focused window in slot \(adjacentSlotIndex) on screen \(screenID)")
-        return .performed("Focused \(windowToFocus.ownerName) in Slot \(adjacentSlotIndex + 1)")
+        return result
     }
     
     /// Focus the window in a specific slot by index (0-based)
@@ -1465,7 +1419,8 @@ extension AppState {
         let activeScreen = screenForAction()
         let screenID = screenManager.identifier(for: activeScreen)
         let currentSpaceID = spaceID(for: activeScreen)
-        removeClosedManualGroupMembers(on: screenID)
+        let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
+        removeClosedManualGroupMembers(on: screenID, visibleWindows: windows)
         let screenState = layoutManager.state(forScreenID: screenID)
         
         guard screenState.isActive, screenState.belongsTo(spaceID: currentSpaceID), !screenState.slots.isEmpty else {
@@ -1479,97 +1434,11 @@ extension AppState {
             return .failed("Slot \(slotIndex + 1) does not exist on this desktop (available: 1–\(slots.count)).")
         }
         
-        guard let slotWindow = slots[slotIndex].primaryWindow else {
-            debugLog("AppState", " Focus slot ignored - slot \(slotIndex) is empty")
-            return .failed("Slot \(slotIndex + 1) is empty.")
+        let result = focusWindow(in: slots[slotIndex], visibleWindows: windows, slotNumber: slotIndex + 1)
+        if result.isPerformed {
+            debugLog("AppState", " Focused window in slot \(slotIndex + 1) on screen \(screenID)")
         }
-        
-        let windowToFocus = activeWindowsProvider == nil
-            ? (windowManager.refreshWindowInfo(for: slotWindow.windowID) ?? slotWindow)
-            : slotWindow
-        if let error = WindowAccess.explicitActionError(pid: windowToFocus.ownerPID) { return .failed(error) }
-        guard raiseWindowForAction(windowToFocus, useZOrder: false) else {
-            return .failed("Could not focus \(windowToFocus.ownerName) in Slot \(slotIndex + 1).")
-        }
-        debugLog("AppState", " Focused window in slot \(slotIndex + 1) on screen \(screenID)")
-        return .performed("Focused \(windowToFocus.ownerName) in Slot \(slotIndex + 1)")
-    }
-    
-    private func findAdjacentSlot(from slotIndex: Int, direction: HotkeyManager.SwapDirection, screenID: String? = nil) -> Int? {
-        let slots: [Slot]
-        if let screenID = screenID {
-            slots = layoutManager.state(forScreenID: screenID).slots
-        } else {
-            slots = layoutManager.state.slots
-        }
-        guard slotIndex < slots.count else { return nil }
-        
-        // Use slot frame (not window frame) for consistent navigation
-        let currentSlot = slots[slotIndex]
-        let currentFrame = currentSlot.frame
-        
-        let currentCenter: CGPoint
-        if currentFrame.width > 0 && currentFrame.height > 0 {
-            currentCenter = CGPoint(x: currentFrame.midX, y: currentFrame.midY)
-        } else if let windowFrame = currentSlot.windows.first?.frame {
-            currentCenter = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
-        } else {
-            return nil
-        }
-        
-        var bestCandidate: (index: Int, distance: CGFloat)?
-        
-        for (index, slot) in slots.enumerated() {
-            guard index != slotIndex else { continue }
-            
-            guard !slot.windows.isEmpty else { continue }
-            
-            let targetFrame = slot.frame
-            let targetCenter: CGPoint
-            if targetFrame.width > 0 && targetFrame.height > 0 {
-                targetCenter = CGPoint(x: targetFrame.midX, y: targetFrame.midY)
-            } else if let windowFrame = slot.windows.first?.frame {
-                targetCenter = CGPoint(x: windowFrame.midX, y: windowFrame.midY)
-            } else {
-                continue
-            }
-            
-            let isValidDirection: Bool
-            switch direction {
-            case .left:
-                isValidDirection = targetCenter.x < currentCenter.x
-            case .right:
-                isValidDirection = targetCenter.x > currentCenter.x
-            case .up:
-                // Slot frames are in CG coordinates (top-left origin), so a lower Y is higher on screen
-                isValidDirection = targetCenter.y < currentCenter.y
-            case .down:
-                isValidDirection = targetCenter.y > currentCenter.y
-            }
-            
-            guard isValidDirection else { continue }
-            
-            let dx = abs(targetCenter.x - currentCenter.x)
-            let dy = abs(targetCenter.y - currentCenter.y)
-            
-            let distance: CGFloat
-            switch direction {
-            case .left, .right:
-                distance = dx + dy * 0.5  // Prefer horizontal alignment
-            case .up, .down:
-                distance = dy + dx * 0.5  // Prefer vertical alignment
-            }
-            
-            if bestCandidate == nil || distance < bestCandidate!.distance {
-                bestCandidate = (index, distance)
-            }
-        }
-        
-        if let candidate = bestCandidate {
-            debugLog("AppState", " Found adjacent slot \(candidate.index) in direction \(direction)")
-        }
-        
-        return bestCandidate?.index
+        return result
     }
     
     /// Cycle through tiling modes (None → Manual → Auto → Drag → None)
@@ -1631,5 +1500,53 @@ extension AppState {
         let storage = HotkeyPresetStorage()
         let savedPreset = storage.loadPresetType()
         applyHotkeyPreset(savedPreset)
+    }
+}
+
+extension LayoutState {
+    /// Focus needs a window. Move and swap can also target an empty slot.
+    func adjacentSlotIndex(from index: Int, direction: HotkeyManager.SwapDirection, forFocus: Bool) -> Int? {
+        func frame(of slot: Slot) -> CGRect? {
+            if slot.frame.width > 0 && slot.frame.height > 0 { return slot.frame }
+            // A window can still receive focus before the slot has a usable placement frame.
+            guard forFocus, let frame = slot.primaryWindow?.frame, !frame.isEmpty else { return nil }
+            return frame
+        }
+
+        guard slots.indices.contains(index), let source = frame(of: slots[index]) else { return nil }
+        let horizontal = direction == .left || direction == .right
+        var best: (index: Int, aligned: Bool, distance: CGFloat)?
+
+        for (i, slot) in slots.enumerated() where i != index {
+            if forFocus && slot.isEmpty { continue }
+            guard let target = frame(of: slot) else { continue }
+            let dx = target.midX - source.midX
+            let dy = target.midY - source.midY
+            let advance: CGFloat
+            switch direction {
+            case .left: advance = -dx
+            case .right: advance = dx
+            case .up: advance = -dy
+            case .down: advance = dy
+            }
+
+            // Saved frames can mix fractional layout coordinates and rounded window
+            // coordinates. A one-point difference alone does not define a direction.
+            guard advance > 1 else { continue }
+            let overlap = horizontal
+                ? min(source.maxY, target.maxY) - max(source.minY, target.minY)
+                : min(source.maxX, target.maxX) - max(source.minX, target.minX)
+            let aligned = overlap > 1
+            let distance = advance + (horizontal ? abs(dy) : abs(dx)) * 0.5
+
+            // Prefer a neighbour in the same row or column. Keep diagonal navigation
+            // for sparse layouts and preserve fill order when distances tie.
+            if let best {
+                if best.aligned && !aligned { continue }
+                if best.aligned == aligned && best.distance <= distance { continue }
+            }
+            best = (i, aligned, distance)
+        }
+        return best?.index
     }
 }
