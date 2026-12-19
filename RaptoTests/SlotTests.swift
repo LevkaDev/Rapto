@@ -287,6 +287,62 @@ struct SlotTests {
         #expect(slot.canGroup(with: window) == false)
     }
     
+    // MARK: - Directional navigation
+
+    @MainActor private func layout(_ frames: [CGRect], empty: Set<Int> = []) -> LayoutState {
+        var state = LayoutState()
+        state.slots = frames.enumerated().map { index, frame in
+            Slot(id: UUID(), index: index, frame: frame,
+                 windows: empty.contains(index) ? [] : [makeWindow(id: UInt32(index + 1))])
+        }
+        return state
+    }
+
+    @Test("Straight neighbours win over closer diagonals in all four directions")
+    @MainActor func straightNeighbours() {
+        let box = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let state = layout([
+            box, box.offsetBy(dx: 8, dy: 210), box.offsetBy(dx: -8, dy: -210),
+            box.offsetBy(dx: 210, dy: 8), box.offsetBy(dx: -210, dy: -8)
+        ])
+        for focus in [true, false] {
+            #expect(state.adjacentSlotIndex(from: 0, direction: .right, forFocus: focus) == 3)
+            #expect(state.adjacentSlotIndex(from: 0, direction: .left, forFocus: focus) == 4)
+            #expect(state.adjacentSlotIndex(from: 0, direction: .up, forFocus: focus) == 2)
+            #expect(state.adjacentSlotIndex(from: 0, direction: .down, forFocus: focus) == 1)
+        }
+    }
+
+    @Test("An empty neighbour accepts placement while focus skips it and ignores rounding drift")
+    @MainActor func emptyNeighbour() {
+        let box = CGRect(x: 0, y: 0, width: 300, height: 200)
+        let state = layout([box, box.offsetBy(dx: 0.4, dy: 210), box.offsetBy(dx: 310, dy: 0)], empty: [2])
+        #expect(state.adjacentSlotIndex(from: 0, direction: .right, forFocus: true) == nil)
+        #expect(state.adjacentSlotIndex(from: 0, direction: .right, forFocus: false) == 2)
+        #expect(state.adjacentSlotIndex(from: 1, direction: .left, forFocus: false) == nil)
+        #expect(state.adjacentSlotIndex(from: 0, direction: .down, forFocus: true) == 1)
+    }
+
+    @Test("Diagonal fallback keeps distance ordering and resolves ties in fill order")
+    @MainActor func diagonalFallback() {
+        let box = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let state = layout([
+            box, box.offsetBy(dx: 210, dy: 0), box.offsetBy(dx: 600, dy: 210),
+            box.offsetBy(dx: 300, dy: 210), box.offsetBy(dx: 300, dy: -210)
+        ], empty: [1])
+        #expect(state.adjacentSlotIndex(from: 0, direction: .right, forFocus: true) == 3)
+        #expect(state.adjacentSlotIndex(from: 0, direction: .right, forFocus: false) == 1)
+    }
+
+    @Test("Only focus can use the window frame when the slot has no geometry")
+    @MainActor func missingSlotFrame() {
+        let state = layout([CGRect(x: -400, y: 0, width: 300, height: 200), .zero])
+        #expect(state.adjacentSlotIndex(from: 0, direction: .right, forFocus: true) == 1)
+        #expect(state.adjacentSlotIndex(from: 0, direction: .right, forFocus: false) == nil)
+        #expect(state.adjacentSlotIndex(from: 1, direction: .left, forFocus: true) == 0)
+        #expect(state.adjacentSlotIndex(from: 1, direction: .left, forFocus: false) == nil)
+    }
+
     // MARK: - Codable Tests
     
     @Test("Slot encodes and decodes correctly")

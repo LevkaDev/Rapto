@@ -449,6 +449,52 @@ struct GroupCyclingAndCLIResultsTests {
         #expect(focusedID == 512)
     }
 
+    @Test("Right targets the next column even when the slot below is slightly farther right")
+    func rightSkipsOffsetRow() {
+        let app = AppState(startServices: false)
+        let ctx = activeScreenFrame(for: app)
+        let area = ctx.cgVisibleFrame
+        let frames = [
+            CGRect(x: area.minX, y: area.minY, width: area.width / 3, height: area.height / 2),
+            CGRect(x: area.minX + 0.4, y: area.midY, width: area.width / 3, height: area.height / 2),
+            CGRect(x: area.width / 3 + area.minX + 4, y: area.minY,
+                   width: area.width * 2 / 3 - 4, height: area.height)
+        ]
+        let windows = frames.indices.map { makeWindow(id: UInt32(601 + $0), pid: pid_t(950 + $0), frame: frames[$0]) }
+        let slots = frames.indices.map { Slot(id: UUID(), index: $0, frame: frames[$0], windows: [windows[$0]]) }
+        app.setConfiguration(ScreenConfiguration(mode: .manualAssignment), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
+        func reset() {
+            app.layoutManager.setLayoutWithSlots(template: PredefinedTemplates.thirdsVertical, slots: slots,
+                                                 forScreenID: ctx.screenID, spaceID: ctx.spaceID)
+        }
+        app.activeWindowsProvider = { windows }
+        app.frontmostAppPIDProvider = { windows[0].ownerPID }
+        app.focusedWindowPositionProvider = { _ in frames[0].origin }
+        app.spaceBarController.frontmostPIDProvider = { windows[0].ownerPID }
+        app.spaceBarController.focusedWindowIDProvider = { _ in windows[0].windowID }
+        var focused: CGWindowID?
+        app.actionRaiseWindowHandler = { window, _ in focused = window.windowID; return true }
+        reset()
+        #expect(RaptoCommandExecutor.execute(.focusDirection(.right), appState: app).ok)
+        #expect(focused == windows[2].windowID)
+        #expect(RaptoCommandExecutor.execute(.focusDirection(.down), appState: app).ok)
+        #expect(focused == windows[1].windowID)
+
+        var swapped: [CGWindowID: CGRect] = [:]
+        app.actionSetWindowFramesHandler = { targets in
+            swapped = Dictionary(uniqueKeysWithValues: targets.map { ($0.window.windowID, $0.frame) })
+            return swapped.mapValues { _ in true }
+        }
+        #expect(RaptoCommandExecutor.execute(.swap(.right), appState: app).ok)
+        #expect(swapped == [windows[0].windowID: frames[2], windows[2].windowID: frames[0]])
+
+        reset()
+        var movedTo: Int?
+        app.actionPositionWindowHandler = { _, index, _ in movedTo = index; return true }
+        #expect(RaptoCommandExecutor.execute(.move(.right), appState: app).ok)
+        #expect(movedTo == 2)
+    }
+
     @Test("layout restore fails honestly when no layout, empty layout, or AX restore fails, and succeeds otherwise")
     func restoreLayoutHonestResults() {
         let appState = AppState(startServices: false)

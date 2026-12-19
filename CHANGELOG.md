@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Fixed
+- Share directional slot selection across focus, move and swap. Prefer aligned slots over diagonal candidates and ignore center offsets of one point or less.
+
 ## [6.12] - 2026-12-16
 
 ### Changed

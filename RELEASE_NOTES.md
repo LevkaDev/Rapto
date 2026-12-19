@@ -8,8 +8,8 @@
 ### Improvements
 -
 
-### Fixes
--
+### Fixes: Layouts and overlay
+- When you switch focus, move a window, or swap windows, Rapto now prefers the window or space directly in the direction you chose.
 
 ---
 
