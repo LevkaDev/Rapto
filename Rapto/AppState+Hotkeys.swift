@@ -267,6 +267,12 @@ extension AppState {
         guard raised else {
             return .failed("Could not raise \(windowToRaise.ownerName).")
         }
+        // MARK: - Workaround: delayed window order within one app
+        // Cause: WindowServer can still report the old order after a raise.
+        // Context: The app stays active, so no activation will refresh the highlight.
+        if focusedWindow.ownerPID == windowToRaise.ownerPID && !groupIndicatorsHidden {
+            debounceIndicatorUpdate()
+        }
         return .performed("Switched to \(windowToRaise.ownerName)")
     }
     
