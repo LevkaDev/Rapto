@@ -495,6 +495,45 @@ struct GroupCyclingAndCLIResultsTests {
         #expect(movedTo == 2)
     }
 
+    @Test("Returning to a group focuses the window moved there by direction and keeps its siblings in order",
+          arguments: [TilingMode.manualAssignment, .autoTiling])
+    func focusReturnsToMovedWindow(mode: TilingMode) {
+        let app = AppState(startServices: false)
+        let ctx = activeScreenFrame(for: app)
+        let area = ctx.cgVisibleFrame
+        let (left, right) = area.divided(atDistance: area.width / 2, from: .minXEdge)
+        let moved = makeWindow(id: 611, pid: 961, frame: left)
+        let remaining = makeWindow(id: 612, pid: 962, frame: left)
+        let first = makeWindow(id: 613, pid: 963, frame: right)
+        let second = makeWindow(id: 614, pid: 964, frame: right)
+        let slots = [
+            Slot(id: UUID(), index: 0, frame: left, windows: [moved, remaining]),
+            Slot(id: UUID(), index: 1, frame: right, windows: [first, second])
+        ]
+        app.setConfiguration(ScreenConfiguration(mode: mode), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
+        app.layoutManager.setLayoutWithSlots(template: PredefinedTemplates.halvesVertical, slots: slots,
+                                             forScreenID: ctx.screenID, spaceID: ctx.spaceID)
+        func groups() -> [[CGWindowID]] {
+            app.layoutManager.state(forScreenID: ctx.screenID).slots.map { $0.windows.map(\.windowID) }
+        }
+        app.frontmostAppPIDProvider = { moved.ownerPID }
+        app.focusedWindowPositionProvider = { _ in left.origin }
+        app.actionPositionWindowHandler = { _, _, _ in false }
+        #expect(!RaptoCommandExecutor.execute(.move(.right), appState: app).ok)
+        #expect(groups() == [[611, 612], [613, 614]])
+
+        app.actionPositionWindowHandler = { _, _, _ in true }
+        #expect(RaptoCommandExecutor.execute(.move(.right), appState: app).ok)
+        #expect(groups() == [[612], [611, 613, 614]])
+
+        app.frontmostAppPIDProvider = { remaining.ownerPID }
+        app.activeWindowsProvider = { [remaining, moved.with(frame: right), first, second] }
+        var raised: CGWindowID?
+        app.actionRaiseWindowHandler = { window, _ in raised = window.windowID; return true }
+        #expect(RaptoCommandExecutor.execute(.focusDirection(.right), appState: app).ok)
+        #expect(raised == moved.windowID)
+    }
+
     @Test("layout restore fails honestly when no layout, empty layout, or AX restore fails, and succeeds otherwise")
     func restoreLayoutHonestResults() {
         let appState = AppState(startServices: false)

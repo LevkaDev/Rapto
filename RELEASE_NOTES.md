@@ -10,6 +10,7 @@
 
 ### Fixes: Layouts and overlay
 - When you switch focus, move a window, or swap windows, Rapto now prefers the window or space directly in the direction you chose.
+- After you move a window into a group, switching back to that group now brings you back to the window you moved.
 
 ---
 

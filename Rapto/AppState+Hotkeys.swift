@@ -547,6 +547,8 @@ extension AppState {
         let placed = positionForExplicitMove(focusedWindow, slotIndex: targetSlotIndex, screenID: screenID)
         guard placed.isPerformed else { return placed }
         layoutManager.addWindowToSlot(focusedWindow, slotIndex: targetSlotIndex, forScreenID: screenID)
+        // Returning focus to the group should select the window that just moved to the front.
+        layoutManager.setActiveWindow(focusedWindow.windowID, in: targetSlotIndex, forScreenID: screenID)
 
         let screenSpaceID = spaceID(for: focusedScreen)
         layoutManager.saveLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID)
