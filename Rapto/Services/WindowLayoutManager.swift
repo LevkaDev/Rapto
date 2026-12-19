@@ -128,6 +128,10 @@ struct LayoutState {
     /// The macOS desktop Space ID that this layout state belongs to, when known.
     /// Prevents saving one desktop's state under another desktop after a failed restore.
     var spaceID: String? = nil
+
+    /// Auto Tiling may build slots without restoring a saved layout. Remember
+    /// where they were observed without changing the rules for saving them.
+    var observedSpaceID: String?
     
     /// Flag indicating user has manually resized windows (prevents auto-redistribute on Space return)
     /// Reset when window count changes (window added/removed)
@@ -451,13 +455,17 @@ class WindowLayoutManager: ObservableObject {
         }
     }
     
-    func setLayoutWithSlots(template: GridTemplate, slots: [Slot], forScreenID screenID: String, spaceID: String? = nil) {
+    func setLayoutWithSlots(
+        template: GridTemplate, slots: [Slot], forScreenID screenID: String,
+        spaceID: String? = nil, observedSpaceID: String? = nil
+    ) {
         setMode(.applyingLayout)
         
         var newState = LayoutState()
         newState.template = template
         newState.slots = slots
         newState.spaceID = spaceID
+        newState.observedSpaceID = observedSpaceID
         
         screenStates[screenID] = newState
         

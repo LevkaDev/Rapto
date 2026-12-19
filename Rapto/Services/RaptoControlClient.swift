@@ -38,6 +38,22 @@ nonisolated struct RaptoControlResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// Only snapshot uses a versioned JSON error on stderr. Older commands keep their text errors.
+nonisolated struct SnapshotError: Codable {
+    let schemaVersion: Int
+    let code: String
+    let message: String
+    let displayID: String?
+
+    static func failure(_ code: String, _ message: String, displayID: String? = nil, exitCode: Int32 = 1) -> RaptoControlResponse {
+        let error = Self(schemaVersion: 1, code: code, message: message, displayID: displayID)
+        guard let data = try? JSONEncoder().encode(error) else {
+            return .failure(#"{"schemaVersion":1,"code":"encodingFailed","message":"Could not encode error."}"#)
+        }
+        return .failure(String(decoding: data, as: UTF8.self), exitCode: exitCode)
+    }
+}
+
 nonisolated enum RaptoControlPaths {
     static let releaseBundleID = "app.rapto.mac"
     static let debugBundleID = "app.rapto.mac.debug"
@@ -175,21 +191,47 @@ nonisolated enum RaptoControlClient {
         readTimeout: TimeInterval? = nil,
         sendTimeout: TimeInterval = defaultSendTimeoutSeconds
     ) -> RaptoControlResponse {
+        let snapshot = arguments.first?.lowercased() == "snapshot" && arguments.contains("--json")
         for path in candidatePaths {
             switch sendRequest(arguments, toSocket: path, readTimeout: readTimeout, sendTimeout: sendTimeout) {
             case .response(let response):
-                return response
+                return snapshot ? checkedSnapshot(response) : response
             case .unavailable:
                 continue
             case .sendFailed(let reason):
+                if snapshot { return SnapshotError.failure("outcomeUnknown", "Could not send the snapshot request.") }
                 return .failure("Connected to Rapto, but sending the command failed (\(reason)). The command result is unknown.")
             case .responseTimedOut:
+                if snapshot { return SnapshotError.failure("timeout", "Timed out waiting for a snapshot.") }
                 return .failure("Sent command to Rapto, but timed out waiting for a reply. The command may still have run.")
             case .responseLost(let reason):
+                if snapshot { return SnapshotError.failure("outcomeUnknown", "Did not receive a complete snapshot.") }
                 return .failure("Sent command to Rapto, but did not receive a valid reply (\(reason)). The command result is unknown.")
             }
         }
-        return .failure(notRunningMessage)
+        return snapshot ? SnapshotError.failure("unavailable", "Could not connect to Rapto.") : .failure(notRunningMessage)
+    }
+
+    private static func checkedSnapshot(_ response: RaptoControlResponse) -> RaptoControlResponse {
+        let decoder = JSONDecoder()
+        if response.ok {
+            struct Header: Decodable { let schemaVersion: Int }
+            guard let header = try? decoder.decode(Header.self, from: Data(response.stdout.utf8)),
+                  header.schemaVersion == 1 else {
+                return SnapshotError.failure("unsupported", "Unsupported snapshot format.")
+            }
+            return response
+        }
+        if let error = try? decoder.decode(SnapshotError.self, from: Data(response.stderr.utf8)),
+           error.schemaVersion == 1 {
+            return response
+        }
+        // Older apps reject the new verb with their plain-text usage error.
+        if response.exitCode == 2 {
+            return SnapshotError.failure("unsupported", "This version of Rapto does not support snapshot.")
+        }
+        let code = response.stderr.hasPrefix("Timed out") ? "timeout" : "outcomeUnknown"
+        return SnapshotError.failure(code, "Rapto could not return a snapshot.")
     }
 
     static func sendRequest(
@@ -271,7 +313,7 @@ nonisolated enum RaptoControlClient {
             var remainingTimeval = makeTimeval(seconds: remainingSeconds)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &remainingTimeval, socklen_t(MemoryLayout<timeval>.size))
 
-            let count = read(fd, &chunk, chunk.count)
+            let count = read(fd, &chunk, min(chunk.count, maxResponseBytes - responseData.count))
             if count < 0 {
                 let err = errno
                 if err == EINTR { continue }
@@ -281,12 +323,14 @@ nonisolated enum RaptoControlClient {
                 return .responseLost(posixErrorString(err))
             }
             if count == 0 { break }
-            responseData.append(chunk, count: count)
-            if let newlineIndex = responseData.firstIndex(of: 0x0A) {
-                responseData = responseData.prefix(upTo: newlineIndex)
+            // Re-scanning the accumulated reply on each read can time out before a large
+            // snapshot reaches the size limit. Only the new bytes can contain a newline.
+            if let newlineIndex = chunk.prefix(count).firstIndex(of: 0x0A) {
+                responseData.append(chunk, count: newlineIndex)
                 sawNewline = true
                 break
             }
+            responseData.append(chunk, count: count)
         }
 
         if responseData.isEmpty {

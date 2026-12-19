@@ -35,6 +35,9 @@ enum RaptoCommandExecutor {
     static func handleCLI(arguments: [String], appState: AppState) async -> RaptoControlResponse {
         switch RaptoCommandParser.parse(cliArguments: arguments) {
         case .failure(let error):
+            if arguments.first?.lowercased() == "snapshot", arguments.contains("--json") {
+                return SnapshotError.failure("invalidArguments", error.message, exitCode: error.exitCode)
+            }
             return .failure(error.message, exitCode: error.exitCode)
         case .success(let command):
             switch command {
@@ -81,6 +84,13 @@ enum RaptoCommandExecutor {
 
         case .status(let asJSON):
             return executeStatus(appState: appState, asJSON: asJSON)
+
+        case .snapshot(let displayID):
+            let version = bundleVersion()
+            return appState.snapshotSession.response(
+                to: appState.snapshotState(), displayID: displayID, version: version.short,
+                build: version.build, bundleID: Bundle.main.bundleIdentifier
+            )
 
         case .doctor(let asJSON):
             return executeDoctor(appState: appState, asJSON: asJSON)

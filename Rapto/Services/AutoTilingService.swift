@@ -1639,7 +1639,10 @@ class AutoTilingService: ObservableObject {
             newSlots.append(slot)
         }
         
-        layoutManager.setLayoutWithSlots(template: newTemplate, slots: newSlots, forScreenID: screenID)
+        layoutManager.setLayoutWithSlots(
+            template: newTemplate, slots: newSlots, forScreenID: screenID,
+            observedSpaceID: currentState.spaceID ?? currentState.observedSpaceID
+        )
         slotsVisibleFrame[screenID] = screenManager.visibleCGFrame(for: screen)
         slotsGaps[screenID] = screenManager.currentGaps
         screenTemplates[screenID] = newTemplate
@@ -2009,7 +2012,10 @@ class AutoTilingService: ObservableObject {
             newSlots.append(slot)
         }
 
-        layoutManager.setLayoutWithSlots(template: template, slots: newSlots, forScreenID: screenID, spaceID: savedSpaceID)
+        layoutManager.setLayoutWithSlots(
+            template: template, slots: newSlots, forScreenID: screenID,
+            spaceID: savedSpaceID, observedSpaceID: currentSpaceID
+        )
         slotsVisibleFrame[screenID] = screenManager.visibleCGFrame(for: screen)
         slotsGaps[screenID] = screenManager.currentGaps
         if let spaceID = savedSpaceID, pendingSavedGaps != nil {

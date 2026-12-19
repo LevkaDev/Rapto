@@ -530,18 +530,19 @@ class SpaceManager: ObservableObject {
         return primaryChanged || !changedDisplays.isEmpty
     }
 
-    private func readSnapshot() -> SpaceSnapshot? {
+    /// Reads the current desktops without applying the result or notifying observers.
+    func readSnapshot(allowFallback: Bool = true) -> SpaceSnapshot? {
         if let snapshotProvider {
             return snapshotProvider()
         }
-        return readLiveSpaceSnapshot()
+        return readLiveSpaceSnapshot(allowFallback: allowFallback)
     }
 
     static func managedDisplays(connection: UInt32) -> [[String: Any]]? {
         CGSCopyManagedDisplaySpaces(connection) as? [[String: Any]]
     }
 
-    private func readLiveSpaceSnapshot() -> SpaceSnapshot? {
+    private func readLiveSpaceSnapshot(allowFallback: Bool) -> SpaceSnapshot? {
         let connection = CGSMainConnectionID()
         debugLog("SpaceManager"," readLiveSpaceSnapshot called, connection=\(connection)")
         
@@ -553,11 +554,14 @@ class SpaceManager: ObservableObject {
         
         debugLog("SpaceManager"," Got \(spacesArray.count) display(s)")
         
-        let activeSpaceID = CGSGetActiveSpace(connection)
-        debugLog("SpaceManager"," CGSGetActiveSpace returned: \(activeSpaceID)")
+        let activeSpaceID = allowFallback ? CGSGetActiveSpace(connection) : 0
+        if allowFallback {
+            debugLog("SpaceManager"," CGSGetActiveSpace returned: \(activeSpaceID)")
+        }
 
         return Self.parseLiveSpaceSnapshot(
-            rawDisplays: spacesArray, activeSpaceID: activeSpaceID, mapping: .forSnapshot(spacesArray)
+            rawDisplays: spacesArray, activeSpaceID: activeSpaceID, mapping: .forSnapshot(spacesArray),
+            allowFallback: allowFallback
         )
     }
 
@@ -567,13 +571,14 @@ class SpaceManager: ObservableObject {
     nonisolated static func parseLiveSpaceSnapshot(
         rawDisplays: [[String: Any]],
         activeSpaceID: UInt64,
-        mapping: SpaceDisplayMapping
+        mapping: SpaceDisplayMapping,
+        allowFallback: Bool = true
     ) -> SpaceSnapshot {
         // Structure: [{ "Display Identifier": "...", "Spaces": [...], "Current Space": {...} }, ...]
         var newDisplaySpaces: [String: DisplaySpaceInfo] = [:]
         var newDisplayOrder: [String] = []
         // A single CGS entry can also mean that one of two independent displays is missing.
-        let allowGlobalActiveFallback = rawDisplays.count == 1 && activeSpaceID != 0
+        let allowGlobalActiveFallback = allowFallback && rawDisplays.count == 1 && activeSpaceID != 0
             && (!mapping.screensHaveSeparateSpaces || mapping.displayIDs.count == 1)
 
         for (displayIndex, displayInfo) in mapping.normalized(rawDisplays).enumerated() {
@@ -621,7 +626,7 @@ class SpaceManager: ObservableObject {
                 continue
             }
 
-            if displaySpaceIDs.isEmpty {
+            if displaySpaceIDs.isEmpty && allowFallback {
                 displaySpaceIDs = [displayCurrentSpaceID]
             }
 

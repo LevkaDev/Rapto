@@ -60,6 +60,31 @@ brew install --cask levkadev/tap/rapto
   BetterTouchTool, or Raycast (`rapto --help`; install from Settings → General → Command Line
   Tool, or automatically via Homebrew).
 
+### Read the current layout from Terminal
+
+```sh
+rapto snapshot --json
+rapto snapshot --display "$displayID" --json
+```
+
+Use an exact `displays[].id` from the first command or from `rapto status --json`.
+The snapshot reports Rapto's view of each display's current desktop, including while
+paused. Frames are `[x, y, width, height]` in points from the top left of the primary
+display. Slot numbers start at 1. Each slot's `windowIDs` keeps the group's cycling
+order. Drag to Snap zones describe possible positions, without inferring membership
+from window positions.
+
+Check `schemaVersion` (currently 1) and `unknown` before using the data. Paths in
+`unknown` use zero-based array indices and identify unavailable values or partial
+window lists. The snapshot omits titles and does not scan windows for keyboard
+focus, so `focusedWindowID` is `null`. A slot's primary window can differ from the
+window on top.
+
+`sessionID` changes when Rapto restarts. Within a session, `revision` starts at 1
+and increases when a query observes a change across any display, even with a filter.
+Changes that reverse between queries can go unseen. On failure, check the nonzero
+exit status and read the JSON error from standard error.
+
 ## Requirements
 
 - macOS 26 or later, Apple Silicon or Intel.

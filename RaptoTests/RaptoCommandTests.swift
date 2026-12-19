@@ -102,6 +102,36 @@ struct RaptoCommandTests {
         }
     }
 
+    @Test("Snapshot accepts all displays or an exact display ID in either flag order, even while paused")
+    func snapshotParsing() throws {
+        let all = try RaptoCommandParser.parse(cliArguments: ["snapshot", "--json"]).get()
+        #expect(all == .snapshot(displayID: nil))
+        #expect(all.isAllowedWhilePaused)
+
+        let id = "display-ABC-42"
+        for args in [["--display", id, "--json"], ["--json", "--display", id]] {
+            let command = try RaptoCommandParser.parse(cliArguments: ["snapshot"] + args).get()
+            #expect(command == .snapshot(displayID: id))
+            #expect(command.isAllowedWhilePaused)
+        }
+    }
+
+    @Test("Snapshot requires JSON and rejects missing, repeated or unknown options")
+    func invalidSnapshotArguments() {
+        for args in [
+            [], ["--display", "screen-0"], ["--json", "--json"], ["--json", "--display"],
+            ["--display", "--json"], ["--json", "--display", ""], ["--display", "  ", "--json"],
+            ["--json", "--display", "--json"], ["--json", "--display", "A", "--display", "B"],
+            ["--json", "extra"], ["--json", "--unknown"]
+        ] {
+            guard case .failure(let error) = RaptoCommandParser.parse(cliArguments: ["snapshot"] + args) else {
+                Issue.record("Unexpectedly accepted snapshot arguments \(args)")
+                continue
+            }
+            #expect(error.exitCode == 2)
+        }
+    }
+
     @Test("Parses path-style and query-style rapto:// URLs and blocks config URLs for safety")
     func urlSchemeParsing() throws {
         #expect(RaptoCommandParser.parse(url: try #require(URL(string: "rapto://mode/auto"))) == .success(.setMode(.mode("autoTiling"))))
@@ -186,7 +216,9 @@ struct RaptoCommandTests {
             "rapto://layout?restore=maybe",
             "rapto://layout?restore=false",
             "rapto://float?app=Safari",
-            "rapto://mode/auto?foo=bar"
+            "rapto://mode/auto?foo=bar",
+            "rapto://snapshot",
+            "rapto://snapshot?json=1&display=screen-0"
         ]
 
         for raw in invalidURLs {

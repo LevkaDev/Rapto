@@ -78,7 +78,7 @@ class FloatingWindowService {
     
     private(set) var floatingWindowIDs: Set<CGWindowID> = []
     
-    private var floatingWindowPIDs: [CGWindowID: pid_t] = [:]
+    private(set) var floatingWindowPIDs: [CGWindowID: pid_t] = [:]
     
     private var originalStates: [CGWindowID: FloatingWindowOrigin] = [:]
     
