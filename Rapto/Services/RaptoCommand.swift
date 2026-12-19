@@ -76,6 +76,7 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
     case help
     case version
     case status(json: Bool)
+    case snapshot(displayID: String?)
     case doctor(json: Bool)
     case listWindows(json: Bool)
     case listSlots(json: Bool)
@@ -112,6 +113,7 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
         case .help,
              .version,
              .status,
+             .snapshot,
              .doctor,
              .listWindows,
              .listSlots,
@@ -163,6 +165,7 @@ nonisolated enum RaptoCommandParser {
 
     Inspect:
       status [--json]                   Show active display, desktop, mode, layout, and pause state
+      snapshot [--display <id>] --json  Show layouts, slots, and windows on one or all displays
       doctor [--json]                   Check permissions and conflicting macOS Spaces/tiling settings
       windows [--json]                  List open windows across all desktops
       slots [--json]                    List slots and their windows on the active desktop
@@ -225,6 +228,8 @@ nonisolated enum RaptoCommandParser {
 
         case "status":
             return parseInspectFlag(rest).map { .status(json: $0) }
+        case "snapshot":
+            return parseSnapshot(rest)
         case "doctor":
             return parseInspectFlag(rest).map { .doctor(json: $0) }
         case "windows":
@@ -362,6 +367,28 @@ nonisolated enum RaptoCommandParser {
         if args.isEmpty { return .success(false) }
         if args.count == 1 && args[0] == "--json" { return .success(true) }
         return .failure(RaptoCommandError("Unexpected arguments: \(args.joined(separator: " ")). Supported flag: --json"))
+    }
+
+    private static func parseSnapshot(_ args: [String]) -> Result<RaptoCommand, RaptoCommandError> {
+        let usage = RaptoCommandError("Usage: rapto snapshot [--display <id>] --json")
+        var json = false
+        var displayID: String?
+        var options = args.makeIterator()
+        while let option = options.next() {
+            switch option {
+            case "--json" where !json:
+                json = true
+            case "--display" where displayID == nil:
+                guard let id = options.next(), !id.isEmpty, !id.hasPrefix("-"), !id.contains(where: \.isWhitespace) else {
+                    return .failure(usage)
+                }
+                displayID = id
+            default:
+                return .failure(usage)
+            }
+        }
+        guard json else { return .failure(usage) }
+        return .success(.snapshot(displayID: displayID))
     }
 
     private static func parseMoveToSpace(_ args: [String]) -> Result<RaptoCommand, RaptoCommandError> {

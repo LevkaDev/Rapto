@@ -13,7 +13,7 @@ mkdir "$work/RaptoTests" "$work/tmp"
 
 # Only link reviewed test files. Xcode still runs the complete suite.
 for file in TestDefaults AppBundleLookupTests AutomationWindowTitleTests DragHintTests HiddenDesktopWindowsTests \
-    OnboardingModeCopyTests ProblemReportTests RaptoCommandTests SettingsBackupTests \
+    OnboardingModeCopyTests ProblemReportTests RaptoCommandTests RaptoSnapshotTests SettingsBackupTests \
     SharedSpacesTests SlotTests SpaceSyncAndWorkspaceOpenTests StorageIsolationTests WindowLogPrivacyTests \
     WindowAccessTests WindowAccessCandidateTests SpaceBarAccessTests WindowSwitcherMatcherTests WorkspaceSessionTests; do
     if [[ ! -f "$root/RaptoTests/$file.swift" ]]; then

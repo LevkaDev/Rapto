@@ -329,6 +329,19 @@ struct AutoTilingDesktopReturnTests {
         scene.expectAUnchanged()
     }
 
+    @Test("Fresh Auto Tiling slots carry a desktop for inspection without claiming a saved layout")
+    func snapshotDesktop() async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        scene.service.currentSpaceIDForScreen = { _ in "B" }
+        try await scene.settle()
+        scene.service.redistributeWindows(forScreenID: scene.screenID)
+        let state = scene.layout.state(forScreenID: scene.screenID)
+        #expect(state.isActive)
+        #expect(state.observedSpaceID == "B")
+        #expect(state.spaceID == nil)
+    }
+
     @Test("A second monitor switching desktops does not discard the first monitor's restore")
     func independentDisplay() async throws {
         let scene = try Scene()

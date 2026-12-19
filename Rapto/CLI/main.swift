@@ -14,6 +14,7 @@ Usage: rapto <command> [options]
 
 Inspect:
   status [--json]                   Show active display, desktop, mode, layout, and pause state
+  snapshot [--display <id>] --json  Show layouts, slots, and windows on one or all displays
   doctor [--json]                   Check permissions and conflicting macOS Spaces/tiling settings
   windows [--json]                  List open windows across all desktops
   slots [--json]                    List slots and their windows on the active desktop

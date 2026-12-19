@@ -1237,6 +1237,7 @@ class AppState: ObservableObject {
 
     /// Local Unix socket server used by the bundled `rapto` CLI.
     var controlServer: RaptoControlServer?
+    lazy var snapshotSession = RaptoSnapshotSession()
 
     // MARK: - Initialization
     
