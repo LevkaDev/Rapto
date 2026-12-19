@@ -85,6 +85,37 @@ and increases when a query observes a change across any display, even with a fil
 Changes that reverse between queries can go unseen. On failure, check the nonzero
 exit status and read the JSON error from standard error.
 
+### Change a mode or layout on a specific desktop
+
+Use `sessionID`, `displays[].id` and the same display's `desktopID` from
+`rapto snapshot --json`. Use a layout UUID from `rapto layouts --json`.
+Put all options before the command.
+
+```sh
+rapto --strict --json --if-session "$sessionID" --display "$displayID" --if-desktop "$desktopID" mode manual
+```
+
+Read a new snapshot and confirm the same session, display and desktop are
+still active and the mode is `manualAssignment` before applying the layout.
+
+```sh
+rapto --strict --json --if-session "$sessionID" --display "$displayID" --if-desktop "$desktopID" layout "$layoutID"
+```
+
+Strict actions target the current desktop on the specified display. They stop
+if Rapto has restarted, the desktop has changed or the target is ambiguous.
+They never switch desktops. Choose `manual`, `auto`, `snap` or `off`. In Manual,
+selecting a layout arranges windows. In Drag to Snap, it sets the zones for
+future drags. Auto Tiling and None reject layout changes.
+
+With `--json`, success returns one object on stdout with `schemaVersion` 1 and
+a `status` of `unchanged`, `completed` or `accepted`. An accepted change can
+still be moving windows. Check the result before continuing. Errors return
+one object on stderr with `code` and `message`. The exit code is 0 for success,
+2 for invalid arguments and 1 for other errors. After `timeout` or
+`outcomeUnknown`, read a fresh snapshot before deciding what to do. Never
+retry automatically or drop the guards to talk to an older app.
+
 ## Requirements
 
 - macOS 26 or later, Apple Silicon or Intel.

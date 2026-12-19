@@ -479,6 +479,23 @@ struct RaptoCommandTests {
         #expect(dropResponse.stderr.contains("unknown"))
         #expect(secondaryHits.count == 1)
 
+        let strictPath = "/tmp/rapto-strict-\(UUID().uuidString.prefix(8)).sock"
+        let strictServer = try startRawSocketServer(at: strictPath) { fd in
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            _ = read(fd, &buffer, buffer.count)
+        }
+        defer { strictServer.stop() }
+        let strict = RaptoControlClient.send(
+            arguments: ["--strict", "--json", "--if-session", UUID().uuidString, "--display", "screen-A",
+                        "--if-desktop", "space-37", "mode", "manual"],
+            to: .auto(primary: strictPath, fallback: secondaryPath), readTimeout: 2
+        )
+        #expect(strict.exitCode == 1)
+        #expect(strict.stdout.isEmpty)
+        let error = try JSONDecoder().decode(RaptoJSONError.self, from: Data(strict.stderr.utf8))
+        #expect(error.code == "outcomeUnknown")
+        #expect(secondaryHits.count == 1)
+
         // 3. Primary reads request and stalls past client read timeout -> must NOT retry secondary
         let stallPrimaryPath = "/tmp/rapto-stall-\(UUID().uuidString.prefix(8)).sock"
         let releaseStall = DispatchSemaphore(value: 0)

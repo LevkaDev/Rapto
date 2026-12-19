@@ -50,28 +50,6 @@ nonisolated enum RaptoPauseAction: Sendable, Equatable {
     case toggle
 }
 
-nonisolated enum RaptoModeTarget: Sendable, Equatable {
-    case mode(String) // matches TilingMode.rawValue
-    case cycle
-
-    static func parse(_ token: String) -> RaptoModeTarget? {
-        switch token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "manual", "manualassignment", "manual-assignment":
-            return .mode("manualAssignment")
-        case "auto", "autotiling", "auto-tiling", "auto_tiling":
-            return .mode("autoTiling")
-        case "snap", "dragsnap", "drag-snap", "drag_snap", "drag-to-snap":
-            return .mode("dragSnap")
-        case "off", "none", "disabled":
-            return .mode("none")
-        case "cycle", "next":
-            return .cycle
-        default:
-            return nil
-        }
-    }
-}
-
 nonisolated enum RaptoCommand: Sendable, Equatable {
     case help
     case version
@@ -82,6 +60,7 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
     case listSlots(json: Bool)
     case listLayouts(json: Bool)
     case listWorkspaces(json: Bool)
+    case strict(StrictAction)
     case setMode(RaptoModeTarget)
     case applyLayout(query: String)
     case restoreLayout
@@ -122,7 +101,8 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
              .pause,
              .configExport:
             return true
-        case .setMode,
+        case .strict,
+             .setMode,
              .applyLayout,
              .restoreLayout,
              .openWorkspace,
@@ -172,6 +152,11 @@ nonisolated enum RaptoCommandParser {
       layouts [--json]                  List available layouts and the active layout
       workspaces [--json]               List saved workspaces
 
+    Strict actions (put all options before the command):
+      --strict [--json] --if-session <uuid> --display <id> --if-desktop <id> mode <manual|auto|snap|off>
+      --strict [--json] --if-session <uuid> --display <id> --if-desktop <id> layout <uuid>
+      Use IDs from snapshot --json and layouts --json. Read a new snapshot before the next change.
+
     Control:
       mode <manual|auto|snap|off|cycle> Change the active desktop's tiling mode
       layout <name|id|restore>          Apply a layout by name or UUID, or restore the current layout
@@ -217,6 +202,9 @@ nonisolated enum RaptoCommandParser {
             return .success(.help)
         }
 
+        if RaptoControlRequest(argv: rawArgs).isStrict {
+            return StrictAction.parse(rawArgs).map(RaptoCommand.strict)
+        }
         let command = rawArgs[0].lowercased()
         let rest = Array(rawArgs.dropFirst())
 

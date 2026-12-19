@@ -8,11 +8,12 @@ struct SnapshotTransportTests {
 
     private func runSnapshot(
         _ arguments: [String] = ["snapshot", "--json"],
+        timeout: TimeInterval? = nil,
         handler: @escaping RaptoControlServer.Handler
     ) async throws -> Output {
         let path = "/tmp/rapto-snapshot-\(UUID().uuidString).sock"
         var requests: [[String]] = []
-        let server = RaptoControlServer(socketPath: path) { request in
+        let server = RaptoControlServer(socketPath: path, handlerTimeout: timeout) { request in
             requests.append(request.argv)
             return await handler(request)
         }
@@ -70,6 +71,51 @@ struct SnapshotTransportTests {
             .failure("Unknown command 'snapshot'. Run 'rapto --help' for usage.", exitCode: 2)
         }
         try expectFailure(result, code: "unsupported")
+    }
+
+    @Test("Strict requests reach the server once, including failures from an older app")
+    func strictDelivery() async throws {
+        let session = UUID()
+        let args = ["--strict", "--json", "--if-session", session.uuidString, "--display", "screen-A",
+                    "--if-desktop", "space-37", "mode", "manual"]
+        let result = try await runSnapshot(args) { _ in
+            .failure("Unknown command '--strict'. Run 'rapto --help' for usage.", exitCode: 2)
+        }
+        try expectFailure(result, code: "unsupported")
+        let unsupported = try await runSnapshot(args) { _ in
+            .success(#"{"schemaVersion":2,"status":"completed"}"#)
+        }
+        try expectFailure(unsupported, code: "outcomeUnknown")
+        let success = try await runSnapshot(args) { _ in
+            .success(#"{"schemaVersion":1,"sessionID":"\#(session.uuidString)","displayID":"screen-A","desktopID":"space-37","status":"accepted","mode":"manualAssignment"}"#)
+        }
+        #expect(success.status == 0)
+        #expect(success.stderr.isEmpty)
+        let wrongTarget = try await runSnapshot(args) { _ in
+            .success(#"{"schemaVersion":1,"sessionID":"\#(session.uuidString)","displayID":"screen-B","desktopID":"space-37","status":"completed","mode":"manualAssignment"}"#)
+        }
+        try expectFailure(wrongTarget, code: "outcomeUnknown")
+        let wrongMode = try await runSnapshot(args) { _ in
+            .success(#"{"schemaVersion":1,"sessionID":"\#(session.uuidString)","displayID":"screen-A","desktopID":"space-37","status":"completed","mode":"autoTiling"}"#)
+        }
+        try expectFailure(wrongMode, code: "outcomeUnknown")
+        let broken = try await runSnapshot(args) { _ in .failure("{broken", exitCode: 2) }
+        try expectFailure(broken, code: "outcomeUnknown")
+        let timedOut = try await runSnapshot(args, timeout: 0.1) { _ in
+            try? await Task.sleep(for: .seconds(2))
+            return .failure("Too late")
+        }
+        try expectFailure(timedOut, code: "timeout")
+        let invalid = try await runSnapshot(Array(args.dropLast()) + ["cycle"]) { request in
+            await RaptoCommandExecutor.handleCLI(arguments: request.argv, appState: AppState(startServices: false))
+        }
+        #expect(invalid.status == 2)
+        #expect(invalid.stdout.isEmpty)
+        let error = try JSONDecoder().decode(RaptoJSONError.self, from: invalid.stderr)
+        #expect(error.code == "invalidArguments")
+        let legacy = try await runSnapshot(["layout", "--strict", "--json"]) { _ in .success("Layout applied\n") }
+        #expect(legacy.status == 0)
+        #expect(String(decoding: legacy.stdout, as: UTF8.self) == "Layout applied\n")
     }
 
     @Test("An unknown schema version cannot be used as a valid snapshot")

@@ -12,6 +12,16 @@ import Darwin
 nonisolated struct RaptoControlRequest: Codable, Sendable, Equatable {
     let argv: [String]
 
+    // A legacy layout or workspace name can contain every one of these flags.
+    var isStrict: Bool {
+        guard let first = argv.first, ["--strict", "--json", "--if-session", "--if-desktop", "--display"].contains(first) else {
+            return false
+        }
+        return argv.contains("--strict")
+    }
+
+    var isStrictJSON: Bool { isStrict && argv.contains("--json") }
+
     /// A remote move may need two desktop switches (up to five seconds each)
     /// in addition to waking the app, finding a grab point and verifying the drag.
     var additionalWait: TimeInterval {
@@ -38,15 +48,74 @@ nonisolated struct RaptoControlResponse: Codable, Sendable, Equatable {
     }
 }
 
-/// Only snapshot uses a versioned JSON error on stderr. Older commands keep their text errors.
-nonisolated struct SnapshotError: Codable {
+nonisolated enum RaptoModeTarget: Sendable, Equatable {
+    case mode(String) // matches TilingMode.rawValue
+    case cycle
+
+    static func parse(_ token: String) -> RaptoModeTarget? {
+        switch token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "manual", "manualassignment", "manual-assignment":
+            return .mode("manualAssignment")
+        case "auto", "autotiling", "auto-tiling", "auto_tiling":
+            return .mode("autoTiling")
+        case "snap", "dragsnap", "drag-snap", "drag_snap", "drag-to-snap":
+            return .mode("dragSnap")
+        case "off", "none", "disabled":
+            return .mode("none")
+        case "cycle", "next":
+            return .cycle
+        default:
+            return nil
+        }
+    }
+}
+
+nonisolated struct StrictActionReply: Codable {
+    enum Status: String, Codable { case accepted, unchanged, completed }
+
+    let schemaVersion: Int
+    let sessionID: UUID
+    let displayID: String
+    let desktopID: String
+    let status: Status
+    let mode: String
+    let layoutID: UUID?
+
+    func matches(_ argv: [String]) -> Bool {
+        func value(_ option: String) -> String? {
+            guard let index = argv.firstIndex(of: option), index + 1 < argv.count else { return nil }
+            return argv[index + 1]
+        }
+        guard schemaVersion == 1, sessionID == value("--if-session").flatMap(UUID.init(uuidString:)),
+              displayID == value("--display"), desktopID == value("--if-desktop"),
+              let verb = argv.dropLast().last, let argument = argv.last else { return false }
+        switch verb {
+        case "mode":
+            return layoutID == nil && RaptoModeTarget.parse(argument) == .mode(mode)
+        case "layout":
+            return (mode == "manualAssignment" || mode == "dragSnap") &&
+                layoutID != nil && layoutID == UUID(uuidString: argument)
+        default: return false
+        }
+    }
+}
+
+/// Versioned errors for snapshots and strict actions. Legacy commands keep their text errors.
+nonisolated struct RaptoJSONError: Codable {
     let schemaVersion: Int
     let code: String
     let message: String
     let displayID: String?
+    let sessionID: UUID?
+    let desktopID: String?
+    let layoutID: UUID?
 
-    static func failure(_ code: String, _ message: String, displayID: String? = nil, exitCode: Int32 = 1) -> RaptoControlResponse {
-        let error = Self(schemaVersion: 1, code: code, message: message, displayID: displayID)
+    static func failure(
+        _ code: String, _ message: String, displayID: String? = nil, sessionID: UUID? = nil,
+        desktopID: String? = nil, layoutID: UUID? = nil, exitCode: Int32 = 1
+    ) -> RaptoControlResponse {
+        let error = Self(schemaVersion: 1, code: code, message: message, displayID: displayID,
+                         sessionID: sessionID, desktopID: desktopID, layoutID: layoutID)
         guard let data = try? JSONEncoder().encode(error) else {
             return .failure(#"{"schemaVersion":1,"code":"encodingFailed","message":"Could not encode error."}"#)
         }
@@ -192,24 +261,58 @@ nonisolated enum RaptoControlClient {
         sendTimeout: TimeInterval = defaultSendTimeoutSeconds
     ) -> RaptoControlResponse {
         let snapshot = arguments.first?.lowercased() == "snapshot" && arguments.contains("--json")
+        let strictJSON = RaptoControlRequest(argv: arguments).isStrictJSON
         for path in candidatePaths {
             switch sendRequest(arguments, toSocket: path, readTimeout: readTimeout, sendTimeout: sendTimeout) {
             case .response(let response):
+                if strictJSON { return checkedAction(response, arguments: arguments) }
                 return snapshot ? checkedSnapshot(response) : response
             case .unavailable:
                 continue
             case .sendFailed(let reason):
-                if snapshot { return SnapshotError.failure("outcomeUnknown", "Could not send the snapshot request.") }
+                if strictJSON { return unknownActionResult() }
+                if snapshot { return RaptoJSONError.failure("outcomeUnknown", "Could not send the snapshot request.") }
                 return .failure("Connected to Rapto, but sending the command failed (\(reason)). The command result is unknown.")
             case .responseTimedOut:
-                if snapshot { return SnapshotError.failure("timeout", "Timed out waiting for a snapshot.") }
+                if strictJSON { return RaptoJSONError.failure("timeout", "Timed out. Check the current state before continuing.") }
+                if snapshot { return RaptoJSONError.failure("timeout", "Timed out waiting for a snapshot.") }
                 return .failure("Sent command to Rapto, but timed out waiting for a reply. The command may still have run.")
             case .responseLost(let reason):
-                if snapshot { return SnapshotError.failure("outcomeUnknown", "Did not receive a complete snapshot.") }
+                if strictJSON { return unknownActionResult() }
+                if snapshot { return RaptoJSONError.failure("outcomeUnknown", "Did not receive a complete snapshot.") }
                 return .failure("Sent command to Rapto, but did not receive a valid reply (\(reason)). The command result is unknown.")
             }
         }
-        return snapshot ? SnapshotError.failure("unavailable", "Could not connect to Rapto.") : .failure(notRunningMessage)
+        return snapshot || strictJSON ? RaptoJSONError.failure("unavailable", "Could not connect to Rapto.") : .failure(notRunningMessage)
+    }
+
+    private static func unknownActionResult() -> RaptoControlResponse {
+        RaptoJSONError.failure("outcomeUnknown", "The action may have run. Check the current state before continuing.")
+    }
+
+    private static func checkedAction(_ response: RaptoControlResponse, arguments: [String]) -> RaptoControlResponse {
+        let decoder = JSONDecoder()
+        if response.ok {
+            guard response.exitCode == 0, response.stderr.isEmpty,
+                  let reply = try? decoder.decode(StrictActionReply.self, from: Data(response.stdout.utf8)),
+                  reply.matches(arguments) else { return unknownActionResult() }
+            return response
+        }
+        guard response.stdout.isEmpty else { return unknownActionResult() }
+        if let error = try? decoder.decode(RaptoJSONError.self, from: Data(response.stderr.utf8)) {
+            guard error.schemaVersion == 1, !error.code.isEmpty, !error.message.isEmpty,
+                  response.exitCode == (error.code == "invalidArguments" ? 2 : 1) else { return unknownActionResult() }
+            return response
+        }
+        // Never translate this request into a legacy command, even when the app is older.
+        if response.exitCode == 2, let first = arguments.first,
+           response.stderr.hasPrefix("Unknown command '\(first)'.") {
+            return RaptoJSONError.failure("unsupported", "This version of Rapto does not support strict actions.")
+        }
+        if response.stderr.hasPrefix("Timed out") {
+            return RaptoJSONError.failure("timeout", "Timed out. Check the current state before continuing.")
+        }
+        return unknownActionResult()
     }
 
     private static func checkedSnapshot(_ response: RaptoControlResponse) -> RaptoControlResponse {
@@ -218,20 +321,20 @@ nonisolated enum RaptoControlClient {
             struct Header: Decodable { let schemaVersion: Int }
             guard let header = try? decoder.decode(Header.self, from: Data(response.stdout.utf8)),
                   header.schemaVersion == 1 else {
-                return SnapshotError.failure("unsupported", "Unsupported snapshot format.")
+                return RaptoJSONError.failure("unsupported", "Unsupported snapshot format.")
             }
             return response
         }
-        if let error = try? decoder.decode(SnapshotError.self, from: Data(response.stderr.utf8)),
+        if let error = try? decoder.decode(RaptoJSONError.self, from: Data(response.stderr.utf8)),
            error.schemaVersion == 1 {
             return response
         }
         // Older apps reject the new verb with their plain-text usage error.
         if response.exitCode == 2 {
-            return SnapshotError.failure("unsupported", "This version of Rapto does not support snapshot.")
+            return RaptoJSONError.failure("unsupported", "This version of Rapto does not support snapshot.")
         }
         let code = response.stderr.hasPrefix("Timed out") ? "timeout" : "outcomeUnknown"
-        return SnapshotError.failure(code, "Rapto could not return a snapshot.")
+        return RaptoJSONError.failure(code, "Rapto could not return a snapshot.")
     }
 
     static func sendRequest(

@@ -4,6 +4,7 @@
 
 ### New
 - You can now check how windows are arranged across your displays with a single command in Terminal.
+- You can now choose a display and desktop for mode and layout changes in Terminal. If you switch desktops first, Rapto skips the change.
 
 ### Improvements
 -
