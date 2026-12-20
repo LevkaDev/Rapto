@@ -56,7 +56,7 @@ class ScreenManager {
     
     // MARK: - Gap Settings
     
-    nonisolated struct GapSettings: Equatable, Sendable {
+    nonisolated struct GapSettings: Codable, Equatable, Sendable {
         let windowGap: CGFloat
         let screenEdgeGap: CGFloat
     }
@@ -462,8 +462,11 @@ class ScreenManager {
         // "At the border" is told the way `applyGaps` tells it, so the answer is the same at every resolution.
         func moved(_ value: CGFloat, isMin: Bool, low: CGFloat, length: CGFloat, newLow: CGFloat, newLength: CGFloat) -> CGFloat {
             let sign: CGFloat = isMin ? 1 : -1
-            let share = (value - sign * oldGaps.screenEdgeGap - low) / length
-            let isBorder = isMin ? share < 0.01 : share > 0.99
+            // An inset zone can sit closer to the edge than the screen gap. Removing
+            // that gap would put it outside the display. Allow one point for rounding.
+            let distance = isMin ? value - low : low + length - value
+            let offset = distance - oldGaps.screenEdgeGap
+            let isBorder = offset >= -1 && offset < length * 0.01
             let oldInset = sign * (isBorder ? oldGaps.screenEdgeGap : oldHalfGap)
             let newInset = sign * (isBorder ? newGaps.screenEdgeGap : newHalfGap)
             return newLow + (value - oldInset - low) / length * newLength + newInset

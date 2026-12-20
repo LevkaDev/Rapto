@@ -1257,7 +1257,8 @@ class AppState: ObservableObject {
     /// touching real windows, or mutating the user's preferences.
     init(
         startServices: Bool = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-        customTemplateStorage: CustomTemplateStorage? = nil
+        customTemplateStorage: CustomTemplateStorage? = nil,
+        accessibilityService access: AccessibilityService? = nil
     ) {
         self.startsServices = startServices
         if startServices {
@@ -1284,7 +1285,7 @@ class AppState: ObservableObject {
             self._dragSnapPickerTemplateIDs = Published(initialValue: [])
         }
 
-        self.accessibilityService = AccessibilityService(configureSystemTimeout: startServices)
+        self.accessibilityService = access ?? AccessibilityService(configureSystemTimeout: startServices)
         self.spaceBarController = SpaceBarController()
         self.spaceBarController.hasAccessibilityPermission = false
         self.windowUsageTracker = WindowUsageTracker(spaceBar: spaceBarController)
@@ -1731,7 +1732,7 @@ class AppState: ObservableObject {
                     repositionMoved: !needsResync
                 )
                 if needsResync {
-                    repositionRestoredSlots(forScreenID: screenID)
+                    repositionRestoredSlots(forScreenID: screenID, isGapChange: loaded.gapsChanged)
                     layoutManager.saveLayoutInfo(forSpaceID: screenSpaceID, screenID: screenID)
                 }
                 markVisibleAreaSynced(spaceID: screenSpaceID, screenID: screenID)

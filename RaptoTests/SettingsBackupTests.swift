@@ -108,6 +108,61 @@ struct SettingsBackupTests {
         }
     }
 
+    @Test("Import preserves the previous gaps only for local histories that lack them")
+    func legacyLayoutGaps() throws {
+        try withStore { store, file in
+            let key = "savedLayoutInfo_v4_desktop_display"
+            let manual = "manualLayout_v1_desktop_display"
+            let arrangement = manual + "_" + UUID().uuidString
+            let legacy = Data("""
+            {"templateID":"\(UUID().uuidString)","visibleFrame":[[0,0],[1000,800]],"extra":"kept",
+             "slots":[{"frame":[[0,0],[694,800]]},{"frame":[[706,0],[294,800]]}]}
+            """.utf8)
+            // This desktop last ran with a 4-point gap, before the active one switched to 12.
+            let inactive = Data("""
+            {"templateID":"\(UUID().uuidString)","visibleFrame":[[0,0],[1000,800]],
+             "slots":[{"frame":[[0,0],[498,800]]},{"frame":[[502,0],[498,800]]}]}
+            """.utf8)
+            let damaged = Data("invalid".utf8)
+            store.set(12.0, forKey: "windowGap")
+            store.set(0.0, forKey: "screenEdgeGap")
+            for name in [key, manual, arrangement] { store.set(legacy, forKey: name) }
+            store.set(inactive, forKey: key + "_inactive")
+            store.set(damaged, forKey: manual + "_bad")
+            let initial = try SettingsBackup.export(from: store, templatesFile: file, appVersion: "6.12")
+            #expect(!String(decoding: initial, as: UTF8.self).contains("templateID"))
+            try SettingsBackup.apply(SettingsBackup.read(initial), to: store, templatesFile: file)
+            #expect(store.data(forKey: key) == legacy)
+
+            let imported = try SettingsBackup.read(Data(#"{"app":"Rapto","format":1,"settings":{"windowGap":4,"screenEdgeGap":0}}"#.utf8))
+            // Failing to write the incoming layouts must not annotate history or replace settings.
+            var broken = imported
+            broken.customTemplates = Data("[]".utf8)
+            let directory = file.deletingLastPathComponent().appendingPathComponent("directory")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            #expect(throws: (any Error).self) {
+                try SettingsBackup.apply(broken, to: store, templatesFile: directory)
+            }
+            #expect(store.data(forKey: key) == legacy)
+            #expect(store.double(forKey: "windowGap") == 12)
+
+            try SettingsBackup.apply(imported, to: store, templatesFile: file)
+            let previous = try #require(store.data(forKey: key))
+            for name in [key, manual, arrangement] {
+                let data = try #require(store.data(forKey: name))
+                let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                #expect(object["extra"] as? String == "kept")
+                #expect(object["gaps"] as? [String: Double] == ["windowGap": 12, "screenEdgeGap": 0])
+            }
+            #expect(store.data(forKey: manual + "_bad") == damaged)
+            #expect(store.data(forKey: key + "_inactive") == inactive)
+            try SettingsBackup.apply(SettingsBackup.read(initial), to: store, templatesFile: file)
+            #expect(store.data(forKey: key) == previous)
+            let exported = try SettingsBackup.export(from: store, templatesFile: file, appVersion: "6.12")
+            #expect(!String(decoding: exported, as: UTF8.self).contains("gaps"))
+        }
+    }
+
     @Test("Only listed settings travel, and only they are replaced")
     func unlistedKeysStay() throws {
         try withStore { source, templates in

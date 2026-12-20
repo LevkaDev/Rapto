@@ -54,6 +54,8 @@ struct SavedLayoutInfo: Codable {
     /// Visible area of the screen (CG coordinates) the frames were saved for
     var visibleFrame: CGRect?
     var bootTime: Int?
+    /// An import can replace the preferences while these frames still include the old insets.
+    var gaps: ScreenManager.GapSettings?
     
     struct SavedSlotInfo: Codable {
         let slotID: UUID
@@ -107,6 +109,11 @@ struct ManualLayoutSnapshot: Codable {
     var slots: [SlotSnapshot]
     /// Visible area of the screen (CG coordinates) the frames were saved for
     var visibleFrame: CGRect?
+    var gaps: ScreenManager.GapSettings?
+
+    // Only the current restore needs precise gap placement. Never persist that decision.
+    var gapsChanged = false
+    private enum CodingKeys: String, CodingKey { case templateID, slots, visibleFrame, gaps }
 
     struct SlotSnapshot: Codable {
         let index: Int
@@ -121,6 +128,9 @@ struct ManualLayoutSnapshot: Codable {
 
 struct LayoutState {
     var template: GridTemplate?
+
+    /// Preferences can change while a desktop is waiting to resume. Save the insets its slots actually use.
+    var frameGaps: ScreenManager.GapSettings?
     
     /// Array of slots in fill order (index matches fillOrder)
     var slots: [Slot] = []
@@ -436,6 +446,7 @@ class WindowLayoutManager: ObservableObject {
         
         var newState = LayoutState()
         newState.template = template
+        newState.frameGaps = screenManager.currentGaps
         newState.slots = newSlots
         newState.spaceID = spaceID
         
@@ -459,10 +470,19 @@ class WindowLayoutManager: ObservableObject {
         template: GridTemplate, slots: [Slot], forScreenID screenID: String,
         spaceID: String? = nil, observedSpaceID: String? = nil
     ) {
+        installSlots(slots, template: template, screenID: screenID, spaceID: spaceID,
+                     observedSpaceID: observedSpaceID, gaps: screenManager.currentGaps)
+    }
+
+    private func installSlots(
+        _ slots: [Slot], template: GridTemplate, screenID: String, spaceID: String?,
+        observedSpaceID: String?, gaps: ScreenManager.GapSettings?
+    ) {
         setMode(.applyingLayout)
         
         var newState = LayoutState()
         newState.template = template
+        newState.frameGaps = gaps
         newState.slots = slots
         newState.spaceID = spaceID
         newState.observedSpaceID = observedSpaceID
@@ -1237,13 +1257,35 @@ class WindowLayoutManager: ObservableObject {
         recalculateFrames(forScreenIDs: screensWithActiveLayouts)
     }
     
-    /// Moves a screen's slot frames to where they belong after its visible area changed.
+    /// Keep a resized divider in place when only the insets around it change.
+    func rescaleFrames(forScreenIDs screenIDs: [String], fromGaps previousGaps: ScreenManager.GapSettings) {
+        for screenID in screenIDs {
+            guard let screen = screenManager.screen(for: screenID) else { continue }
+            let visible = screenManager.visibleCGFrame(for: screen)
+            guard let state = screenStates[screenID] else { continue }
+            // A legacy desktop may have used different gaps. Subtracting the wrong
+            // insets can overlap its windows. Only a deliberate edit resets such slots.
+            if let source = state.frameGaps ?? verifiedGaps(previousGaps, for: state.slots, in: visible) {
+                rescaleFrames(forScreenID: screenID, from: visible, to: visible, fromGaps: source)
+            } else {
+                recalculateFrames(forScreenID: screenID)
+            }
+        }
+        framesRecalculated.send()
+    }
+
     /// Unlike `recalculateFrames`, slots the user resized keep their share of the screen.
-    func rescaleFrames(forScreenID screenID: String, from old: CGRect, to new: CGRect) {
+    func rescaleFrames(
+        forScreenID screenID: String, from old: CGRect, to new: CGRect,
+        fromGaps previousGaps: ScreenManager.GapSettings? = nil
+    ) {
         guard var screenState = screenStates[screenID], screenState.template != nil else { return }
         for index in screenState.slots.indices {
-            screenState.slots[index].frame = screenManager.rescale(screenState.slots[index].frame, from: old, to: new)
+            screenState.slots[index].frame = screenManager.rescale(
+                screenState.slots[index].frame, from: old, to: new, fromGaps: previousGaps
+            )
         }
+        screenState.frameGaps = screenManager.currentGaps
         screenStates[screenID] = screenState
         if screenID == activeScreenID {
             state = screenState
@@ -1276,6 +1318,7 @@ class WindowLayoutManager: ObservableObject {
             screenState.slots[index].frame = cgFrame
         }
         
+        screenState.frameGaps = screenManager.currentGaps
         screenStates[screenID] = screenState
         
         if screenID == activeScreenID {
@@ -1423,7 +1466,8 @@ class WindowLayoutManager: ObservableObject {
     
     // MARK: - Persistence
     
-    private static let savedLayoutKeyPrefix = "savedLayoutInfo_v4_"  // Per-Space-Screen key prefix
+    nonisolated private static let savedLayoutKeyPrefix = "savedLayoutInfo_v4_"
+    nonisolated private static let manualLayoutKeyPrefix = "manualLayout_v1_"
     private static let legacyV3KeyPrefix = "savedLayoutInfo_v3_"     // Legacy per-Space key
 
     /// Only an import overrides local history. A desktop that is hidden or empty
@@ -1505,7 +1549,8 @@ class WindowLayoutManager: ObservableObject {
             templateID: template.id,
             slots: savedSlots,
             visibleFrame: visibleFrame(forScreenID: screenID),
-            bootTime: WindowInfo.currentBootTime
+            bootTime: WindowInfo.currentBootTime,
+            gaps: layoutState.frameGaps
         )
         
         do {
@@ -1519,9 +1564,7 @@ class WindowLayoutManager: ObservableObject {
         }
     }
     
-    // MARK: - Saved Frames and Screen Size
-    // Saved slot frames are in points of the visible area they were saved for.
-    // When the screen's resolution has changed since, they are moved to the same place on the current one.
+    // MARK: - Saved Frames, Screen Size and Gaps
 
     private func visibleFrame(forScreenID screenID: String) -> CGRect? {
         screenManager.screen(for: screenID).map(screenManager.visibleCGFrame(for:))
@@ -1531,12 +1574,14 @@ class WindowLayoutManager: ObservableObject {
         _ info: SavedLayoutInfo,
         toScreenID screenID: String,
         fromGaps: ScreenManager.GapSettings? = nil
-    ) -> SavedLayoutInfo {
-        guard let new = visibleFrame(forScreenID: screenID) else { return info }
+    ) -> LoadedSavedLayout {
+        let unchanged = LoadedSavedLayout(info: info, wasRescaled: false)
+        guard let new = visibleFrame(forScreenID: screenID) else { return unchanged }
         let old = info.visibleFrame ?? new
-        let oldGaps = fromGaps ?? screenManager.currentGaps
         let newGaps = screenManager.currentGaps
-        guard old != new || oldGaps != newGaps else { return info }
+        // A deferred change can predate the most recent save. Older records have no gap metadata.
+        let oldGaps = info.gaps ?? fromGaps ?? newGaps
+        guard old != new || oldGaps != newGaps else { return unchanged }
         var info = info
         for index in info.slots.indices {
             info.slots[index].frame = info.slots[index].frame.map {
@@ -1544,24 +1589,83 @@ class WindowLayoutManager: ObservableObject {
             }
         }
         info.visibleFrame = new
-        return info
+        if info.gaps != nil || fromGaps != nil { info.gaps = newGaps }
+        return LoadedSavedLayout(info: info, wasRescaled: true, gapsChanged: oldGaps != newGaps)
     }
 
     private func fitted(_ snapshot: ManualLayoutSnapshot, toScreenID screenID: String) -> ManualLayoutSnapshot {
-        guard let old = snapshot.visibleFrame, let new = visibleFrame(forScreenID: screenID), old != new else { return snapshot }
+        guard let new = visibleFrame(forScreenID: screenID) else { return snapshot }
+        let old = snapshot.visibleFrame ?? new
+        let newGaps = screenManager.currentGaps
+        let oldGaps = snapshot.gaps ?? newGaps
+        guard old != new || oldGaps != newGaps else { return snapshot }
         var snapshot = snapshot
         for index in snapshot.slots.indices {
-            snapshot.slots[index].frame = screenManager.rescale(snapshot.slots[index].frame, from: old, to: new)
+            snapshot.slots[index].frame = screenManager.rescale(
+                snapshot.slots[index].frame, from: old, to: new, fromGaps: oldGaps, toGaps: newGaps
+            )
         }
         snapshot.visibleFrame = new
+        snapshot.gapsChanged = oldGaps != newGaps
+        if snapshot.gaps != nil { snapshot.gaps = newGaps }
         return snapshot
+    }
+
+    /// An inactive desktop can predate the last gap change. Only trust the old preferences
+    /// when putting back half the gap on each side tiles the visible area without overlaps.
+    nonisolated private struct SlotGeometry: Decodable {
+        struct Frame: Decodable { let frame: CGRect }
+        let visibleFrame: CGRect
+        let slots: [Frame]
+
+        func matches(_ gaps: ScreenManager.GapSettings) -> Bool {
+            let half = gaps.windowGap / 2
+            let inset = gaps.screenEdgeGap - half
+            let bounds = visibleFrame.insetBy(dx: inset, dy: inset)
+            guard !slots.isEmpty, !bounds.isEmpty else { return false }
+            var tiles: [CGRect] = []
+            var area: CGFloat = 0
+            for slot in slots {
+                let tile = slot.frame.insetBy(dx: -half, dy: -half)
+                // Allow subpixel rounding at shared edges.
+                let interior = tile.insetBy(dx: 0.001, dy: 0.001)
+                guard !slot.frame.isEmpty, bounds.contains(interior),
+                      !tiles.contains(where: { $0.intersects(interior) }) else { return false }
+                tiles.append(tile)
+                area += tile.width * tile.height
+            }
+            return abs(area - bounds.width * bounds.height) < 0.01
+        }
+    }
+
+    private func verifiedGaps(
+        _ gaps: ScreenManager.GapSettings, for slots: [Slot], in visible: CGRect
+    ) -> ScreenManager.GapSettings? {
+        let geometry = SlotGeometry(visibleFrame: visible, slots: slots.map { .init(frame: $0.frame) })
+        return geometry.matches(gaps) ? gaps : nil
+    }
+
+    /// Preserve unknown fields and leave each newer desktop's own gaps intact.
+    nonisolated static func stampMissingGaps(_ gaps: ScreenManager.GapSettings, in defaults: UserDefaults) {
+        for (key, value) in defaults.dictionaryRepresentation()
+        where key.hasPrefix(savedLayoutKeyPrefix) || key.hasPrefix(manualLayoutKeyPrefix) {
+            guard let data = value as? Data,
+                  var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["gaps"] == nil, object["templateID"] is String,
+                  let geometry = try? JSONDecoder().decode(SlotGeometry.self, from: data),
+                  geometry.matches(gaps) else { continue }
+            object["gaps"] = ["windowGap": gaps.windowGap, "screenEdgeGap": gaps.screenEdgeGap]
+            if let stamped = try? JSONSerialization.data(withJSONObject: object) {
+                defaults.set(stamped, forKey: key)
+            }
+        }
     }
 
     /// Layouts saved before the visible area was kept with them are taken to be for the current one.
     func stampSavedFramesWithVisibleArea() {
         let defaults = storageDefaults
         let keys = defaults.dictionaryRepresentation().keys.filter {
-            $0.hasPrefix(Self.savedLayoutKeyPrefix) || $0.hasPrefix("manualLayout_v1_")
+            $0.hasPrefix(Self.savedLayoutKeyPrefix) || $0.hasPrefix(Self.manualLayoutKeyPrefix)
         }
         for screen in screenManager.allScreens() {
             let screenID = screenManager.identifier(for: screen)
@@ -1584,7 +1688,7 @@ class WindowLayoutManager: ObservableObject {
 
     /// Without `templateID`: the layout kept for coming back to Manual. With it: how that template was arranged.
     private static func manualLayoutKey(forSpaceID spaceID: String, screenID: String, templateID: UUID? = nil) -> String {
-        let key = "manualLayout_v1_\(spaceID)_\(screenID)"
+        let key = "\(manualLayoutKeyPrefix)\(spaceID)_\(screenID)"
         return templateID.map { "\(key)_\($0.uuidString)" } ?? key
     }
 
@@ -1629,7 +1733,8 @@ class WindowLayoutManager: ObservableObject {
                     bundleIDs: slot.windows.compactMap(\.bundleIdentifier)
                 )
             },
-            visibleFrame: visibleFrame(forScreenID: screenID)
+            visibleFrame: visibleFrame(forScreenID: screenID),
+            gaps: layoutState.frameGaps
         )
     }
 
@@ -1643,7 +1748,8 @@ class WindowLayoutManager: ObservableObject {
                 let bundleIDs = slot.groupBundleIDs ?? slot.bundleIdentifier.map { [$0] } ?? []
                 return ManualLayoutSnapshot.SlotSnapshot(index: slot.index, frame: frame, windowIDs: [], bundleIDs: bundleIDs)
             },
-            visibleFrame: savedInfo.visibleFrame
+            visibleFrame: savedInfo.visibleFrame,
+            gaps: savedInfo.gaps
         )
         storeManualLayout(snapshot, forSpaceID: spaceID, screenID: screenID)
     }
@@ -1730,15 +1836,19 @@ class WindowLayoutManager: ObservableObject {
                 originalOwnerName: windows.first?.ownerName
             )
         }
-        setLayoutWithSlots(template: template, slots: slots, forScreenID: screenID, spaceID: spaceID)
+        let gaps = snapshot.gaps ?? verifiedGaps(
+            screenManager.currentGaps, for: slots, in: screenManager.visibleCGFrame(for: screen)
+        )
+        installSlots(slots, template: template, screenID: screenID, spaceID: spaceID, observedSpaceID: nil, gaps: gaps)
         debugLog("WindowLayoutManager", "Brought back the Manual layout for screen '\(screenID)': \(claimed.count) windows in \(slots.filter { !$0.isEmpty }.count) slots")
         return true
     }
     
     struct LoadedSavedLayout {
         let info: SavedLayoutInfo
-        /// True when the layout was saved for a different screen visible area and its slot frames were rescaled.
+        /// A change in the visible area or gaps requires moving the windows to their adjusted slots.
         let wasRescaled: Bool
+        var gapsChanged = false
     }
 
     func loadSavedLayout(
@@ -1747,7 +1857,6 @@ class WindowLayoutManager: ObservableObject {
         fromGaps: ScreenManager.GapSettings? = nil
     ) -> LoadedSavedLayout? {
         let key = Self.storageKey(forSpaceID: spaceID, screenID: screenID)
-        let currentVisible = visibleFrame(forScreenID: screenID)
         let imported = importedManualTemplateID(forSpaceID: spaceID, screenID: screenID)
 
         if let data = storageDefaults.data(forKey: key) {
@@ -1755,14 +1864,9 @@ class WindowLayoutManager: ObservableObject {
                 var savedInfo = try JSONDecoder().decode(SavedLayoutInfo.self, from: data)
                 savedInfo.templateID = PredefinedTemplates.canonicalID(for: savedInfo.templateID)
                 if let imported, imported != savedInfo.templateID { return nil }
-                let visibleChanged = savedInfo.visibleFrame != nil && currentVisible != nil && savedInfo.visibleFrame != currentVisible
-                let gapsChanged = fromGaps != nil && fromGaps != screenManager.currentGaps
-                let wasRescaled = visibleChanged || gapsChanged
-                logger.info("Loaded layout for space \(spaceID), screen \(screenID): templateID=\(savedInfo.templateID), rescaled=\(wasRescaled)")
-                return LoadedSavedLayout(
-                    info: fitted(savedInfo, toScreenID: screenID, fromGaps: fromGaps),
-                    wasRescaled: wasRescaled
-                )
+                let loaded = fitted(savedInfo, toScreenID: screenID, fromGaps: fromGaps)
+                logger.info("Loaded layout for space \(spaceID), screen \(screenID): templateID=\(savedInfo.templateID), rescaled=\(loaded.wasRescaled)")
+                return loaded
             } catch {
                 logger.error("Failed to load saved layout info: \(error.localizedDescription)")
             }
@@ -1817,7 +1921,15 @@ class WindowLayoutManager: ObservableObject {
         var slotInfos: [SlotInfo] = []
         
         let screenArea = screenFrame.width * screenFrame.height
-        
+        // At a 75/25 split, insets can make the larger half more than 1.5 times
+        // its default size. Trust the split only if all the frames still fit together.
+        let visible = screenManager.visibleCGFrame(for: screen)
+        let savedFrames = savedInfo.slots.compactMap(\.frame)
+        let completeLayout = savedFrames.count == sortedZones.count && savedInfo.slots.count == sortedZones.count
+            && Set(savedInfo.slots.map(\.index)) == Set(sortedZones.indices)
+            && SlotGeometry(visibleFrame: visible, slots: savedFrames.map { .init(frame: $0) })
+                .matches(screenManager.currentGaps)
+
         for (index, zone) in sortedZones.enumerated() {
             let savedSlot = savedInfo.slots.first { $0.slotID == zone.id || $0.index == index }
             
@@ -1837,9 +1949,9 @@ class WindowLayoutManager: ObservableObject {
                 let templateArea = defaultFrame.width * defaultFrame.height
                 let sizeRatio = templateArea > 0 ? savedArea / templateArea : 1.0
                 
-                if screenCoverage > 0.85 {
+                if !completeLayout && screenCoverage > 0.85 {
                     logger.warning("Ignoring corrupted saved frame for slot \(index) - covers \(Int(screenCoverage * 100))% of screen")
-                } else if sizeRatio > 1.5 {
+                } else if !completeLayout && sizeRatio > 1.5 {
                     logger.warning("Ignoring corrupted saved frame for slot \(index) - \(Int(sizeRatio * 100))% of template size")
                 } else {
                     cgFrame = savedFrame
@@ -2051,6 +2163,7 @@ class WindowLayoutManager: ObservableObject {
         
         var newState = LayoutState()
         newState.template = template
+        newState.frameGaps = savedInfo.gaps ?? (completeLayout ? screenManager.currentGaps : nil)
         newState.slots = newSlots
         newState.spaceID = spaceID
         

@@ -134,7 +134,10 @@ class SnapBackService: ObservableObject {
     }
     
     /// Reapply the current layout (e.g., when gap settings change) for the requested screens only.
-    func reapplyLayout(forScreenIDs targetScreenIDs: Set<String>? = nil, excludingScreenIDs: Set<String> = []) {
+    func reapplyLayout(
+        forScreenIDs targetScreenIDs: Set<String>? = nil, excludingScreenIDs: Set<String> = [],
+        fromGaps previousGaps: ScreenManager.GapSettings? = nil
+    ) {
         guard let layoutManager = layoutManager else {
             logger.debug("No layoutManager")
             return
@@ -153,7 +156,11 @@ class SnapBackService: ObservableObject {
         
         logger.info("Reapplying layouts for \(activeScreenIDs.count) screens")
         
-        layoutManager.recalculateFrames(forScreenIDs: activeScreenIDs)
+        if let previousGaps {
+            layoutManager.rescaleFrames(forScreenIDs: activeScreenIDs, fromGaps: previousGaps)
+        } else {
+            layoutManager.recalculateFrames(forScreenIDs: activeScreenIDs)
+        }
 
         let currentWindows = enumerateWindowsProvider?() ?? windowManager.enumerateWindows()
 

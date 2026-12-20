@@ -3509,5 +3509,30 @@ struct PauseEnforcementTests {
         let final7030Slots = appState7030.layoutManager.state(forScreenID: screenID).slots
         #expect(abs(final7030Slots[0].frame.width - left70.width) < 0.5, "Custom 70/30 left slot width must stay preserved")
         #expect(abs(final7030Slots[1].frame.width - right30.width) < 0.5, "Custom 70/30 right slot width must stay preserved")
+
+        // Staying on A also restores its saved frames. A second screen-wide reapply would reset the divider.
+        appState7030.isPaused = true
+        appState7030.setWindowGap(newGaps.windowGap)
+        appState7030.isPaused = false
+        let adjusted = appState7030.layoutManager.state(forScreenID: screenID).slots
+        guard adjusted.count == 2 else { Issue.record("Expected two slots after resume"); return }
+        #expect(abs(adjusted[0].frame.maxX - split70X + newGaps.windowGap / 2) < 0.5)
+        #expect(abs(adjusted[1].frame.minX - split70X - newGaps.windowGap / 2) < 0.5)
+        #expect(roundTripReapplyCalls == 0)
+
+        // This time we paused on B. Returning to A must use A's own saved gaps.
+        appState7030.layoutManager.saveLayoutInfo(forSpaceID: space7030, screenID: screenID)
+        appState7030.layoutManager.clearLayout(forScreenID: screenID)
+        space7030Current = spaceNoneB
+        _ = appState7030.spaceManager.syncSpacesResult()
+        appState7030.isPaused = true
+        appState7030.setWindowGap(4)
+        space7030Current = space7030
+        appState7030.isPaused = false
+        let returned = appState7030.layoutManager.state(forScreenID: screenID).slots
+        guard returned.count == 2 else { Issue.record("Expected two slots on return"); return }
+        #expect(abs(returned[0].frame.maxX - split70X + 2) < 0.5)
+        #expect(abs(returned[1].frame.minX - split70X - 2) < 0.5)
+        #expect(roundTripReapplyCalls == 0)
     }
 }

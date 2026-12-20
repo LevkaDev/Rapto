@@ -898,7 +898,7 @@ extension AppState {
         if !plan.manualScreens.isEmpty, let snapBackService = snapBackService {
             if snapBackService.hasActiveLayout {
                 logger.info("Reapplying manual layout with new gaps (snapBack=\(self.snapBackEnabled))")
-                snapBackService.reapplyLayout(forScreenIDs: Set(plan.manualScreens))
+                snapBackService.reapplyLayout(forScreenIDs: Set(plan.manualScreens), fromGaps: previousGaps)
                 if startsServices {
                     for screenID in plan.manualScreens {
                         if layoutManager.state(forScreenID: screenID).isActive,
