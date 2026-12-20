@@ -1595,6 +1595,7 @@ class AutoTilingService: ObservableObject {
         let newSlotAssignments = assignSlotsByPosition(
             placed: placed,
             newWindows: [],
+            previousSlotCount: currentState.slots.count,
             slotFrames: defaultSlotFrames(for: sortedZones, on: screen)
         )
         
@@ -1965,6 +1966,7 @@ class AutoTilingService: ObservableObject {
                 slotWindowAssignments = assignSlotsByPosition(
                     placed: placed,
                     newWindows: newWindows,
+                    previousSlotCount: liveSlots.count,
                     slotFrames: layoutFrames,
                     newestTakesLargest: previousTemplate?.id != template.id
                 )
@@ -2225,14 +2227,18 @@ class AutoTilingService: ObservableObject {
     private func assignSlotsByPosition(
         placed: [(frame: CGRect, windows: [WindowInfo])],
         newWindows: [WindowInfo],
+        previousSlotCount: Int,
         slotFrames: [CGRect],
         newestTakesLargest: Bool = false
     ) -> [[WindowInfo]] {
         var assignments: [[WindowInfo]] = Array(repeating: [], count: slotFrames.count)
         guard !slotFrames.isEmpty else { return assignments }
 
-        // With fewer windows than slots a template fills only its first slots (Center Focus puts one window in the center)
-        let usableSlots = max(1, min(slotFrames.count, placed.count + newWindows.count))
+        // Only a growing layout can draw from groups. An empty slot in the same layout may be intentional.
+        let expanding = slotFrames.count > previousSlotCount
+        let available = expanding ? placed.reduce(0) { $0 + $1.windows.count } : placed.count
+        // With fewer windows than slots, fill in layout order (Center Focus puts one window in the center).
+        let usableSlots = max(1, min(slotFrames.count, available + newWindows.count))
         let usableFrames = Array(slotFrames.prefix(usableSlots))
 
         var used = Array(repeating: false, count: usableFrames.count)
@@ -2301,6 +2307,15 @@ class AutoTilingService: ObservableObject {
                 }
             }
             assignments[sameApp ?? usableSlots - 1].append(window)
+        }
+
+        // New and returning windows get first choice. Moving the last member keeps each group's primary and order.
+        if expanding {
+            for slot in 0..<usableSlots where assignments[slot].isEmpty {
+                guard let group = assignments.firstIndex(where: { $0.count > 1 }) else { break }
+                let window = assignments[group].removeLast()
+                assignments[slot] = [window]
+            }
         }
 
         return assignments

@@ -82,6 +82,60 @@ struct AutoTilingDockOrderTests {
         }
     }
 
+    @Test("Raising the limit fills the new slot without promoting a grouped window to the large slot",
+          arguments: [true, false])
+    func expandGroup(sameApp: Bool) throws {
+        let scene = try Scene([[1], [2, 3, 4]], sameApp: sameApp)
+        defer { scene.service.stop() }
+        scene.service.allTemplates.append(PredefinedTemplates.onePlusTwoLeft)
+        scene.service.preferences.templateFor3Windows = PredefinedTemplates.onePlusTwoLeft.id
+        scene.service.preferences.maxWindows = 3
+        scene.refresh(minimized: [])
+        #expect(scene.ids.first == [1])
+        #expect(scene.ids.contains([2, 3]))
+        #expect(scene.ids.contains([4]))
+        let expanded = scene.ids
+        scene.refresh(minimized: [])
+        #expect(scene.ids == expanded)
+    }
+
+    @Test("A removal during expansion fills multiple new slots without bringing back the closed window")
+    func expandOnRemoval() throws {
+        let scene = try Scene([[1], [2, 3, 4, 5, 6]])
+        defer { scene.service.stop() }
+        scene.service.allTemplates.append(PredefinedTemplates.quarters)
+        scene.service.preferences.templateFor4Windows = PredefinedTemplates.quarters.id
+        scene.service.preferences.maxWindows = 4
+        scene.windows.visible.removeAll { $0.windowID == 6 }
+        scene.service.syncLayoutAfterWindowRemovalForScreen(screenID: scene.screenID, visibleWindowIDs: [1, 2, 3, 4, 5])
+        #expect(scene.ids.count == 4)
+        #expect(scene.ids.contains([2, 3]))
+        #expect(scene.ids.flatMap { $0 }.sorted() == [1, 2, 3, 4, 5])
+        #expect(scene.ids.allSatisfy { !$0.isEmpty })
+    }
+
+    @Test("A returning window fills the new slot before another group splits")
+    func expandOnRestore() throws {
+        let scene = try Scene([[1], [2, 3, 4]])
+        defer { scene.service.stop() }
+        scene.refresh(minimized: [3])
+        scene.service.allTemplates.append(PredefinedTemplates.onePlusTwoLeft)
+        scene.service.preferences.templateFor3Windows = PredefinedTemplates.onePlusTwoLeft.id
+        scene.service.preferences.maxWindows = 3
+        scene.refresh(minimized: [])
+        #expect(scene.ids.contains([2, 4]))
+        #expect(scene.ids.contains([3]))
+        #expect(scene.ids.contains([1]))
+    }
+
+    @Test("An unchanged layout keeps a deliberately empty slot next to a group")
+    func keepGroup() throws {
+        let scene = try Scene([[1, 2, 3], []])
+        defer { scene.service.stop() }
+        scene.refresh(minimized: [])
+        #expect(scene.ids == [[1, 2, 3], []])
+    }
+
     @Test("Restoring B preserves A → B → C in both directions", arguments: [true, false], [true, false])
     func middleMember(sameApp: Bool, removalOnly: Bool) throws {
         let scene = try Scene(sameApp: sameApp)
