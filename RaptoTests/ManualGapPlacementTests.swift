@@ -108,12 +108,73 @@ struct ManualGapPlacementTests {
     private final class Capture: AccessibilityService {
         var batches: [[BatchFrameTarget]] = []
 
+        override func batchGetAXWindows(for windows: [WindowInfo]) -> [CGWindowID: AXUIElement] { [:] }
+
         override func batchSetWindowFrames(
             _ targets: [BatchFrameTarget], onWillMove: (() -> Void)? = nil
         ) -> [CGWindowID: Bool] {
             batches.append(targets)
             return [:]
         }
+    }
+
+    @Test("Restoring a two-point gap change repositions a group once using precise edges")
+    func restoredGapPlacement() throws {
+        for returningFromAnotherMode in [false, true] {
+            let ax = Capture(configureSystemTimeout: false, allowsWindowControl: false)
+            let app = AppState(startServices: false, accessibilityService: ax)
+            let screen = app.screenManager.activeScreen()
+            let id = app.screenManager.identifier(for: screen)
+            let space = app.spaceID(for: screen)
+            let layout = try #require(app.layoutManager)
+            let template = PredefinedTemplates.halvesVertical
+            app.windowGap = 4
+            let area = app.screenManager.visibleCGFrame(for: screen)
+            let frame = CGRect(x: area.midX + 2, y: area.minY + 4, width: area.width / 2 - 6, height: area.height - 8)
+            let group = [CGWindowID(91011), 91012].map {
+                WindowInfo(windowID: $0, ownerPID: 91000, title: "", ownerName: "Example", frame: frame)
+            }
+            app.activeWindowsProvider = { group }
+            layout.existingWindowIDs = { Set(group.map(\.windowID)) }
+            layout.setLayoutWithSlots(template: template, slots: [
+                Slot(id: template.zones[0].id, index: 0, frame: frame.offsetBy(dx: -area.width / 2 + 2, dy: 0)),
+                Slot(id: template.zones[1].id, index: 1, frame: frame, windows: group)
+            ], forScreenID: id, spaceID: space)
+            if returningFromAnotherMode {
+                layout.saveManualLayout(forSpaceID: space, screenID: id)
+            } else {
+                layout.saveLayoutInfo(forSpaceID: space, screenID: id)
+            }
+            layout.clearLayout(forScreenID: id)
+            app.windowGap = 6
+            app.handleModeChange(to: .manualAssignment, for: screen, inheritAutoTilingLayout: false)
+            try #require(ax.batches.count == 1)
+            let requests = ax.batches[0]
+            #expect(requests.map(\.window.windowID) == [91012, 91011])
+            #expect(requests.allSatisfy { $0.isGapChange && abs($0.frame.minX - area.midX - 3) < 0.01 })
+            let latest = try #require(layout.loadSavedLayout(forSpaceID: space, screenID: id))
+            #expect(!latest.wasRescaled && !latest.gapsChanged)
+        }
+    }
+
+    @Test("An app's minimum width does not become the saved width of its slot")
+    func clampedWindowDoesNotMoveDivider() {
+        let app = AppState(startServices: false)
+        let id = app.screenManager.identifier(for: app.screenManager.activeScreen())
+        let item = request(inset)
+        var clamped = inset
+        clamped.size.width += 6
+        #expect(app.accessibilityService.batchFrameMatches(clamped, target: item, initial: start, previous: clamped))
+        let template = PredefinedTemplates.halvesVertical
+        app.layoutManager.setLayoutWithSlots(template: template, slots: [
+            Slot(id: template.zones[1].id, index: 0, frame: inset, windows: [item.window])
+        ], forScreenID: id)
+        let actual = WindowInfo(windowID: item.window.windowID, ownerPID: item.window.ownerPID,
+                                title: "", ownerName: "Test", frame: clamped)
+        app.updateSlotFramesFromWindows(forScreenID: id, currentWindows: [actual],
+                                        screenFrame: CGRect(x: 0, y: 0, width: 3840, height: 1620),
+                                        isShownAtRealFrame: { _ in true })
+        #expect(app.layoutManager.state(forScreenID: id).slots.first?.frame == inset)
     }
 
     @Test

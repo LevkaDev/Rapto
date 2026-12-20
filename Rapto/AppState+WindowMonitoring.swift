@@ -1755,10 +1755,10 @@ extension AppState {
             
             // A saved layout keeps the slot sizes the user set; building a fresh one from the template would overwrite them
             if screenConfig.mode == .manualAssignment,
-               let savedInfo = layoutManager.loadSavedLayoutInfo(forSpaceID: targetSpaceID, screenID: targetScreenID),
-               let savedTemplate = allTemplates.first(where: { $0.id == savedInfo.templateID }),
+               let loaded = layoutManager.loadSavedLayout(forSpaceID: targetSpaceID, screenID: targetScreenID),
+               let savedTemplate = allTemplates.first(where: { $0.id == loaded.info.templateID }),
                layoutManager.restoreLayout(
-                   from: savedInfo,
+                   from: loaded.info,
                    template: savedTemplate,
                    currentWindows: excludingFloatingWindows(filterWindowsOnScreen(windowManager.enumerateWindows(), screen: targetScreen)),
                    forScreenID: targetScreenID,
@@ -1771,11 +1771,16 @@ extension AppState {
                 }
                 setupSwapHotkeys()
                 groupIndicatorManager?.updateIndicators()
+                if loaded.gapsChanged {
+                    repositionRestoredSlots(forScreenID: targetScreenID, isGapChange: true)
+                }
                 // Restore matches a window that overlaps its saved slot but doesn't move it; a new window has to be fitted
                 if let slotIndex = layoutState.slots.firstIndex(where: { slot in
                     slot.windows.contains { $0.windowID == newWindow.windowID }
                 }) {
-                    positionWindowInZone(newWindow, zoneIndex: slotIndex, forScreenID: targetScreenID)
+                    if !loaded.gapsChanged {
+                        positionWindowInZone(newWindow, zoneIndex: slotIndex, forScreenID: targetScreenID)
+                    }
                     setupAXObserver(for: newWindow.ownerPID)
                     layoutManager.saveLayoutInfo(forSpaceID: targetSpaceID, screenID: targetScreenID)
                     groupIndicatorManager?.updateIndicators()

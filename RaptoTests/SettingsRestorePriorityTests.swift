@@ -86,6 +86,206 @@ struct SettingsRestorePriorityTests {
         }
     }
 
+    @Test("Import restores spacing without losing a resized divider or offsetting the next change", arguments: [0.7, 0.75])
+    func restoredGaps(share: Double) throws {
+        try withStore { defaults, file, app in
+            let manager = try #require(app.layoutManager)
+            let display = app.screenManager.activeScreen()
+            let id = app.screenManager.identifier(for: display)
+            let area = app.screenManager.visibleCGFrame(for: display)
+            let divider = area.minX + area.width * CGFloat(share)
+            let key = ConfigurationKey.make(spaceID: space, screenID: id)
+            let config = ScreenConfiguration(mode: .manualAssignment, templateID: selected.id)
+            ScreenConfigurationStorage.save([key: config], to: defaults)
+            defaults.set(4, forKey: "windowGap")
+            defaults.set(4, forKey: "screenEdgeGap")
+            let backup = try SettingsBackup.export(from: defaults, templatesFile: file, appVersion: "6.12")
+
+            app.windowGap = 12
+            app.screenEdgeGap = 8
+            defaults.set(12, forKey: "windowGap")
+            defaults.set(8, forKey: "screenEdgeGap")
+            let inset = area.insetBy(dx: 8, dy: 8)
+            var left = inset
+            left.size.width = divider - 6 - inset.minX
+            let right = CGRect(x: divider + 6, y: inset.minY, width: inset.maxX - divider - 6, height: inset.height)
+            let otherWindow = WindowInfo(windowID: 902, ownerPID: 902, title: "", ownerName: "Other", frame: right)
+            manager.existingWindowIDs = { [901, 902] }
+            manager.setLayoutWithSlots(template: selected, slots: [
+                Slot(id: selected.zones[0].id, index: 0, frame: left, windows: [window]),
+                Slot(id: selected.zones[1].id, index: 1, frame: right, windows: [otherWindow])
+            ], forScreenID: id, spaceID: space)
+            manager.saveManualLayout(forSpaceID: space, screenID: id)
+            try SettingsBackup.apply(SettingsBackup.read(backup), to: defaults, templatesFile: file)
+            // The outgoing process can save its current frames after the import.
+            manager.saveLayoutInfo(forSpaceID: space, screenID: id)
+            manager.clearLayout(forScreenID: id)
+            app.windowGap = AppState.loadedGap(forKey: "windowGap", from: defaults)
+            app.screenEdgeGap = AppState.loadedGap(forKey: "screenEdgeGap", from: defaults)
+            app.loadScreenConfigurations()
+
+            let loaded = try #require(manager.loadSavedLayout(forSpaceID: space, screenID: id))
+            #expect(loaded.wasRescaled && loaded.gapsChanged)
+            let manual = try #require(manager.loadManualLayout(forSpaceID: space, screenID: id))
+            let arrangement = try #require(manager.loadTemplateArrangement(selected.id, forSpaceID: space, screenID: id))
+            #expect(manual.gapsChanged && arrangement.gapsChanged)
+            for frames in [loaded.info.slots.compactMap(\.frame), manual.slots.map(\.frame), arrangement.slots.map(\.frame)] {
+                try #require(frames.count == 2)
+                #expect(abs(frames[0].minX - area.minX - 4) < 0.01)
+                #expect(abs(frames[0].maxX - divider + 2) < 0.01)
+                #expect(abs(frames[1].minX - divider - 2) < 0.01)
+                #expect(abs(frames[1].maxX - area.maxX + 4) < 0.01)
+            }
+            try #require(manager.restoreLayout(
+                from: loaded.info, template: selected, currentWindows: [window, otherWindow],
+                forScreenID: id, spaceID: space, allowIdentityFallbackWithoutOverlap: true
+            ))
+            let restored = try #require(manager.state(forScreenID: id).slots.first)
+            #expect(abs(restored.frame.maxX - divider + 2) < 0.01)
+            manager.saveLayoutInfo(forSpaceID: space, screenID: id)
+            #expect(manager.loadSavedLayout(forSpaceID: space, screenID: id)?.wasRescaled == false)
+            let snap = SnapBackService(accessibilityService: app.accessibilityService, screenManager: app.screenManager,
+                                       windowManager: app.windowManager, layoutManager: manager, observeMouseEvents: false)
+            app.snapBackService = snap
+            snap.enumerateWindowsProvider = { [window, otherWindow] }
+            snap.setFrameHandler = { _, _ in true }
+            app.screenConfigurations[ConfigurationKey.make(spaceID: app.spaceID(for: display), screenID: id)] = config
+            app.setWindowGap(20)
+            let slots = manager.state(forScreenID: id).slots
+            try #require(slots.count == 2)
+            #expect(slots.flatMap(\.windows).map(\.windowID) == [window.windowID, otherWindow.windowID])
+            #expect(abs(slots[1].frame.minX - slots[0].frame.maxX - 20) < 0.01)
+            #expect(abs(slots[0].frame.maxX - divider + 10) < 0.01)
+            app.setScreenEdgeGap(0)
+            let updated = manager.state(forScreenID: id).slots
+            try #require(updated.count == 2)
+            #expect(abs(updated[0].frame.minX - area.minX) < 0.01)
+            #expect(abs(updated[1].frame.minX - divider - 10) < 0.01)
+        }
+    }
+
+    @Test("An inactive desktop keeps the spacing of its frames across a switch out of Manual")
+    func inactiveDesktopGaps() throws {
+        try withStore { _, _, app in
+            let manager = try #require(app.layoutManager)
+            let display = app.screenManager.activeScreen()
+            let id = app.screenManager.identifier(for: display)
+            app.windowGap = 12
+            app.screenEdgeGap = 4
+            manager.setLayout(template: selected, windows: [window], forScreenID: id, spaceID: space)
+            manager.saveLayoutInfo(forSpaceID: space, screenID: id)
+            manager.clearLayout(forScreenID: id)
+            app.windowGap = 4
+            manager.saveManualLayoutFromSavedInfo(forSpaceID: space, screenID: id)
+            app.windowGap = 0
+            let snapshot = try #require(manager.loadManualLayout(forSpaceID: space, screenID: id))
+            let frames = snapshot.slots.map(\.frame).sorted { $0.minX < $1.minX }
+            try #require(frames.count == 2)
+            #expect(abs(frames[1].minX - frames[0].maxX) < 0.01)
+        }
+    }
+
+    @Test("Saving again before a deferred change must not label old frames with new gaps")
+    func pendingGapsOnSecondSave() throws {
+        try withStore { _, _, app in
+            let manager = try #require(app.layoutManager)
+            let id = app.screenManager.identifier(for: app.screenManager.activeScreen())
+            app.windowGap = 4
+            manager.setLayout(template: selected, windows: [window], forScreenID: id, spaceID: space)
+            manager.saveLayoutInfo(forSpaceID: space, screenID: id)
+            app.windowGap = 12
+            // A second pause can save the same slots while macOS still hasn't confirmed the desktop.
+            manager.saveLayoutInfo(forSpaceID: space, screenID: id)
+            let loaded = try #require(manager.loadSavedLayout(forSpaceID: space, screenID: id))
+            #expect(loaded.gapsChanged)
+            let frames = loaded.info.slots.compactMap(\.frame).sorted { $0.minX < $1.minX }
+            try #require(frames.count == 2)
+            #expect(abs(frames[1].minX - frames[0].maxX - 12) < 0.01)
+        }
+    }
+
+    @Test("A final save during import retains the verified gaps of an older layout")
+    func legacySaveDuringImport() throws {
+        try withStore { defaults, file, app in
+            let manager = try #require(app.layoutManager)
+            let id = app.screenManager.identifier(for: app.screenManager.activeScreen())
+            let key = WindowLayoutManager.storageKey(forSpaceID: space, screenID: id)
+            let incoming = try SettingsBackup.read(Data(#"{"app":"Rapto","format":1,"settings":{"windowGap":0,"screenEdgeGap":0}}"#.utf8))
+            app.windowGap = 12
+            app.screenEdgeGap = 8
+            defaults.set(12, forKey: "windowGap")
+            defaults.set(8, forKey: "screenEdgeGap")
+            manager.setLayout(template: selected, windows: [window], forScreenID: id, spaceID: space)
+            manager.saveLayoutInfo(forSpaceID: space, screenID: id)
+            var older = try #require(manager.loadSavedLayoutInfo(forSpaceID: space, screenID: id))
+            older.gaps = nil
+            defaults.set(try JSONEncoder().encode(older), forKey: key)
+            manager.clearLayout(forScreenID: id)
+            let restored = try #require(manager.loadSavedLayoutInfo(forSpaceID: space, screenID: id))
+            try #require(manager.restoreLayout(from: restored, template: selected, currentWindows: [window],
+                                               forScreenID: id, spaceID: space, allowIdentityFallbackWithoutOverlap: true))
+            try SettingsBackup.apply(incoming, to: defaults, templatesFile: file)
+            manager.saveLayoutInfo(forSpaceID: space, screenID: id)
+            app.windowGap = 0
+            app.screenEdgeGap = 0
+            let saved = try #require(manager.loadSavedLayout(forSpaceID: space, screenID: id))
+            #expect(saved.gapsChanged)
+            let frames = saved.info.slots.compactMap(\.frame).sorted { $0.minX < $1.minX }
+            try #require(frames.count == 2)
+            #expect(abs(frames[1].minX - frames[0].maxX) < 0.01)
+        }
+    }
+
+    @Test("An old desktop with unknown spacing does not overlap after an explicit gap edit")
+    func differentLegacyGaps() throws {
+        try withStore { _, _, app in
+            let manager = try #require(app.layoutManager)
+            let id = app.screenManager.identifier(for: app.screenManager.activeScreen())
+            app.windowGap = 4
+            manager.setLayout(template: selected, windows: [window], forScreenID: id, spaceID: space)
+            manager.saveManualLayout(forSpaceID: space, screenID: id)
+            var older = try #require(manager.loadManualLayout(forSpaceID: space, screenID: id))
+            older.gaps = nil
+            app.windowGap = 8
+            try #require(manager.restoreManualLayout(older, template: selected, currentWindows: [window],
+                                                     forScreenID: id, spaceID: space))
+            let previous = app.screenManager.currentGaps
+            app.windowGap = 0
+            manager.rescaleFrames(forScreenIDs: [id], fromGaps: previous)
+            let slots = manager.state(forScreenID: id).slots
+            try #require(slots.count == 2)
+            #expect(abs(slots[1].frame.minX - slots[0].frame.maxX) < 0.01)
+        }
+    }
+
+    @Test("Older frames stay in place unless a previous gap is known")
+    func legacyGaps() throws {
+        try withStore { defaults, _, app in
+            let manager = try #require(app.layoutManager)
+            let display = app.screenManager.activeScreen()
+            let id = app.screenManager.identifier(for: display)
+            let area = app.screenManager.visibleCGFrame(for: display)
+            let left = CGRect(x: area.minX, y: area.minY, width: area.width / 2, height: area.height)
+            let saved = SavedLayoutInfo(templateID: selected.id, slots: [
+                .init(slotID: selected.zones[0].id, index: 0, ownerName: nil, bundleIdentifier: nil,
+                      frame: left, groupBundleIDs: nil, groupPIDs: nil)
+            ], visibleFrame: area)
+            let key = WindowLayoutManager.storageKey(forSpaceID: space, screenID: id)
+            defaults.set(try JSONEncoder().encode(saved), forKey: key)
+            app.windowGap = 12
+            app.screenEdgeGap = 0
+            let unchanged = try #require(manager.loadSavedLayout(forSpaceID: space, screenID: id))
+            #expect(!unchanged.wasRescaled)
+            #expect(unchanged.info.slots.first?.frame == left)
+            let deferred = try #require(manager.loadSavedLayout(
+                forSpaceID: space, screenID: id, fromGaps: .init(windowGap: 0, screenEdgeGap: 0)
+            ))
+            #expect(deferred.wasRescaled)
+            let adjusted = try #require(deferred.info.slots.first?.frame)
+            #expect(abs(adjusted.maxX - left.maxX + 6) < 0.01)
+        }
+    }
+
     @Test("A shared legacy snapshot stays available to the other display")
     func sharedLegacyHistory() throws {
         try withStore { defaults, file, app in

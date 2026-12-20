@@ -570,27 +570,12 @@ extension AppState {
         }
 
         var modeByReadyScreen: [String: TilingMode] = [:]
-        var authoritativeManualGapsBeforeApply: [String: ScreenManager.GapSettings] = [:]
         var authoritativeDragGapsBeforeApply: [String: ScreenManager.GapSettings] = [:]
         for (ready, entry) in readyPairs {
             let screenMode = actions.modeForScreen(entry, ready.spaceID)
             modeByReadyScreen[ready.screenID] = screenMode
             let readyGapKey = AutoTilingService.desktopGapKey(screenID: ready.screenID, spaceID: ready.spaceID)
             let screenPendingGaps = pendingGapsBeforePauseByScreen[ready.screenID]
-            if let desktopManualGaps = pendingManualGapsByDesktop[readyGapKey] {
-                if desktopManualGaps == screenManager.currentGaps {
-                    // Desktop's own saved gaps already match current gaps (e.g. 8 -> 24 -> 8):
-                    // drop the pending entry and suppress screen-level reapply so custom proportions stay intact.
-                    pendingManualGapsByDesktop.removeValue(forKey: readyGapKey)
-                    authoritativeManualGapsBeforeApply[ready.screenID] = desktopManualGaps
-                } else if desktopManualGaps == screenPendingGaps {
-                    // Same pause cycle: clear duplicate per-desktop entry so the gap loop runs once cleanly.
-                    pendingManualGapsByDesktop.removeValue(forKey: readyGapKey)
-                } else {
-                    // Earlier pause cycle's gaps take precedence over screenPendingGaps; keep for applyModeForScreen.
-                    authoritativeManualGapsBeforeApply[ready.screenID] = desktopManualGaps
-                }
-            }
             if let desktopDragGaps = pendingDragSnapGapsByDesktop[readyGapKey] {
                 if desktopDragGaps == screenManager.currentGaps {
                     pendingDragSnapGapsByDesktop.removeValue(forKey: readyGapKey)
@@ -620,14 +605,12 @@ extension AppState {
             let readyGapKey = AutoTilingService.desktopGapKey(screenID: ready.screenID, spaceID: ready.spaceID)
             switch screenMode {
             case .manualAssignment:
-                if authoritativeManualGapsBeforeApply[ready.screenID] != nil {
-                    // Per-desktop gaps take precedence over screenPending from another desktop:
-                    // only invoke reapplyManualGaps if applyModeForScreen did not already consume & rescale them.
-                    if let remaining = pendingManualGapsByDesktop.removeValue(forKey: readyGapKey),
-                       remaining != screenManager.currentGaps {
-                        actions.reapplyManualGaps(ready.screenID, ready.spaceID)
-                    }
-                } else if let screenPending, screenPending != screenManager.currentGaps {
+                let previous = pendingManualGapsByDesktop.removeValue(forKey: readyGapKey) ?? screenPending
+                let state = layoutManager.state(forScreenID: ready.screenID)
+                // A different desktop may already have restored its own resized slots. Applying
+                // the screen's deferred change a second time would reset those dividers.
+                let restored = state.belongsTo(spaceID: ready.spaceID) && state.frameGaps == screenManager.currentGaps
+                if let previous, previous != screenManager.currentGaps, !restored {
                     actions.reapplyManualGaps(ready.screenID, ready.spaceID)
                 }
             case .autoTiling:
@@ -988,7 +971,7 @@ extension AppState {
     /// Repositions every restored slot window on `screenID` to its current slot frame in one quiet
     /// parallel batch (skipping any Focus-mode window while updating its saved slot frame) and silently
     /// raises each multi-window slot's front window.
-    func repositionRestoredSlots(forScreenID screenID: String) {
+    func repositionRestoredSlots(forScreenID screenID: String, isGapChange: Bool = false) {
         let screenState = layoutManager.state(forScreenID: screenID)
         // Always update saved Focus Mode slot frames (including pending returns) before skipping
         // focused windows so exiting Focus Mode after a resolution change uses the rescaled slot.
@@ -1015,7 +998,8 @@ extension AppState {
                     AccessibilityService.BatchFrameTarget(
                         window: window,
                         axWindow: axCache[window.windowID],
-                        frame: slot.frame
+                        frame: slot.frame,
+                        isGapChange: isGapChange
                     )
                 )
             }
@@ -1047,7 +1031,7 @@ extension AppState {
 
     private func putWindowsBack(_ snapshot: ManualLayoutSnapshot, template: GridTemplate, screen: NSScreen, screenID: String, spaceID: String) -> Bool {
         let candidates = excludingFloatingWindows(
-            filterWindowsOnScreen(windowManager.enumerateWindows(), screen: screen)
+            filterWindowsOnScreen(activeWindowsProvider?() ?? windowManager.enumerateWindows(), screen: screen)
         )
         guard let windowsOnScreen = WindowAccess.permittedAssignments([candidates])?.first else { return false }
         guard layoutManager.restoreManualLayout(snapshot, template: template, currentWindows: windowsOnScreen, forScreenID: screenID, spaceID: spaceID) else {
@@ -1074,10 +1058,12 @@ extension AppState {
                 positionWindow: { _, _, _ in }
             )
         }
+        var isGapChange = snapshot.gapsChanged
         if let pendingManualGaps = pendingManualGapsByDesktop.removeValue(
             forKey: AutoTilingService.desktopGapKey(screenID: screenID, spaceID: spaceID)
-        ), pendingManualGaps != screenManager.currentGaps {
-            layoutManager.recalculateFrames(forScreenIDs: [screenID])
+        ), pendingManualGaps != screenManager.currentGaps, snapshot.gaps == nil {
+            layoutManager.rescaleFrames(forScreenIDs: [screenID], fromGaps: pendingManualGaps)
+            isGapChange = true
         }
         _ = windowResizeService?.consumeNeedsRealignAfterAbort(forScreenID: screenID, spaceID: spaceID)
 
@@ -1101,7 +1087,8 @@ extension AppState {
                     AccessibilityService.BatchFrameTarget(
                         window: window,
                         axWindow: axCache[window.windowID],
-                        frame: slot.frame
+                        frame: slot.frame,
+                        isGapChange: isGapChange
                     )
                 )
             }
@@ -1313,7 +1300,7 @@ extension AppState {
                         positionWindow: needsFullReposition ? { _, _, _ in } : nil
                     )
                     if needsFullReposition {
-                        repositionRestoredSlots(forScreenID: screenID)
+                        repositionRestoredSlots(forScreenID: screenID, isGapChange: loaded.gapsChanged)
                         layoutManager.saveLayoutInfo(forSpaceID: currentSpaceID, screenID: screenID)
                     }
                     markVisibleAreaSynced(spaceID: currentSpaceID, screenID: screenID)

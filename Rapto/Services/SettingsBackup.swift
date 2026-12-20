@@ -221,6 +221,7 @@ enum SettingsBackup {
             )
             try templates.write(to: templatesFile, options: .atomic)
         }
+        preserveLocalGaps(before: archive, in: defaults)
         for key in settingKeys {
             if let value = archive.settings[key] {
                 defaults.set(value, forKey: key)
@@ -231,6 +232,21 @@ enum SettingsBackup {
         // Resolve desktop keys only after the restart has migrated old display IDs.
         // The outgoing process can still save a layout while the CLI sends its reply.
         defaults.set([String: String](), forKey: pendingManualLayoutsKey)
+    }
+
+    private static func preserveLocalGaps(before archive: Archive, in defaults: UserDefaults) {
+        // A running app has settled both values at launch. Never infer them from the incoming file.
+        guard defaults.object(forKey: "windowGap") != nil, defaults.object(forKey: "screenEdgeGap") != nil else { return }
+        let previous = ScreenManager.GapSettings(
+            windowGap: AppState.loadedGap(forKey: "windowGap", from: defaults),
+            screenEdgeGap: AppState.loadedGap(forKey: "screenEdgeGap", from: defaults)
+        )
+        let fallback = AppState.gapForInstallWithoutSavedGap(hasCompletedOnboarding: defaults.bool(forKey: "hasCompletedOnboarding"))
+        func incoming(_ key: String) -> CGFloat {
+            (archive.settings[key] as? NSNumber).map { CGFloat($0.doubleValue) } ?? fallback
+        }
+        guard previous.windowGap != incoming("windowGap") || previous.screenEdgeGap != incoming("screenEdgeGap") else { return }
+        WindowLayoutManager.stampMissingGaps(previous, in: defaults)
     }
 
     /// Local restore state, never part of a backup. An empty map means a fresh import.

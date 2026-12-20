@@ -133,6 +133,28 @@ struct ScreenRescaleTests {
         }
     }
 
+    @Test("Changing gaps keeps inset zones away from the screen edge")
+    func gapChangesOnOffsetDisplay() {
+        let manager = ScreenManager(startMonitoring: false)
+        let area = CGRect(x: -1000, y: 120, width: 1000, height: 800)
+        let zones = PredefinedTemplates.centerSplitSidebars.zones.map(\.relativeFrame)
+            + [CGRect(x: 0.02, y: 0.025, width: 0.96, height: 0.95)]
+        manager.windowGap = 4
+        manager.screenEdgeGap = 24
+        let oldGaps = manager.currentGaps
+        let original = zones.map { manager.calculateAbsoluteFrame(relativeFrame: $0, in: area) }
+        manager.windowGap = 12
+        manager.screenEdgeGap = 4
+        for (zone, before) in zip(zones, original) {
+            let after = manager.rescale(before, from: area, to: area, fromGaps: oldGaps)
+            let expected = manager.calculateAbsoluteFrame(relativeFrame: zone, in: area)
+            #expect(abs(after.minX - expected.minX) < 0.01 && abs(after.minY - expected.minY) < 0.01)
+            #expect(abs(after.maxX - expected.maxX) < 0.01 && abs(after.maxY - expected.maxY) < 0.01)
+            let back = manager.rescale(after, from: area, to: area, toGaps: oldGaps)
+            #expect(abs(back.width - before.width) < 0.01 && abs(back.height - before.height) < 0.01)
+        }
+    }
+
     @Test("A resized slot keeps its share of the screen")
     func resizedSlotKeepsItsShare() {
         let screenManager = ScreenManager()

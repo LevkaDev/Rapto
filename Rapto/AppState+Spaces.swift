@@ -666,7 +666,7 @@ extension AppState {
                 positionWindow: needsFullReposition ? { _, _, _ in } : nil
             )
             if needsFullReposition {
-                repositionRestoredSlots(forScreenID: screenID)
+                repositionRestoredSlots(forScreenID: screenID, isGapChange: loaded.gapsChanged)
                 layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
             }
             let managedWindows = layoutManager.state(forScreenID: screenID).allWindows
@@ -845,6 +845,11 @@ extension AppState {
 
             let windowFrame = currentWindow.frame
             let slotFrame = slot.frame
+
+            // An app can be wider than its slot at its minimum size. Keeping that
+            // extra width as a divider adjustment would overlap the neighboring slot.
+            let expected = accessibilityService.expectedFrame(slotFrame, windowID: primaryWindow.windowID)
+            if expected != slotFrame && AccessibilityService.framesMatch(windowFrame, expected) { continue }
 
             // Skip update if window is likely maximized or has unreasonable size
             let screenCoverage = (windowFrame.width * windowFrame.height) / (screenFrame.width * screenFrame.height)
