@@ -87,17 +87,31 @@ class AutoTilingService: ObservableObject {
         let state = layoutManager.state(forScreenID: screenID)
         let missing = state.slots.flatMap(\.windows).filter { !visibleIDs.contains($0.windowID) }
         guard !missing.isEmpty else { return false }
-        let existing = layoutManager.existingWindowIDs()
-        guard let player = missing.first(where: {
-            existing.contains($0.windowID) && accessibilityService.isWindowFullScreen($0)
-        }) else { return false }
+        let previous = fullScreenEntries[screenID]
         let now = ContinuousClock.now
         // Allow one Space animation and a half-second window check, without extending on retries.
-        let deadline = fullScreenEntries[screenID]?.deadline ?? now + .seconds(1.2)
-        guard now < deadline else { return false }
-        fullScreenEntries[screenID] = (player, deadline)
-        queueRedistribution(forScreenID: screenID)
-        return true
+        let deadline = previous?.deadline ?? now + .seconds(1.2)
+        guard now < deadline, let screen = screenManager.screen(for: screenID) else { return false }
+
+        // During the animation AX and a single-window lookup can both miss the player.
+        // The full window list already has the display bounds while the slot still has the old frame.
+        let display = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen).integral
+        let candidates = Dictionary(missing.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        let priorPlayer = previous.map { Member($0.window) }
+        for row in fullScreenWindowList() {
+            guard let id = row[kCGWindowNumber as String] as? CGWindowID,
+                  let window = candidates[id],
+                  row[kCGWindowOwnerPID as String] as? pid_t == window.ownerPID else { continue }
+            let bounds = (row[kCGWindowBounds as String] as? NSDictionary).flatMap {
+                CGRect(dictionaryRepresentation: $0)
+            }
+            guard priorPlayer == Member(window) || bounds?.integral == display
+                || accessibilityService.isWindowFullScreen(window) else { continue }
+            fullScreenEntries[screenID] = (window, deadline)
+            queueRedistribution(forScreenID: screenID)
+            return true
+        }
+        return false
     }
 
     // MARK: - Workaround: Incomplete window lists after full-screen video
@@ -177,6 +191,7 @@ class AutoTilingService: ObservableObject {
 
     /// Optional test/dependency seams (default to live system services when nil).
     var enumerateWindowsProvider: (() -> [WindowInfo])?
+    var fullScreenWindowList: () -> [[String: Any]] = WindowLayoutManager.allWindowRows
     var isWindowEligibleOverride: ((WindowInfo) -> Bool)?
     var batchSetFramesHandler: (([AccessibilityService.BatchFrameTarget]) -> [CGWindowID: Bool])?
     var windowMoveInProgress: () -> Bool

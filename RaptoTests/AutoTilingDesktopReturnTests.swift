@@ -25,6 +25,7 @@ struct AutoTilingDesktopReturnTests {
         let windows: [WindowInfo]
         let frames: [CGRect]
         var writes: [CGWindowID] = []
+        var rows: [[String: Any]] = []
 
         init(access: AccessibilityService? = nil) throws {
             let screens = app.screenManager
@@ -56,6 +57,11 @@ struct AutoTilingDesktopReturnTests {
                 return Dictionary(uniqueKeysWithValues: targets.map { ($0.window.windowID, true) })
             }
             layout.existingWindowIDs = { [windows] in Set(windows.map(\.windowID)) }
+            rows = windows.map { window in
+                [kCGWindowNumber as String: window.windowID, kCGWindowOwnerPID as String: window.ownerPID,
+                 kCGWindowBounds as String: window.frame.dictionaryRepresentation]
+            }
+            service.fullScreenWindowList = { [weak self] in self?.rows ?? [] }
             service.startDynamic(forScreenID: screenID, skipInitialRedistribute: true)
             let slots = template.zones.enumerated().map { index, zone in
                 Slot(id: zone.id, index: index, frame: sizes[index], windows: [windows[index]])
@@ -100,12 +106,27 @@ struct AutoTilingDesktopReturnTests {
 
     @Test("Entering full screen preserves the slots until the desktop change", arguments: [0, 1], [false, true])
     func fullScreenEntry(playerIndex: Int, activation: Bool) async throws {
+        try await checkEntry(playerIndex: playerIndex, activation: activation, useFrame: false)
+    }
+
+    @Test("WindowServer reports full screen before the player answers AX", arguments: [0, 1], [false, true])
+    func fullScreenFrame(playerIndex: Int, activation: Bool) async throws {
+        try await checkEntry(playerIndex: playerIndex, activation: activation, useFrame: true)
+    }
+
+    private func checkEntry(playerIndex: Int, activation: Bool, useFrame: Bool) async throws {
         let access = PlayerAccess()
         let scene = try Scene(access: access)
         defer { scene.service.stop() }
         try scene.restoreA()
         let other = scene.windows[1 - playerIndex]
-        access.fullScreenID = scene.windows[playerIndex].windowID
+        if useFrame {
+            let screen = try #require(scene.app.screenManager.screen(for: scene.screenID))
+            let bounds = scene.app.screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
+            scene.rows[playerIndex][kCGWindowBounds as String] = bounds.dictionaryRepresentation
+        } else {
+            access.fullScreenID = scene.windows[playerIndex].windowID
+        }
         scene.service.enumerateWindowsProvider = { [other] }
         scene.service.allTemplates.append(PredefinedTemplates.full)
         scene.service.preferences.templateFor1Window = PredefinedTemplates.full.id
@@ -115,18 +136,44 @@ struct AutoTilingDesktopReturnTests {
         } else {
             await scene.service.compareWindowsWithKnown(verifyDelay: 0)
         }
+        scene.expectAUnchanged()
+        // Neither signal is guaranteed to remain available throughout the animation.
+        access.fullScreenID = nil
+        scene.rows[playerIndex].removeValue(forKey: kCGWindowBounds as String)
         scene.service.runPendingRedistributions()
         scene.expectAUnchanged()
         scene.layout.saveLayoutInfo(forSpaceID: "A", screenID: scene.screenID)
+        let saved = try #require(scene.layout.loadSavedLayoutInfo(forSpaceID: "A", screenID: scene.screenID))
+        #expect(saved.slots.flatMap { $0.groupWindowIDs ?? [] } == scene.windows.map(\.windowID))
         scene.switchTo("video")
+        scene.layout.clearLayout(forScreenID: scene.screenID)
         scene.switchTo("A")
-        access.fullScreenID = nil
-        scene.service.enumerateWindowsProvider = { [windows = scene.windows] in Array(windows.reversed()) }
         scene.service.beginFullScreenReturn(forScreenID: scene.screenID, spaceID: "A")
         scene.service.redistributeWindows(forScreenID: scene.screenID, savedSpaceID: "A")
+        #expect(scene.writes.isEmpty)
+        scene.service.enumerateWindowsProvider = { [windows = scene.windows] in Array(windows.reversed()) }
+        scene.service.runPendingRedistributions()
         scene.expectAUnchanged()
         let slots = scene.layout.state(forScreenID: scene.screenID).slots
         #expect(slots.map { $0.primaryWindow?.windowID } == scene.windows.map(\.windowID))
+    }
+
+    @Test("A full-screen frame from another process or display cannot hold the old slot", arguments: [false, true])
+    func unrelatedFullScreenFrame(otherProcess: Bool) throws {
+        let scene = try Scene(access: PlayerAccess())
+        defer { scene.service.stop() }
+        try scene.restoreA()
+        let right = scene.windows[1]
+        let screen = try #require(scene.app.screenManager.screen(for: scene.screenID))
+        let bounds = scene.app.screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
+        let frame = otherProcess ? bounds : bounds.offsetBy(dx: bounds.width, dy: 0)
+        scene.rows[0][kCGWindowBounds as String] = frame.dictionaryRepresentation
+        if otherProcess { scene.rows[0][kCGWindowOwnerPID as String] = pid_t(950003) }
+        scene.service.enumerateWindowsProvider = { [right] }
+        scene.service.allTemplates.append(PredefinedTemplates.full)
+        scene.service.preferences.templateFor1Window = PredefinedTemplates.full.id
+        scene.service.redistributeNow(forScreenID: scene.screenID)
+        #expect(scene.writes == [right.windowID])
     }
 
     @Test("Closing the player or missing the desktop change releases the slot", arguments: [false, true])
@@ -143,6 +190,7 @@ struct AutoTilingDesktopReturnTests {
         await scene.service.compareWindowsWithKnown(verifyDelay: 0)
         scene.expectAUnchanged()
         if closed {
+            scene.rows.removeLast()
             scene.layout.existingWindowIDs = { [left.windowID] }
         } else {
             // A retry halfway through the entry window must not extend its deadline.

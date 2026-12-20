@@ -537,14 +537,14 @@ class WindowLayoutManager: ObservableObject {
     
     /// Every window that exists, also minimized ones, windows of hidden apps and windows on other
     /// desktops: those stay in their groups, only closed windows leave.
-    private static func allWindowIDs() -> Set<CGWindowID> {
+    static func allWindowRows() -> [[String: Any]] {
         let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
-        guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
-        
+        return CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+    }
+
+    private static func allWindowIDs() -> Set<CGWindowID> {
         var windowIDs = Set<CGWindowID>()
-        for dict in windowList {
+        for dict in allWindowRows() {
             if let windowID = dict[kCGWindowNumber as String] as? CGWindowID {
                 windowIDs.insert(windowID)
             }
