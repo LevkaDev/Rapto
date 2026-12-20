@@ -711,12 +711,37 @@ struct SeparateSpacesWarning: View {
     }
 }
 
+private struct SettingsRecoveryWarning: View {
+    let message: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: AppSpacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.neuWarning)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.body.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(AppSpacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.neuWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: AppRadius.md))
+    }
+}
+
 // MARK: - General Settings
 
 struct GeneralSettingsView: View {
     @EnvironmentObject var appState: AppState
     @StateObject private var launchAtLoginManager = LaunchAtLoginManager.shared
     @ObservedObject private var updater = UpdaterManager.shared
+
+    private var settingsFileHint: String {
+        appState.isPaused
+            ? "Resume Rapto before importing settings. Exporting remains available while paused."
+            : "Saves your settings, shortcuts, layouts and workspaces to one file. Importing replaces your current settings and restarts Rapto. The settings you had are kept as a backup."
+    }
 
     private var spaceBarPresentationSubtitle: String {
         switch appState.spaceBarPresentation {
@@ -841,12 +866,18 @@ struct GeneralSettingsView: View {
             }
 
             SettingsSection("Settings File", icon: "externaldrive") {
+                if let message = appState.settingsRecoveryMessage {
+                    SettingsRecoveryWarning(message: message)
+                }
+
                 SettingsRow("Save Settings to a File") {
                     Button("Export…") {
-                        SettingsBackupPanels.exportSettings { appState.settingsImportState != .awaitingRestart }
+                        SettingsBackupPanels.exportSettings {
+                            appState.settingsRecoveryMessage == nil && appState.settingsImportState != .awaitingRestart
+                        }
                     }
                     .buttonStyle(.neu)
-                    .disabled(appState.settingsImportState == .awaitingRestart)
+                    .disabled(appState.settingsRecoveryMessage != nil || appState.settingsImportState == .awaitingRestart)
                 }
 
                 Divider()
@@ -861,23 +892,24 @@ struct GeneralSettingsView: View {
                         }
 
                         Button("Import…") {
-                            guard appState.settingsImportState == .idle else { return }
+                            guard appState.settingsRecoveryMessage == nil, appState.settingsImportState == .idle else { return }
                             appState.settingsImportState = .importing
                             defer { appState.settingsImportState = .idle }
-                            SettingsBackupPanels.importSettings(isPaused: { appState.isPaused })
+                            SettingsBackupPanels.importSettings(isPaused: { appState.isPaused },
+                                                               canImport: { appState.settingsRecoveryMessage == nil })
                         }
                         .buttonStyle(.neu)
-                        .disabled(appState.isPaused || appState.settingsImportState != .idle)
+                        .disabled(appState.isPaused || appState.settingsRecoveryMessage != nil || appState.settingsImportState != .idle)
                         .help(appState.isPaused ? "Resume Rapto before importing settings." : "Import a settings file and restart Rapto.")
                     }
                 }
 
-                Text(appState.isPaused
-                    ? "Resume Rapto before importing settings. Exporting remains available while paused."
-                    : "Saves your settings, shortcuts, layouts and workspaces to one file. Importing replaces your current settings and restarts Rapto. The settings you had are kept as a backup.")
-                    .font(.caption)
-                    .foregroundStyle(.neuTextSecondary)
-                    .padding(.vertical, 4)
+                if appState.settingsRecoveryMessage == nil {
+                    Text(settingsFileHint)
+                        .font(.caption)
+                        .foregroundStyle(.neuTextSecondary)
+                        .padding(.vertical, 4)
+                }
             }
 
             CommandLineToolSettingsSection()
@@ -961,13 +993,11 @@ struct MonitorModeRow: View {
 
 struct ShortcutsSettingsView: View {
     @EnvironmentObject var appState: AppState
-    @State private var selectedPreset: HotkeyPresetType = .rapto
-    @State private var basePresetType: HotkeyPresetType = .rapto
-    @State private var customBindings: [HotkeyAction: HotkeyBinding] = [:]
-    @State private var isCustomized: Bool = false
+    @State private var shortcuts = HotkeyPresetState(selecting: .rapto)
     @State private var recordingRowID: String?
+    @State private var showSaveFailure = false
 
-    private let storage = HotkeyPresetStorage()
+    private var readOnly: Bool { !appState.canEditShortcuts }
 
     /// Every shortcut Rapto uses right now, for the conflict check of the rows
     private var raptoShortcuts: [RaptoShortcut] {
@@ -986,15 +1016,12 @@ struct ShortcutsSettingsView: View {
         return actions + templates
     }
 
-    private var basePreset: HotkeyPreset {
-        HotkeyPreset.preset(for: basePresetType)
+    private func currentBinding(for action: HotkeyAction) -> HotkeyBinding? {
+        shortcuts.bindings[action]
     }
 
-    private func currentBinding(for action: HotkeyAction) -> HotkeyBinding? {
-        if isCustomized, let custom = customBindings[action] {
-            return custom.isCleared ? nil : custom
-        }
-        return basePreset.bindings[action]
+    private var rowsContext: ShortcutRowsContext {
+        ShortcutRowsContext(shortcuts: raptoShortcuts, readOnly: readOnly, recordingRowID: $recordingRowID)
     }
 
     var body: some View {
@@ -1006,11 +1033,12 @@ struct ShortcutsSettingsView: View {
 
                 Spacer()
 
-                if isCustomized {
+                if shortcuts.type == .custom {
                     Button("Reset to Defaults") {
-                        resetToDefaults()
+                        apply(shortcuts.reset())
                     }
                     .buttonStyle(.neu)
+                    .disabled(readOnly)
                 }
             }
             .padding(.bottom, 24)
@@ -1021,20 +1049,23 @@ struct ShortcutsSettingsView: View {
                         title: "Rapto",
                         subtitle: "⌃⌥ + Arrows",
                         icon: "square.grid.3x3",
-                        isSelected: selectedPreset == .rapto,
-                        action: { selectPreset(.rapto) }
+                        isSelected: shortcuts.type == .rapto,
+                        action: { apply(HotkeyPresetState(selecting: .rapto)) }
                     )
 
                     PresetOptionButton(
                         title: "Vim Style",
                         subtitle: "⌥ + H/J/K/L",
                         icon: "keyboard",
-                        isSelected: selectedPreset == .vimStyle,
-                        action: { selectPreset(.vimStyle) }
+                        isSelected: shortcuts.type == .vimStyle,
+                        action: { apply(HotkeyPresetState(selecting: .vimStyle)) }
                     )
                 }
+                .disabled(readOnly)
 
-                if isCustomized {
+                if let message = appState.settingsRecoveryMessage {
+                    SettingsRecoveryWarning(message: message)
+                } else if !readOnly && shortcuts.type == .custom {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
                             .foregroundStyle(.neuWarning)
@@ -1192,9 +1223,17 @@ struct ShortcutsSettingsView: View {
                 }
             }
         }
-        .environment(\.shortcutRowsContext, ShortcutRowsContext(shortcuts: raptoShortcuts, recordingRowID: $recordingRowID))
-        .onAppear {
-            loadSavedState()
+        .environment(\.shortcutRowsContext, rowsContext)
+        .alert("Shortcuts", isPresented: $showSaveFailure) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(ShortcutMessages.recovery)
+        }
+        // Two successive Custom presets have the same type. Listen for every
+        // publication, including the initial value when this tab opens.
+        .onReceive(appState.$activeHotkeyPreset) { _ in
+            let current = appState.shortcutEditorState
+            if shortcuts != current { shortcuts = current }
         }
         .onChange(of: recordingRowID) { _, row in
             appState.isRecordingShortcut = row != nil
@@ -1204,64 +1243,13 @@ struct ShortcutsSettingsView: View {
         }
     }
 
-    private func loadSavedState() {
-        selectedPreset = storage.loadPresetType()
-        basePresetType = storage.loadBasePresetType()
-        if selectedPreset != .custom {
-            basePresetType = selectedPreset
-        }
-        if let saved = storage.loadCustomBindings() {
-            customBindings = saved
-            isCustomized = !saved.isEmpty
-        }
-    }
-
-    private func selectPreset(_ preset: HotkeyPresetType) {
-        selectedPreset = preset
-        basePresetType = preset
-        storage.savePresetType(preset)
-        storage.saveBasePresetType(preset)
-
-        customBindings = [:]
-        storage.saveCustomBindings([:])
-        isCustomized = false
-
-        appState.applyHotkeyPreset(preset)
-    }
-
     private func updateBinding(_ action: HotkeyAction, _ binding: HotkeyBinding?) {
-        let baseBinding = basePreset.bindings[action]
-        let newBinding = binding ?? .cleared
-        if newBinding == baseBinding || (newBinding.isCleared && baseBinding == nil) {
-            customBindings.removeValue(forKey: action)
-        } else {
-            customBindings[action] = newBinding
-        }
-
-        storage.saveCustomBindings(customBindings)
-        isCustomized = !customBindings.isEmpty
-
-        if isCustomized {
-            if selectedPreset != .custom {
-                storage.saveBasePresetType(selectedPreset)
-            }
-            selectedPreset = .custom
-            storage.savePresetType(.custom)
-            appState.applyHotkeyPreset(.custom)
-        } else {
-            selectedPreset = basePresetType
-            storage.savePresetType(basePresetType)
-            appState.applyHotkeyPreset(basePresetType)
-        }
+        apply(shortcuts.updating([action: binding ?? .cleared]))
     }
 
-    private func resetToDefaults() {
-        customBindings = [:]
-        storage.saveCustomBindings([:])
-        isCustomized = false
-        selectedPreset = basePresetType
-        storage.savePresetType(basePresetType)
-        appState.applyHotkeyPreset(basePresetType)
+    private func apply(_ next: HotkeyPresetState) {
+        shortcuts = appState.saveShortcutEdit(next, replacing: shortcuts)
+        if appState.settingsRecoveryMessage != nil { showSaveFailure = true }
     }
 }
 
@@ -1318,6 +1306,7 @@ struct PresetOptionButton: View {
 /// Shared by the shortcut rows of the Shortcuts page: the shortcuts Rapto uses and the one row that records
 struct ShortcutRowsContext {
     var shortcuts: [RaptoShortcut] = []
+    var readOnly = false
     var recordingRowID: Binding<String?> = .constant(nil)
 }
 
@@ -1340,6 +1329,10 @@ private struct ShortcutRowBehavior: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .disabled(context.readOnly)
+            .onChange(of: context.readOnly) { _, readOnly in
+                if readOnly { isRecording = false }
+            }
             .onChange(of: isRecording) { _, recording in
                 if recording {
                     context.recordingRowID.wrappedValue = rowID
@@ -1630,6 +1623,7 @@ struct TemplateShortcutRow: View {
     }
 
     private func handleNewBinding(_ newBinding: HotkeyBinding?) {
+        guard !context.readOnly else { return }
         guard let newBinding = newBinding else {
             appState.removeHotkey(from: template)
             return

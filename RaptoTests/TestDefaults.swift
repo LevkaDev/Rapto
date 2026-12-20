@@ -17,3 +17,23 @@ struct TestDefaults {
         try? FileManager.default.removeItem(atPath: name + ".plist")
     }
 }
+
+/// Simulate a lost write or an outdated read in the Shortcuts editor.
+final class ShortcutWriteDefaults: UserDefaults {
+    var dropKey: String?
+    var afterDrop: (() -> Void)?
+    var cachedBindings: Data?
+
+    override func object(forKey key: String) -> Any? {
+        if key == "customHotkeyBindings", let cachedBindings { return cachedBindings }
+        return super.object(forKey: key)
+    }
+
+    override func set(_ value: Any?, forKey key: String) {
+        if key == dropKey {
+            afterDrop?()
+            return
+        }
+        super.set(value, forKey: key)
+    }
+}

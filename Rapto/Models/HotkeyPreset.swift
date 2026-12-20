@@ -222,7 +222,8 @@ nonisolated struct HotkeyBinding: Codable, Equatable {
     /// The character a key types in the user's Latin keyboard layout, so the
     /// label is right on any layout and stays readable with a non-Latin one active.
     private static func layoutCharacter(for keyCode: UInt32) -> String? {
-        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+        guard let code = UInt16(exactly: keyCode),
+              let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
               let layoutPointer = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
         let layoutData = Unmanaged<CFData>.fromOpaque(layoutPointer).takeUnretainedValue() as Data
         var deadKeyState: UInt32 = 0
@@ -231,7 +232,7 @@ nonisolated struct HotkeyBinding: Codable, Equatable {
         let status = layoutData.withUnsafeBytes { buffer -> OSStatus in
             guard let layout = buffer.bindMemory(to: UCKeyboardLayout.self).baseAddress else { return -1 }
             return UCKeyTranslate(
-                layout, UInt16(keyCode), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+                layout, code, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
                 OptionBits(kUCKeyTranslateNoDeadKeysBit), &deadKeyState, characters.count, &length, &characters
             )
         }
@@ -425,21 +426,152 @@ struct HotkeyPreset: Codable {
     }
 }
 
+// MARK: - Shortcut Messages
+
+enum ShortcutMessages {
+    static let appName: String = {
+        let bundle = Bundle.main
+        for key in ["CFBundleDisplayName", "CFBundleName"] {
+            if let name = bundle.object(forInfoDictionaryKey: key) as? String, !name.isEmpty {
+                return name.replacingOccurrences(of: " (Debug)", with: " Debug")
+            }
+        }
+        return "Rapto"
+    }()
+
+    static let recovery = "Couldn’t confirm that your shortcuts were saved. Restart \(appName) and check your shortcuts before making more changes."
+}
+
+// MARK: - Preset Editing
+
+/// The editor and registration use the same snapshot. Only overrides
+/// contain cleared markers. The effective bindings are ready for registration.
+struct HotkeyPresetState: Equatable {
+    let type: HotkeyPresetType
+    let base: HotkeyPresetType
+    let overrides: [HotkeyAction: HotkeyBinding]
+    let bindings: [HotkeyAction: HotkeyBinding]
+
+    var preset: HotkeyPreset { HotkeyPreset(type: type, bindings: bindings) }
+
+    init(selecting style: HotkeyPresetType) {
+        let preset = HotkeyPreset.preset(for: style)
+        type = preset.type
+        base = preset.type
+        overrides = [:]
+        bindings = preset.bindings
+    }
+
+    fileprivate init(base style: HotkeyPresetType, overrides: [HotkeyAction: HotkeyBinding]) {
+        let preset = HotkeyPreset.preset(for: style)
+        type = .custom
+        base = preset.type
+        self.overrides = overrides
+        bindings = HotkeyPresetStorage.customBindings(base: preset.bindings, custom: overrides)
+    }
+
+    func reset() -> Self {
+        Self(selecting: base)
+    }
+
+    /// Missing actions in an edit stay as they are, including disabled actions.
+    func updating(_ edits: [HotkeyAction: HotkeyBinding]) -> Self {
+        var target = bindings
+        for (action, binding) in edits {
+            target[action] = binding.isCleared ? nil : binding
+        }
+        return replacingBindings(target)
+    }
+
+    /// Compare the entire result with the user's own base after all edits,
+    /// so swapping two shortcuts never goes through an intermediate assignment.
+    func replacingBindings(_ final: [HotkeyAction: HotkeyBinding]) -> Self {
+        let target = final.filter { !$0.value.isCleared }
+        guard target != bindings else { return self }
+        let defaults = HotkeyPreset.preset(for: base).bindings
+        var changes = target.filter { defaults[$0.key] != $0.value }
+        for (action, key) in defaults where target[action] == nil {
+            // An unassigned later addition may still be masked by a user's
+            // older shortcut. Preserve explicit clears even when masked.
+            if HotkeyPresetStorage.laterAddedActions.contains(action), bindings[action] == nil,
+               overrides[action] == nil, changes.values.contains(key) { continue }
+            changes[action] = .cleared
+        }
+        return changes.isEmpty ? reset() : Self(base: base, overrides: changes)
+    }
+}
+
 // MARK: - Preset Storage
 
 class HotkeyPresetStorage {
     private let userDefaults: UserDefaults
-    private let presetTypeKey = "hotkeyPresetType"
-    private let basePresetTypeKey = "hotkeyBasePresetType"  // Tracks which preset custom bindings are based on
-    private let customBindingsKey = "customHotkeyBindings"
+    private enum Key {
+        static let type = "hotkeyPresetType"
+        static let base = "hotkeyBasePresetType"
+        static let overrides = "customHotkeyBindings"
+    }
+
+    static let settingKeys = [Key.type, Key.base, Key.overrides]
+
+    enum SaveResult {
+        case saved
+        case stale
+        case recoveryRequired
+    }
     
     init(userDefaults: UserDefaults = .standard) {
         self.userDefaults = userDefaults
     }
+
+    func loadState(repair: Bool = true) -> HotkeyPresetState {
+        let type = loadPresetType(migrate: repair)
+        guard type == .custom else { return HotkeyPresetState(selecting: type) }
+        return HotkeyPresetState(base: loadBasePresetType(), overrides: loadCustomBindings(backup: repair) ?? [:])
+    }
+
+    /// Two Custom presets can have different bindings. Reject a stale edit
+    /// before touching any of the three preferences that describe a preset.
+    func save(_ next: HotkeyPresetState, replacing previous: HotkeyPresetState) -> SaveResult {
+        func read() -> [String: NSObject] {
+            var values: [String: NSObject] = [:]
+            for key in Self.settingKeys { values[key] = userDefaults.object(forKey: key) as? NSObject }
+            return values
+        }
+
+        let original = read()
+        guard loadState(repair: false) == previous, read() == original else { return .stale }
+        guard next != previous else { return .saved }
+        guard let data = try? JSONEncoder().encode(next.overrides) else { return .recoveryRequired }
+        var expected = original
+        let updates: [(String, NSObject)] = [
+            (Key.overrides, data as NSData), (Key.base, next.base.rawValue as NSString),
+            (Key.type, next.type.rawValue as NSString)
+        ]
+        var verified = true
+        for (key, value) in updates where original[key] != value {
+            expected[key] = value
+            userDefaults.set(value, forKey: key)
+            if read() != expected {
+                verified = false
+                break
+            }
+        }
+        if verified { return .saved }
+
+        // Even a read of the old value can be stale after a successful write.
+        // Restore every attempted change unless a different edit is visible.
+        for (key, value) in updates.reversed() where expected[key] != original[key] {
+            let current = userDefaults.object(forKey: key) as? NSObject
+            guard current == value || current == original[key] else { continue }
+            if let old = original[key] { userDefaults.set(old, forKey: key) }
+            else { userDefaults.removeObject(forKey: key) }
+        }
+        return .recoveryRequired
+    }
     
     /// Load current preset type (with migration from old presets)
-    func loadPresetType() -> HotkeyPresetType {
-        guard let rawValue = userDefaults.string(forKey: presetTypeKey) else {
+    func loadPresetType(migrate: Bool = true) -> HotkeyPresetType {
+        guard let rawValue = userDefaults.string(forKey: Key.type) else {
             return .rapto
         }
         
@@ -447,26 +579,26 @@ class HotkeyPresetStorage {
             return type
         }
         
-        // Preset names saved by earlier versions
-        switch rawValue {
-        case "Yabai", "Aerospace", "Amethyst":
-            savePresetType(.vimStyle)
-            return .vimStyle
-        case "Rapto Default", "gridsnap":
-            savePresetType(.rapto)
-            return .rapto
-        default:
-            return .rapto
+        guard let type = Self.legacyPreset(rawValue) else { return .rapto }
+        if migrate { savePresetType(type) }
+        return type
+    }
+
+    private static func legacyPreset(_ name: String) -> HotkeyPresetType? {
+        switch name {
+        case "Yabai", "Aerospace", "Amethyst": return .vimStyle
+        case "Rapto Default", "gridsnap": return .rapto
+        default: return nil
         }
     }
     
     func savePresetType(_ type: HotkeyPresetType) {
-        userDefaults.set(type.rawValue, forKey: presetTypeKey)
+        userDefaults.set(type.rawValue, forKey: Key.type)
     }
     
     /// Load base preset type (the preset that custom bindings are based on)
     func loadBasePresetType() -> HotkeyPresetType {
-        guard let rawValue = userDefaults.string(forKey: basePresetTypeKey),
+        guard let rawValue = userDefaults.string(forKey: Key.base),
               let type = HotkeyPresetType(rawValue: rawValue) else {
             return .rapto
         }
@@ -474,19 +606,19 @@ class HotkeyPresetStorage {
     }
 
     func saveBasePresetType(_ type: HotkeyPresetType) {
-        userDefaults.set(type.rawValue, forKey: basePresetTypeKey)
+        userDefaults.set(type.rawValue, forKey: Key.base)
     }
     
-    func loadCustomBindings() -> [HotkeyAction: HotkeyBinding]? {
-        guard let data = userDefaults.data(forKey: customBindingsKey) else { return nil }
+    func loadCustomBindings(backup: Bool = true) -> [HotkeyAction: HotkeyBinding]? {
+        guard let data = userDefaults.data(forKey: Key.overrides) else { return nil }
         guard let entries = try? JSONDecoder().decode(LossyBindingList.self, from: data) else {
             debugLog("HotkeyPresetStorage", "Failed to decode custom bindings")
-            userDefaults.set(data, forKey: customBindingsKey + "_backup")
+            if backup { userDefaults.set(data, forKey: Key.overrides + "_backup") }
             return nil
         }
         if entries.skipped > 0 {
             // The next save drops the entries that failed; keep the data as it was
-            userDefaults.set(data, forKey: customBindingsKey + "_backup")
+            if backup { userDefaults.set(data, forKey: Key.overrides + "_backup") }
             debugLog("HotkeyPresetStorage", "Skipped \(entries.skipped) custom bindings that could not be read")
         }
         return entries.bindings
@@ -515,27 +647,18 @@ class HotkeyPresetStorage {
     
     func saveCustomBindings(_ bindings: [HotkeyAction: HotkeyBinding]) {
         if let data = try? JSONEncoder().encode(bindings) {
-            userDefaults.set(data, forKey: customBindingsKey)
+            userDefaults.set(data, forKey: Key.overrides)
         }
     }
+
     
     func loadCurrentPreset() -> HotkeyPreset {
-        let type = loadPresetType()
-        
-        if type == .custom {
-            return loadCustomPreset()
-        }
-        
-        return HotkeyPreset.preset(for: type)
+        loadState().preset
     }
     
     /// The base preset the user customized, with their overrides; a cleared shortcut is left out
     func loadCustomPreset() -> HotkeyPreset {
-        let bindings = Self.customBindings(
-            base: HotkeyPreset.preset(for: loadBasePresetType()).bindings,
-            custom: loadCustomBindings() ?? [:]
-        )
-        return HotkeyPreset(type: .custom, bindings: bindings)
+        HotkeyPresetState(base: loadBasePresetType(), overrides: loadCustomBindings() ?? [:]).preset
     }
 
     /// Actions added to the presets after users had saved their own shortcuts. Their default

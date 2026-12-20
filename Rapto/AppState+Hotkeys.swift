@@ -24,13 +24,47 @@ extension AppState {
         updateGroupCyclingHotkey()
     }
 
+    private var shortcutStorage: HotkeyPresetStorage {
+        HotkeyPresetStorage(userDefaults: layoutManager.storageDefaults)
+    }
+
+    var shortcutEditorState: HotkeyPresetState {
+        shortcutRecoveryState ?? shortcutStorage.loadState()
+    }
+
+    var settingsRecoveryMessage: String? {
+        shortcutRecoveryState == nil ? nil : ShortcutMessages.recovery
+    }
+
+    var canEditShortcuts: Bool {
+        shortcutRecoveryState == nil && settingsImportState == .idle
+    }
+
+    func saveShortcutEdit(_ next: HotkeyPresetState, replacing previous: HotkeyPresetState) -> HotkeyPresetState {
+        if let shortcutRecoveryState { return shortcutRecoveryState }
+        // The import panel can run the event loop, and a CLI import leaves
+        // a short interval before the outgoing application exits.
+        guard settingsImportState == .idle, next != previous else { return previous }
+        switch shortcutStorage.save(next, replacing: previous) {
+        case .saved:
+            if shouldManageHotkeys { applyHotkeyPreset(next.type) }
+            else { activeHotkeyPreset = next.type }
+            return next
+        case .stale:
+            return shortcutStorage.loadState(repair: false)
+        case .recoveryRequired:
+            shortcutRecoveryState = previous
+            return previous
+        }
+    }
+
     func currentHotkeyPreset() -> HotkeyPreset {
         if let override = hotkeyPresetOverride {
             return override
         }
-        let storage = HotkeyPresetStorage()
+        if let shortcutRecoveryState { return shortcutRecoveryState.preset }
         return activeHotkeyPreset == .custom
-            ? storage.loadCustomPreset()
+            ? shortcutStorage.loadCustomPreset()
             : HotkeyPreset.preset(for: activeHotkeyPreset)
     }
 
@@ -336,8 +370,7 @@ extension AppState {
             return
         }
         
-        let storage = HotkeyPresetStorage()
-        let preset = storage.loadCurrentPreset()
+        let preset = currentHotkeyPreset()
         
         debugLog("AppState"," Registering swap and move hotkeys from preset: \(preset.type.rawValue)")
         
@@ -623,6 +656,7 @@ extension AppState {
     }
     
     func removeHotkey(from template: GridTemplate) {
+        guard canEditShortcuts else { return }
         templateHotkeys = templateHotkeyStorage.removeHotkey(forTemplateID: template.id, from: templateHotkeys)
         hotkeyManager.unregisterTemplateHotkey(templateID: template.id)
         
@@ -630,6 +664,7 @@ extension AppState {
     }
     
     func assignCustomHotkey(to template: GridTemplate, binding: HotkeyBinding) {
+        guard canEditShortcuts else { return }
         let hotkey = TemplateHotkey(
             templateID: template.id,
             templateName: template.name,
@@ -1053,13 +1088,9 @@ extension AppState {
     // MARK: - Hotkey Preset Integration
 
     func applyHotkeyPreset(_ presetType: HotkeyPresetType) {
-        let preset = hotkeyPresetOverride ?? (
-            presetType == .custom
-                ? HotkeyPresetStorage().loadCustomPreset()
-                : HotkeyPreset.preset(for: presetType)
-        )
-        
+        guard shortcutRecoveryState == nil else { return }
         activeHotkeyPreset = presetType
+        let preset = currentHotkeyPreset()
         
         debugLog("AppState", " Applying hotkey preset: \(presetType.rawValue)")
         
@@ -1503,9 +1534,7 @@ extension AppState {
     
     /// Load and apply the saved hotkey preset on startup
     func loadSavedHotkeyPreset() {
-        let storage = HotkeyPresetStorage()
-        let savedPreset = storage.loadPresetType()
-        applyHotkeyPreset(savedPreset)
+        applyHotkeyPreset(shortcutStorage.loadPresetType())
     }
 }
 

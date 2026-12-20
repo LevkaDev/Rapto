@@ -138,7 +138,9 @@ struct OnboardingView: View {
     @State private var didAskAccessibility = false
     @State private var hoveredMode: TilingMode?
     @State private var autoTilingMaxWindows = OnboardingView.suggestedMaxWindows()
-    @State private var shortcuts = OnboardingShortcuts()
+    private var shortcuts: OnboardingShortcuts {
+        OnboardingShortcuts(bindings: appState.currentHotkeyPreset().bindings)
+    }
 
     private var welcomeAction: WindowAccessScope.WelcomeAction {
         appState.windowAccessScope.welcomeAction(scoped: WindowAccess.usesScopedPermissions)
@@ -181,7 +183,6 @@ struct OnboardingView: View {
         }
         .environment(\.colorScheme, .dark)
         .onAppear {
-            shortcuts = OnboardingShortcuts()
             if appState.currentMode != .none {
                 flow.chosenMode = appState.currentMode
             } else {

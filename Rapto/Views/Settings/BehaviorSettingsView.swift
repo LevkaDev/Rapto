@@ -20,7 +20,7 @@ struct BehaviorSettingsView: View {
     }
 
     private var currentPresetBindings: [HotkeyAction: HotkeyBinding] {
-        HotkeyPresetStorage().loadCurrentPreset().bindings
+        appState.currentHotkeyPreset().bindings
     }
 
     private var focusShortcutText: String {
