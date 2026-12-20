@@ -190,14 +190,6 @@ extension AppState {
         checkPassthroughState()
     }
 
-    func isFocusedAppInPassthrough() -> Bool {
-        guard let frontApp = NSWorkspace.shared.frontmostApplication,
-              let bundleID = frontApp.bundleIdentifier else {
-            return false
-        }
-        return passthroughApps.contains(bundleID)
-    }
-
     func resetPassthroughAppsToDefaults() {
         passthroughApps = AppState.defaultPassthroughApps
         checkPassthroughState()
@@ -221,8 +213,8 @@ extension AppState {
     }
 
     /// Check if Rapto is paused, recording a shortcut, or in a passthrough app and suspend/resume hotkeys
-    func checkPassthroughState() {
-        if isPaused || isRecordingShortcut || isFocusedAppInPassthrough() {
+    func checkPassthroughState(frontmostBundleID: String? = NSWorkspace.shared.frontmostApplication?.bundleIdentifier) {
+        if isPaused || isRecordingShortcut || frontmostBundleID.map(passthroughApps.contains) == true {
             if !hotkeyManager.isSuspended {
                 hotkeyManager.suspendHotkeys()
                 let reason = isPaused ? "paused" : (isRecordingShortcut ? "recording a shortcut" : "passthrough app")

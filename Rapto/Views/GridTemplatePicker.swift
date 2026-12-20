@@ -17,6 +17,7 @@ struct GridTemplatePicker<TrailingContent: View>: View {
     var onAddCustom: (() -> Void)? = nil
     
     var onDeleteCustom: ((GridTemplate) -> Bool)? = nil
+    var canDeleteCustom: (GridTemplate) -> Bool = { _ in true }
     
     var onRenameCustom: ((GridTemplate, String) -> Bool)? = nil
     
@@ -189,6 +190,7 @@ struct GridTemplatePicker<TrailingContent: View>: View {
                     } label: {
                         Label("Delete", systemImage: "trash")
                     }
+                    .disabled(!canDeleteCustom(template))
                 }
             } else if let onHideStandard {
                 Button(role: .destructive) {

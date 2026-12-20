@@ -12,10 +12,11 @@ ln -s "$root/Rapto" "$work/Rapto"
 mkdir "$work/RaptoTests" "$work/tmp"
 
 # Only link reviewed test files. Xcode still runs the complete suite.
-for file in TestDefaults AppBundleLookupTests AutomationWindowTitleTests DragHintTests HiddenDesktopWindowsTests \
-    OnboardingModeCopyTests ProblemReportTests RaptoCommandTests RaptoSnapshotTests StrictActionTests SettingsBackupTests \
-    SharedSpacesTests SlotTests SpaceSyncAndWorkspaceOpenTests StorageIsolationTests WindowLogPrivacyTests \
-    WindowAccessTests WindowAccessCandidateTests SpaceBarAccessTests WindowSwitcherMatcherTests WorkspaceSessionTests; do
+for file in TestDefaults AppBundleLookupTests AutomationWindowTitleTests DirectionalHotkeyTests DragHintTests \
+    HiddenDesktopWindowsTests HotkeyPresetStateTests OnboardingModeCopyTests ProblemReportTests RaptoCommandTests \
+    RaptoSnapshotTests StrictActionTests SettingsBackupTests SharedSpacesTests SlotTests SpaceSyncAndWorkspaceOpenTests \
+    StorageIsolationTests WindowLogPrivacyTests WindowAccessTests WindowAccessCandidateTests SpaceBarAccessTests \
+    WindowSwitcherMatcherTests WorkspaceSessionTests; do
     if [[ ! -f "$root/RaptoTests/$file.swift" ]]; then
         echo "Missing test source: $file.swift" >&2
         exit 1

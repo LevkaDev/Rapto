@@ -338,7 +338,7 @@ extension AppState {
             return activeWindowFlowBinding.displayString
         }
         guard startsServices else { return nil }
-        return HotkeyPresetStorage().loadCurrentPreset().bindings[action]?.displayString
+        return currentHotkeyPreset().bindings[action]?.displayString
     }
 
     func didEnterManualWithoutSavedTemplate(on screen: NSScreen) {

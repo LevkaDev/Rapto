@@ -1023,8 +1023,14 @@ extension AppState {
         return true
     }
 
+    func canDeleteCustomTemplate(_ template: GridTemplate) -> Bool {
+        canEditShortcuts || hotkey(for: template) == nil
+    }
+
     @discardableResult
     func deleteCustomTemplate(_ template: GridTemplate) -> Bool {
+        // Deleting this layout also edits its shortcut. Check before writing either change.
+        guard canDeleteCustomTemplate(template) else { return false }
         guard persistCustomTemplates(customTemplates.filter { $0.id != template.id }) else { return false }
         // Its shortcut would stay taken with no row in Settings to clear it
         if hotkey(for: template) != nil {

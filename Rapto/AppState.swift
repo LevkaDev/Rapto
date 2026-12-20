@@ -1195,6 +1195,9 @@ class AppState: ObservableObject {
     var workspaceOpenNavigationHandle: SpaceBarNavigationHandle?
 
     @Published var activeHotkeyPreset: HotkeyPresetType = .rapto
+    // Keep the last active bindings available even if a failed edit also
+    // prevented rollback. Only a fresh launch reads those settings again.
+    @Published var shortcutRecoveryState: HotkeyPresetState?
 
     // Modal panels can process CLI requests. After a successful import the
     // outgoing process also keeps serving requests until it has sent its reply.

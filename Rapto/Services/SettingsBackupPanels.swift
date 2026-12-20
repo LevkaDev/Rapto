@@ -70,7 +70,7 @@ enum SettingsBackupPanels {
         !isPaused
     }
 
-    static func importSettings(isPaused: (() -> Bool)? = nil) {
+    static func importSettings(isPaused: (() -> Bool)? = nil, canImport: () -> Bool = { true }) {
         guard canImportSettings(isPaused: isPaused?() ?? false) else {
             showAlert(title: "Rapto Is Paused", message: "Resume Rapto before importing settings.")
             return
@@ -79,7 +79,7 @@ enum SettingsBackupPanels {
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
         panel.message = "Choose a settings file exported from Rapto"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard panel.runModal() == .OK, let url = panel.url, canImport() else { return }
         guard canImportSettings(isPaused: isPaused?() ?? false) else {
             showAlert(title: "Rapto Is Paused", message: "Resume Rapto before importing settings.")
             return
@@ -92,7 +92,7 @@ enum SettingsBackupPanels {
             showAlert(title: "Could Not Import Settings", message: error.localizedDescription)
             return
         }
-        guard confirmImport(of: archive) else { return }
+        guard confirmImport(of: archive), canImport() else { return }
         guard canImportSettings(isPaused: isPaused?() ?? false) else {
             showAlert(title: "Rapto Is Paused", message: "Resume Rapto before importing settings.")
             return

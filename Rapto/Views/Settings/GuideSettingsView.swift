@@ -18,7 +18,7 @@ struct GuideSettingsView: View {
     @State private var didResetHintsRecently = false
 
     private var currentBindings: [HotkeyAction: HotkeyBinding] {
-        HotkeyPresetStorage().loadCurrentPreset().bindings
+        appState.currentHotkeyPreset().bindings
     }
 
     private var overlayShortcutText: String {

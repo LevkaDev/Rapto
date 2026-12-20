@@ -36,10 +36,11 @@ class HotkeyManager {
     
     private var templateHotkeys: [UInt32: HotkeyEntry] = [:]
     
-    private var swapHotkeys: [HotkeyEntry] = []
-    
-    private var moveToSlotHotkeys: [HotkeyEntry] = []
-    
+    let directional = DirectionalHotkeys()
+#if DEBUG
+    var directionalRegisterOverride: DirectionalHotkeys.Register?
+#endif
+
     /// Next hotkey ID to hand out. ID 1 is the main hotkey
     private var nextHotkeyID: UInt32 = 2
     
@@ -49,23 +50,17 @@ class HotkeyManager {
     private var storedMainHotkey: StoredHotkeyInfo?
     private var storedAdditionalHotkeys: [StoredHotkeyInfo] = []
     private var storedTemplateHotkeys: [UUID: StoredHotkeyInfo] = [:]
-    private var storedSwapHotkeys: [(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection)] = []
-    private var storedMoveToSlotHotkeys: [(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection)] = []
     private var storedWindowMoveHotkeys: [(keyCode: UInt32, modifiers: UInt32, direction: MoveToScreenDirection)] = []
     private var storedResizeHotkeys: [(keyCode: UInt32, modifiers: UInt32, direction: ResizeDirection)] = []
     private var storedFocusSlotHotkeys: [(keyCode: UInt32, modifiers: UInt32, slot: Int)] = []
-    private var storedFocusDirectionHotkeys: [(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection)] = []
     private var storedModeCycleHotkey: StoredHotkeyInfo?
     private var storedFullscreenHotkey: StoredHotkeyInfo?
     private var storedRestoreLayoutHotkey: StoredHotkeyInfo?
     
     /// Handlers for resume (stored separately as closures can't be easily stored with specific params)
-    private var swapHandler: ((SwapDirection) -> Void)?
-    private var moveToSlotHandler: ((SwapDirection) -> Void)?
     private var windowMoveHandler: ((MoveToScreenDirection) -> Void)?
     private var resizeHandler: ((ResizeDirection) -> Void)?
     private var focusSlotHandler: ((Int) -> Void)?
-    private var focusDirectionHandler: ((SwapDirection) -> Void)?  // Uses SwapDirection for left/right/up/down
     
     @available(*, deprecated, message: "Use suspendHotkeys/resumeHotkeys instead")
     var shouldPassthrough: (() -> Bool)?
@@ -97,7 +92,7 @@ class HotkeyManager {
     }
     
     private func handleHotkeyEvent(_ event: EventRef?) {
-        guard let event = event else { return }
+        guard !isSuspended, let event else { return }
         
         var hotKeyID = EventHotKeyID()
         GetEventParameter(
@@ -120,19 +115,9 @@ class HotkeyManager {
             return
         }
         
-        if let entry = swapHotkeys.first(where: { $0.id == hotKeyID.id }) {
-            debugLog("HotkeyManager", " handleHotkeyEvent: swap hotkey matched (id=\(hotKeyID.id))")
-            entry.handler()
-            return
-        }
-        
+        if directional.dispatch(id: hotKeyID.id) { return }
+
         if let entry = windowMoveHotkeys.first(where: { $0.id == hotKeyID.id }) {
-            entry.handler()
-            return
-        }
-        
-        if let entry = moveToSlotHotkeys.first(where: { $0.id == hotKeyID.id }) {
-            debugLog("HotkeyManager", " handleHotkeyEvent: move-to-slot hotkey matched (id=\(hotKeyID.id))")
             entry.handler()
             return
         }
@@ -150,11 +135,6 @@ class HotkeyManager {
         }
         
         if let entry = focusSlotHotkeys.first(where: { $0.id == hotKeyID.id }) {
-            entry.handler()
-            return
-        }
-        
-        if let entry = focusDirectionHotkeys.first(where: { $0.id == hotKeyID.id }) {
             entry.handler()
             return
         }
@@ -225,23 +205,18 @@ class HotkeyManager {
         storedMainHotkey = nil
         storedAdditionalHotkeys.removeAll()
         storedTemplateHotkeys.removeAll()
-        storedSwapHotkeys.removeAll()
-        storedMoveToSlotHotkeys.removeAll()
+        directional.reset()
         storedWindowMoveHotkeys.removeAll()
         storedResizeHotkeys.removeAll()
         storedFocusSlotHotkeys.removeAll()
-        storedFocusDirectionHotkeys.removeAll()
         storedModeCycleHotkey = nil
         storedFullscreenHotkey = nil
         storedRestoreLayoutHotkey = nil
         storedGenericHotkeys.removeAll()
         storedActionHotkeys.removeAll()
-        swapHandler = nil
-        moveToSlotHandler = nil
         windowMoveHandler = nil
         resizeHandler = nil
         focusSlotHandler = nil
-        focusDirectionHandler = nil
     }
     
     /// Unregisters all currently active Carbon hotkeys while leaving stored definitions intact.
@@ -256,16 +231,8 @@ class HotkeyManager {
         }
         additionalHotkeys.removeAll()
         
-        for entry in swapHotkeys {
-            UnregisterEventHotKey(entry.ref)
-        }
-        swapHotkeys.removeAll()
-        
-        for entry in moveToSlotHotkeys {
-            UnregisterEventHotKey(entry.ref)
-        }
-        moveToSlotHotkeys.removeAll()
-        
+        directional.suspend()
+
         for (_, entry) in actionHotkeys {
             UnregisterEventHotKey(entry.ref)
         }
@@ -290,11 +257,6 @@ class HotkeyManager {
             UnregisterEventHotKey(entry.ref)
         }
         focusSlotHotkeys.removeAll()
-        
-        for entry in focusDirectionHotkeys {
-            UnregisterEventHotKey(entry.ref)
-        }
-        focusDirectionHotkeys.removeAll()
         
         if let entry = modeCycleHotkey {
             UnregisterEventHotKey(entry.ref)
@@ -351,18 +313,9 @@ class HotkeyManager {
             registerTemplateHotkeyInternal(templateID: templateID, keyCode: stored.keyCode, modifiers: stored.modifiers, handler: stored.handler)
         }
         
-        if let handler = swapHandler, !storedSwapHotkeys.isEmpty {
-            for stored in storedSwapHotkeys {
-                registerSwapHotkeyInternal(keyCode: stored.keyCode, modifiers: stored.modifiers, direction: stored.direction, handler: handler)
-            }
-        }
-        
-        if let handler = moveToSlotHandler, !storedMoveToSlotHotkeys.isEmpty {
-            for stored in storedMoveToSlotHotkeys {
-                registerMoveToSlotHotkeyInternal(keyCode: stored.keyCode, modifiers: stored.modifiers, direction: stored.direction, handler: handler)
-            }
-        }
-        
+        directional.resume(.swap, register: registerDirection)
+        directional.resume(.move, register: registerDirection)
+
         if let handler = windowMoveHandler, !storedWindowMoveHotkeys.isEmpty {
             for stored in storedWindowMoveHotkeys {
                 registerWindowMoveHotkeyInternal(keyCode: stored.keyCode, modifiers: stored.modifiers, direction: stored.direction, handler: handler)
@@ -381,12 +334,8 @@ class HotkeyManager {
             }
         }
         
-        if let handler = focusDirectionHandler, !storedFocusDirectionHotkeys.isEmpty {
-            for stored in storedFocusDirectionHotkeys {
-                registerFocusDirectionHotkeyInternal(keyCode: stored.keyCode, modifiers: stored.modifiers, direction: stored.direction, handler: handler)
-            }
-        }
-        
+        directional.resume(.focus, register: registerDirection)
+
         if let stored = storedModeCycleHotkey {
             registerModeCycleHotkeyInternal(keyCode: stored.keyCode, modifiers: stored.modifiers, handler: stored.handler)
         }
@@ -644,149 +593,20 @@ class HotkeyManager {
         }
     }
     
-    // MARK: - Swap Hotkeys
+    // MARK: - Directional Hotkeys
     
     enum SwapDirection {
         case left, right, up, down
     }
     
-    func registerSwapHotkeysWithBindings(
-        _ bindings: [(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection)],
-        handler: @escaping (SwapDirection) -> Void
-    ) {
-        unregisterSwapHotkeys()
-        
-        self.swapHandler = handler
-        
-        storedSwapHotkeys = bindings
-        
-        guard !isSuspended else {
-            debugLog("HotkeyManager"," ⚠️ Swap hotkeys NOT registered - hotkeys are suspended")
-            return
-        }
-        
-        debugLog("HotkeyManager"," Registering swap hotkeys (isSuspended=\(isSuspended), swapHotkeys.count before=\(swapHotkeys.count))")
-        
-        for (keyCode, modifiers, direction) in bindings {
-            if let ref = registerAdditionalHotkey(
-                keyCode: keyCode,
-                modifiers: modifiers,
-                handler: { 
-                    debugLog("HotkeyManager", " 🔥 Swap hotkey fired: \(direction)")
-                    handler(direction) 
-                }
-            ) {
-                let entry = HotkeyEntry(
-                    id: nextHotkeyID - 1,
-                    ref: ref,
-                    handler: { 
-                        debugLog("HotkeyManager", " 🔥 Swap hotkey fired: \(direction)")
-                        handler(direction) 
-                    }
-                )
-                swapHotkeys.append(entry)
-                debugLog("HotkeyManager"," ✅ Registered swap hotkey: \(direction) (keyCode=0x\(String(keyCode, radix: 16)), id=\(entry.id))")
-            } else {
-                debugLog("HotkeyManager"," ❌ Failed to register swap hotkey: \(direction)")
-            }
-        }
-        
-        debugLog("HotkeyManager"," Registered \(swapHotkeys.count) swap hotkeys")
+    func registerDirection(_ key: HotkeyBinding) -> DirectionalHotkeys.Registration? {
+#if DEBUG
+        if let directionalRegisterOverride { return directionalRegisterOverride(key) }
+#endif
+        guard let ref = registerAdditionalHotkey(keyCode: key.keyCode, modifiers: key.modifiers, handler: {}) else { return nil }
+        return .init(id: nextHotkeyID - 1, release: { UnregisterEventHotKey(ref) == noErr })
     }
-    
-    /// Internal: Register a single swap hotkey (used by resume)
-    private func registerSwapHotkeyInternal(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection, handler: @escaping (SwapDirection) -> Void) {
-        if let ref = registerAdditionalHotkey(keyCode: keyCode, modifiers: modifiers, handler: { handler(direction) }) {
-            let entry = HotkeyEntry(id: nextHotkeyID - 1, ref: ref, handler: { handler(direction) })
-            swapHotkeys.append(entry)
-        }
-    }
-    
-    func unregisterSwapHotkeys() {
-        for entry in swapHotkeys {
-            UnregisterEventHotKey(entry.ref)
-        }
-        swapHotkeys.removeAll()
-        storedSwapHotkeys.removeAll()
-    }
-    
-    func registerMoveToSlotHotkeysWithBindings(
-        _ bindings: [(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection)],
-        handler: @escaping (SwapDirection) -> Void
-    ) {
-        debugLog("HotkeyManager"," 📋 registerMoveToSlotHotkeysWithBindings called with \(bindings.count) bindings")
-        
-        unregisterMoveToSlotHotkeys()
-        
-        self.moveToSlotHandler = handler
-        debugLog("HotkeyManager"," moveToSlotHandler set: YES")
-        
-        storedMoveToSlotHotkeys = bindings
-        debugLog("HotkeyManager"," storedMoveToSlotHotkeys count: \(storedMoveToSlotHotkeys.count)")
-        
-        guard !isSuspended else {
-            debugLog("HotkeyManager"," ⚠️ Move-to-slot hotkeys NOT registered - hotkeys are suspended")
-            return
-        }
-        
-        debugLog("HotkeyManager"," Registering move-to-slot hotkeys (isSuspended=\(isSuspended))")
-        
-        for (keyCode, modifiers, direction) in bindings {
-            let modString = formatModifiers(modifiers)
-            debugLog("HotkeyManager"," Attempting to register: \(direction) keyCode=0x\(String(keyCode, radix: 16)) mods=\(modString)")
-            
-            if let ref = registerAdditionalHotkey(
-                keyCode: keyCode,
-                modifiers: modifiers,
-                handler: { 
-                    debugLog("HotkeyManager", " 🔥 Move-to-slot hotkey fired: \(direction)")
-                    handler(direction) 
-                }
-            ) {
-                let entry = HotkeyEntry(
-                    id: nextHotkeyID - 1,
-                    ref: ref,
-                    handler: { 
-                        debugLog("HotkeyManager", " 🔥 Move-to-slot hotkey fired: \(direction)")
-                        handler(direction) 
-                    }
-                )
-                moveToSlotHotkeys.append(entry)
-                debugLog("HotkeyManager"," ✅ Registered move-to-slot: \(direction) (keyCode=0x\(String(keyCode, radix: 16)), id=\(entry.id), mods=\(modString))")
-            } else {
-                debugLog("HotkeyManager"," ❌ FAILED to register move-to-slot: \(direction) keyCode=0x\(String(keyCode, radix: 16)) mods=\(modString)")
-            }
-        }
-        
-        debugLog("HotkeyManager"," 📊 Move-to-slot registration complete: \(moveToSlotHotkeys.count)/\(bindings.count) hotkeys registered")
-    }
-    
-    /// Format modifier flags for logging
-    private func formatModifiers(_ mods: UInt32) -> String {
-        var parts: [String] = []
-        if mods & UInt32(controlKey) != 0 { parts.append("Ctrl") }
-        if mods & UInt32(optionKey) != 0 { parts.append("Opt") }
-        if mods & UInt32(shiftKey) != 0 { parts.append("Shift") }
-        if mods & UInt32(cmdKey) != 0 { parts.append("Cmd") }
-        return parts.isEmpty ? "none" : parts.joined(separator: "+")
-    }
-    
-    func unregisterMoveToSlotHotkeys() {
-        for entry in moveToSlotHotkeys {
-            UnregisterEventHotKey(entry.ref)
-        }
-        moveToSlotHotkeys.removeAll()
-        storedMoveToSlotHotkeys.removeAll()
-    }
-    
-    /// Internal: Register a single move-to-slot hotkey (used by resume)
-    private func registerMoveToSlotHotkeyInternal(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection, handler: @escaping (SwapDirection) -> Void) {
-        if let ref = registerAdditionalHotkey(keyCode: keyCode, modifiers: modifiers, handler: { handler(direction) }) {
-            let entry = HotkeyEntry(id: nextHotkeyID - 1, ref: ref, handler: { handler(direction) })
-            moveToSlotHotkeys.append(entry)
-        }
-    }
-    
+
     private func registerAdditionalHotkey(
         keyCode: UInt32,
         modifiers: UInt32,
@@ -907,55 +727,6 @@ class HotkeyManager {
             let entry = HotkeyEntry(id: nextHotkeyID - 1, ref: ref, handler: { handler(slot) })
             focusSlotHotkeys.append(entry)
         }
-    }
-    
-    // MARK: - Focus Direction Hotkeys (vim-style)
-    
-    private var focusDirectionHotkeys: [HotkeyEntry] = []
-    
-    func registerFocusDirectionHotkeys(
-        bindings: [(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection)],
-        handler: @escaping (SwapDirection) -> Void
-    ) {
-        unregisterFocusDirectionHotkeys()
-        
-        self.focusDirectionHandler = handler
-        storedFocusDirectionHotkeys = bindings.map { ($0.keyCode, $0.modifiers, $0.direction) }
-        
-        guard !isSuspended else { return }
-        
-        for (keyCode, modifiers, direction) in bindings {
-            if let ref = registerAdditionalHotkey(
-                keyCode: keyCode,
-                modifiers: modifiers,
-                handler: { handler(direction) }
-            ) {
-                let entry = HotkeyEntry(
-                    id: nextHotkeyID - 1,
-                    ref: ref,
-                    handler: { handler(direction) }
-                )
-                focusDirectionHotkeys.append(entry)
-            }
-        }
-        
-        debugLog("HotkeyManager", " Registered \(focusDirectionHotkeys.count) focus direction hotkeys")
-    }
-    
-    /// Internal: Register a single focus direction hotkey (used by resume)
-    private func registerFocusDirectionHotkeyInternal(keyCode: UInt32, modifiers: UInt32, direction: SwapDirection, handler: @escaping (SwapDirection) -> Void) {
-        if let ref = registerAdditionalHotkey(keyCode: keyCode, modifiers: modifiers, handler: { handler(direction) }) {
-            let entry = HotkeyEntry(id: nextHotkeyID - 1, ref: ref, handler: { handler(direction) })
-            focusDirectionHotkeys.append(entry)
-        }
-    }
-    
-    func unregisterFocusDirectionHotkeys() {
-        for entry in focusDirectionHotkeys {
-            UnregisterEventHotKey(entry.ref)
-        }
-        focusDirectionHotkeys.removeAll()
-        storedFocusDirectionHotkeys.removeAll()
     }
     
     // MARK: - Mode Cycle Hotkey

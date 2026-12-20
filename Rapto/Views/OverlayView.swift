@@ -64,6 +64,7 @@ struct OverlayView: View {
                     onDeleteCustom: { template in
                         appState.deleteCustomTemplate(template)
                     },
+                    canDeleteCustom: appState.canDeleteCustomTemplate,
                     onRenameCustom: { template, newName in
                         appState.renameCustomTemplate(template, newName: newName)
                     },

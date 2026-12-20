@@ -84,6 +84,27 @@ struct LayoutEditorSavingTests {
         #expect(state.tempZones.isEmpty)
     }
 
+    @Test("A locked editor cannot leave a shortcut behind when deleting its layout")
+    func deleteWhileShortcutsAreReadOnly() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let storage = CustomTemplateStorage(storageDirectory: folder)
+        let state = AppState(startServices: false, customTemplateStorage: storage)
+        let bound = GridTemplate(name: "With shortcut", icon: "square", zones: PredefinedTemplates.quarters.zones)
+        let free = GridTemplate(name: "Other", icon: "square", zones: PredefinedTemplates.quarters.zones)
+        state.customTemplates = [bound, free]
+        try storage.saveTemplates(state.customTemplates)
+        state.templateHotkeys = [
+            TemplateHotkey(templateID: bound.id, templateName: bound.name, keyCode: 0x4F, modifiers: 0)
+        ]
+        state.shortcutRecoveryState = state.shortcutEditorState
+        #expect(!state.deleteCustomTemplate(bound))
+        #expect(state.hotkey(for: bound) != nil)
+        #expect(state.deleteCustomTemplate(free))
+        #expect(state.customTemplates == [bound])
+        #expect(storage.loadTemplates() == [bound])
+    }
+
     @Test("Failed rename and delete keep the selected layout and its references intact")
     func failedRenameAndDelete() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

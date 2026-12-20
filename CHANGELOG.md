@@ -14,7 +14,16 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Add `--strict` to `mode` and `layout` with session, display and desktop checks, exact layout IDs and optional JSON results.
 - Add `rapto snapshot --json` with optional `--display <id>` to read current desktop layouts, slots, window groups and gaps in one versioned response, including while paused.
 
+### Changed
+- Keep Window Flow unassigned when a shortcut edit frees its default key in an older Custom preset. Users can reassign it in Settings or reset the preset.
+
 ### Fixed
+- Leave duplicate directional shortcuts inactive without rewriting saved or imported presets. Mark every conflicting action in Settings.
+- Show failed directional shortcut registrations in Settings, name the conflicting Rapto action or layout when known and retry only the affected shortcut.
+- Release old bindings before reusing them for a different action when switching shortcut styles.
+- Keep a custom layout with an assigned shortcut until the editor can safely remove both.
+- Roll back partial shortcut edits and keep the previous bindings in use until restart if Settings cannot verify a save.
+- Prevent pending shortcut edits from overwriting a JSON import before Rapto restarts.
 - Prevent overlapping JSON imports, block settings file operations while awaiting restart and number same-second backups without replacing existing files.
 - Preserve Auto Tiling slots when a window fills its display before macOS reports the full-screen desktop.
 - Fill newly available Auto Tiling slots from existing groups after placing new and returning windows.

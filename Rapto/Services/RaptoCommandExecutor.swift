@@ -213,12 +213,14 @@ enum RaptoCommandExecutor {
             return .success(appState.isPaused ? "Rapto paused\n" : "Rapto resumed\n")
 
         case .configExport(let path):
+            if let message = appState.settingsRecoveryMessage { return .failure(message) }
             guard appState.settingsImportState != .awaitingRestart else {
                 return .failure(settingsRestartMessage)
             }
             return executeConfigExport(path: path)
 
         case .configImport(let path):
+            if let message = appState.settingsRecoveryMessage { return .failure(message) }
             return executeConfigImport(path: path, appState: appState) {
                 // Give the CLI time to receive the success reply before exiting.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
