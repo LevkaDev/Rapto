@@ -213,10 +213,18 @@ enum RaptoCommandExecutor {
             return .success(appState.isPaused ? "Rapto paused\n" : "Rapto resumed\n")
 
         case .configExport(let path):
+            guard appState.settingsImportState != .awaitingRestart else {
+                return .failure(settingsRestartMessage)
+            }
             return executeConfigExport(path: path)
 
         case .configImport(let path):
-            return executeConfigImport(path: path)
+            return executeConfigImport(path: path, appState: appState) {
+                // Give the CLI time to receive the success reply before exiting.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    SettingsBackupPanels.relaunchApp()
+                }
+            }
         }
     }
 
@@ -982,16 +990,26 @@ enum RaptoCommandExecutor {
         }
     }
 
-    private static func executeConfigImport(path: String) -> RaptoControlResponse {
+    private static let settingsRestartMessage = "Wait for the app to restart after importing settings."
+
+    static func executeConfigImport(
+        path: String, appState: AppState, defaults: UserDefaults = .standard, paths: RaptoStoragePaths = .current,
+        scheduleRestart: () -> Void
+    ) -> RaptoControlResponse {
+        switch appState.settingsImportState {
+        case .awaitingRestart: return .failure(settingsRestartMessage)
+        case .importing: return .failure("Another settings import is in progress. Try again when it finishes.")
+        case .idle: break
+        }
+        appState.settingsImportState = .importing
         let url = URL(fileURLWithPath: path)
         do {
-            let count = try SettingsBackupPanels.importSettingsFileSilently(from: url)
-            // Reply before restarting so the CLI receives the success output cleanly.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                SettingsBackupPanels.relaunchApp()
-            }
+            let count = try SettingsBackupPanels.importSettingsFileSilently(from: url, defaults: defaults, paths: paths)
+            appState.settingsImportState = .awaitingRestart
+            scheduleRestart()
             return .success("Imported \(count) settings from \(url.path). Restarting Rapto.\n")
         } catch {
+            appState.settingsImportState = .idle
             return .failure("Could not import settings: \(error.localizedDescription)")
         }
     }

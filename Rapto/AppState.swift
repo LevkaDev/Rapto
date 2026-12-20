@@ -1196,6 +1196,14 @@ class AppState: ObservableObject {
 
     @Published var activeHotkeyPreset: HotkeyPresetType = .rapto
 
+    // Modal panels can process CLI requests. After a successful import the
+    // outgoing process also keeps serving requests until it has sent its reply.
+    enum SettingsImportState {
+        case idle, importing, awaitingRestart
+    }
+
+    @Published var settingsImportState: SettingsImportState = .idle
+
     /// Optional test override for hotkey preset resolution using harmless unused keys.
     var hotkeyPresetOverride: HotkeyPreset?
 

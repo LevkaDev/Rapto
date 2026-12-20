@@ -159,6 +159,189 @@ struct StorageIsolationTests {
         }
     }
 
+    @Test("Importing from Settings or waiting for the CLI restart blocks another import before file access")
+    func importDuringRestart() throws {
+        try withStorage { _, paths, defaults in
+            let app = AppState(startServices: false)
+            let source = paths.directory.appendingPathComponent("Settings.json")
+            let request = RaptoCommand.configImport(path: source.path)
+            app.settingsImportState = .importing
+            let busy = RaptoCommandExecutor.execute(request, appState: app)
+            #expect(!busy.ok && busy.stderr.contains("in progress"))
+            app.settingsImportState = .idle
+            let failed = RaptoCommandExecutor.execute(request, appState: app)
+            #expect(!failed.ok && failed.stderr.contains("Could not import settings"))
+            #expect(app.settingsImportState == .idle)
+
+            try files.createDirectory(at: paths.directory, withIntermediateDirectories: true)
+            defaults.set(12, forKey: "windowGap")
+            try SettingsBackupPanels.exportData(from: defaults, paths: paths).write(to: source)
+            defaults.set(4, forKey: "windowGap")
+            var restarts = 0
+            let first = RaptoCommandExecutor.executeConfigImport(path: source.path, appState: app,
+                                                                defaults: defaults, paths: paths) {
+                #expect(app.settingsImportState == .awaitingRestart)
+                restarts += 1
+            }
+            try #require(first.ok && restarts == 1)
+            try files.removeItem(at: source)
+            let before = try files.contentsOfDirectory(atPath: paths.safetyCopiesDirectory.path)
+            #expect(before.count == 1)
+            for command in [request, .configExport(path: source.path)] {
+                let retry = RaptoCommandExecutor.execute(command, appState: app)
+                #expect(!retry.ok && retry.exitCode == 1 && retry.stderr.contains("restart"))
+            }
+            #expect(!files.fileExists(atPath: source.path))
+            #expect(try files.contentsOfDirectory(atPath: paths.safetyCopiesDirectory.path) == before)
+            #expect(defaults.integer(forKey: "windowGap") == 12)
+            #expect(app.settingsImportState == .awaitingRestart)
+            #expect(RaptoCommandExecutor.execute(.help, appState: app).ok)
+            #expect(AppState(startServices: false).settingsImportState == .idle)
+        }
+    }
+
+    @Test("A failed backup leaves settings intact and a retry can still import")
+    func retryAfterBackupFailure() throws {
+        try withStorage { _, paths, defaults in
+            try files.createDirectory(at: paths.directory, withIntermediateDirectories: true)
+            let source = paths.directory.appendingPathComponent("Settings.json")
+            defaults.set(12, forKey: "windowGap")
+            try SettingsBackupPanels.exportData(from: defaults, paths: paths).write(to: source)
+            defaults.set(4, forKey: "windowGap")
+            let blocker = Data("not a folder".utf8)
+            try blocker.write(to: paths.safetyCopiesDirectory)
+            let app = AppState(startServices: false)
+            var restarts = 0
+            @MainActor func attempt() -> RaptoControlResponse {
+                RaptoCommandExecutor.executeConfigImport(path: source.path, appState: app,
+                                                         defaults: defaults, paths: paths) { restarts += 1 }
+            }
+            #expect(!attempt().ok)
+            #expect(restarts == 0 && app.settingsImportState == .idle)
+            #expect(defaults.integer(forKey: "windowGap") == 4)
+            #expect(try Data(contentsOf: paths.safetyCopiesDirectory) == blocker)
+            try files.removeItem(at: paths.safetyCopiesDirectory)
+            #expect(attempt().ok)
+            #expect(restarts == 1 && app.settingsImportState == .awaitingRestart)
+            #expect(defaults.integer(forKey: "windowGap") == 12)
+        }
+    }
+
+    @Test("Same-second imports keep separate backups and can restore the first one")
+    func rapidImports() throws {
+        try withStorage { _, paths, defaults in
+            try files.createDirectory(at: paths.directory, withIntermediateDirectories: true)
+            let source = paths.directory.appendingPathComponent("Settings.json")
+            @MainActor func archive(_ gap: Int) throws -> Data {
+                defaults.set(gap, forKey: "windowGap")
+                return try SettingsBackupPanels.exportData(from: defaults, paths: paths)
+            }
+            let first = try archive(12)
+            let second = try archive(20)
+            defaults.set(4, forKey: "windowGap")
+            let date = Date()
+            @MainActor func apply(_ url: URL) throws {
+                _ = try SettingsBackupPanels.importSettingsFileSilently(from: url, defaults: defaults, paths: paths, date: date)
+            }
+            try first.write(to: source)
+            try apply(source)
+            let directory = paths.safetyCopiesDirectory
+            let original = try #require(files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+            let stem = original.deletingPathExtension().lastPathComponent
+            #expect(stem.hasPrefix("Before Import ") && !stem.contains("("))
+            let bytes = try Data(contentsOf: original)
+            try second.write(to: source)
+            try apply(source)
+            #expect(try Data(contentsOf: original) == bytes)
+            #expect(defaults.integer(forKey: "windowGap") == 20)
+            try apply(original)
+            #expect(defaults.integer(forKey: "windowGap") == 4)
+            #expect(try files.contentsOfDirectory(atPath: directory.path).count == 3)
+            for (suffix, gap) in [("", 4), (" (2)", 12), (" (3)", 20)] {
+                let file = directory.appendingPathComponent("\(stem)\(suffix).json")
+                #expect(try SettingsBackup.read(Data(contentsOf: file)).settings["windowGap"] as? Int == gap)
+            }
+        }
+    }
+
+    @Test("Same-second numbering continues past ten when rotation has removed the original name")
+    func numberedRotation() throws {
+        try withStorage { _, paths, defaults in
+            let directory = paths.safetyCopiesDirectory
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            let source = paths.directory.appendingPathComponent("Settings.json")
+            try SettingsBackupPanels.exportData(from: defaults, paths: paths).write(to: source)
+            let date = Date()
+            @MainActor func backup(_ gap: Int) throws {
+                defaults.set(gap, forKey: "windowGap")
+                _ = try SettingsBackupPanels.importSettingsFileSilently(from: source, defaults: defaults, paths: paths, date: date)
+            }
+            try backup(1)
+            let original = try #require(files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first)
+            let stem = original.deletingPathExtension().lastPathComponent
+            let link = directory.appendingPathComponent("\(stem) (2).json")
+            try files.setAttributes([.creationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: original.path)
+            let missing = paths.directory.appendingPathComponent("missing.json")
+            try files.createSymbolicLink(at: link, withDestinationURL: missing)
+            let note = directory.appendingPathComponent("\(stem) (01).json")
+            let bytes = Data("keep".utf8)
+            try bytes.write(to: note)
+            for number in 3...12 {
+                try backup(number)
+                let file = directory.appendingPathComponent("\(stem) (\(number)).json")
+                // Force numeric ordering to break ties in file creation times.
+                try files.setAttributes([.creationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: file.path)
+            }
+            #expect(try files.destinationOfSymbolicLink(atPath: link.path) == missing.path)
+            #expect(!files.fileExists(atPath: missing.path))
+            #expect(try Data(contentsOf: note) == bytes)
+            #expect(try files.contentsOfDirectory(atPath: directory.path).count == 7)
+            for number in 8...12 {
+                let file = directory.appendingPathComponent("\(stem) (\(number)).json")
+                #expect(try SettingsBackup.read(Data(contentsOf: file)).settings["windowGap"] as? Int == number)
+            }
+        }
+    }
+
+    @Test("Rotation ignores unrelated files, folders and symlinks and always keeps the latest write")
+    func rotateOnlyBackups() throws {
+        try withStorage { _, paths, defaults in
+            let directory = paths.safetyCopiesDirectory
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            let folder = directory.appendingPathComponent("Before Import 2000-01-01 00.00.00.json")
+            try files.createDirectory(at: folder, withIntermediateDirectories: false)
+            let note = directory.appendingPathComponent("Before Import 2000-01-02 00.00.00 notes.json")
+            let bytes = Data("keep".utf8)
+            try bytes.write(to: note)
+            let link = directory.appendingPathComponent("Before Import 2000-01-03 00.00.00.json")
+            try files.createSymbolicLink(at: link, withDestinationURL: note)
+            for day in 1...5 {
+                try bytes.write(to: directory.appendingPathComponent("Before Import 2099-01-0\(day) 00.00.00.json"))
+            }
+            let source = paths.directory.appendingPathComponent("Settings.json")
+            try SettingsBackupPanels.exportData(from: defaults, paths: paths).write(to: source)
+            defaults.set(4, forKey: "windowGap")
+            _ = try SettingsBackupPanels.importSettingsFileSilently(from: source, defaults: defaults, paths: paths,
+                                                                    date: Date(timeIntervalSince1970: 1_700_000_000))
+            #expect(files.fileExists(atPath: folder.path))
+            #expect(try Data(contentsOf: note) == bytes)
+            #expect(try files.destinationOfSymbolicLink(atPath: link.path) == note.path)
+            let names = try files.contentsOfDirectory(atPath: directory.path)
+            #expect(names.count == 8)
+            #expect(!names.contains("Before Import 2099-01-01 00.00.00.json"))
+            let latest = try #require(names.first { $0.hasPrefix("Before Import 2023-") })
+            let data = try Data(contentsOf: directory.appendingPathComponent(latest))
+            #expect(try SettingsBackup.read(data).settings["windowGap"] as? Int == 4)
+            _ = try SettingsBackupPanels.importSettingsFileSilently(from: source, defaults: defaults, paths: paths,
+                                                                    date: Date(timeIntervalSince1970: 1_700_000_001))
+            let remaining = try files.contentsOfDirectory(atPath: directory.path)
+            #expect(remaining.count == 8)
+            #expect(remaining.contains(latest))
+            #expect(!remaining.contains("Before Import 2099-01-02 00.00.00.json"))
+            #expect(try Data(contentsOf: directory.appendingPathComponent(latest)) == data)
+        }
+    }
+
     @Test("Import backs up the active build and rotates only its five most recent copies")
     func importAndRotation() throws {
         try withStorage { release, debug, defaults in

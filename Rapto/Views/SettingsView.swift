@@ -843,9 +843,10 @@ struct GeneralSettingsView: View {
             SettingsSection("Settings File", icon: "externaldrive") {
                 SettingsRow("Save Settings to a File") {
                     Button("Export…") {
-                        SettingsBackupPanels.exportSettings()
+                        SettingsBackupPanels.exportSettings { appState.settingsImportState != .awaitingRestart }
                     }
                     .buttonStyle(.neu)
+                    .disabled(appState.settingsImportState == .awaitingRestart)
                 }
 
                 Divider()
@@ -860,10 +861,13 @@ struct GeneralSettingsView: View {
                         }
 
                         Button("Import…") {
+                            guard appState.settingsImportState == .idle else { return }
+                            appState.settingsImportState = .importing
+                            defer { appState.settingsImportState = .idle }
                             SettingsBackupPanels.importSettings(isPaused: { appState.isPaused })
                         }
                         .buttonStyle(.neu)
-                        .disabled(appState.isPaused)
+                        .disabled(appState.isPaused || appState.settingsImportState != .idle)
                         .help(appState.isPaused ? "Resume Rapto before importing settings." : "Import a settings file and restart Rapto.")
                     }
                 }
