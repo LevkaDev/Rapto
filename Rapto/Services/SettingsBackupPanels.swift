@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import Darwin
 import UniformTypeIdentifiers
 
 @MainActor
@@ -29,10 +30,10 @@ enum SettingsBackupPanels {
     /// Validates, backs up current settings, and applies an archive from disk without modal dialogs.
     /// Callers must call `relaunchApp()` right after replying to the user.
     static func importSettingsFileSilently(
-        from url: URL, defaults: UserDefaults = .standard, paths: RaptoStoragePaths = .current
+        from url: URL, defaults: UserDefaults = .standard, paths: RaptoStoragePaths = .current, date: Date = Date()
     ) throws -> Int {
         let archive = try SettingsBackup.read(Data(contentsOf: url))
-        try applyWithSafetyCopy(archive, defaults: defaults, paths: paths)
+        try applyWithSafetyCopy(archive, defaults: defaults, paths: paths, date: date)
         debugLog("SettingsBackup", "Imported \(archive.settings.count) settings via CLI from Rapto \(archive.appVersion)")
         defaults.synchronize()
         return archive.settings.count
@@ -44,12 +45,13 @@ enum SettingsBackupPanels {
 
     // MARK: - Export
 
-    static func exportSettings() {
+    static func exportSettings(canExport: () -> Bool) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "Rapto Settings \(dayStamp()).json"
         panel.message = "Saves your settings, shortcuts, layouts and workspaces to one file"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        // A CLI import may have completed while the save panel was open.
+        guard panel.runModal() == .OK, let url = panel.url, canExport() else { return }
         do {
             try exportData().write(to: url, options: .atomic)
             debugLog("SettingsBackup", "Exported settings to \(url.lastPathComponent)")
@@ -134,24 +136,84 @@ enum SettingsBackupPanels {
 
     /// Settings and the CLI must back up the same store they are about to replace.
     private static func applyWithSafetyCopy(
-        _ archive: SettingsBackup.Archive, defaults: UserDefaults, paths: RaptoStoragePaths
+        _ archive: SettingsBackup.Archive, defaults: UserDefaults, paths: RaptoStoragePaths, date: Date = Date()
     ) throws {
         let directory = paths.safetyCopiesDirectory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let previous = try safetyCopies(in: directory)
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        let file = directory.appendingPathComponent("\(safetyCopyPrefix)\(formatter.string(from: Date())).json")
-        try exportData(from: defaults, paths: paths).write(to: file, options: .atomic)
-
-        // Names sort by date, so the oldest come first
-        let copies = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix(safetyCopyPrefix) }
-            .sorted { $0.lastPathComponent < $1.lastPathComponent }
-        for old in copies.dropLast(keptSafetyCopies) {
-            try? FileManager.default.removeItem(at: old)
-        }
+        let stamp = formatter.string(from: date)
+        // Rotation can leave numbered copies after the unnumbered one is gone.
+        let last = previous.filter { $0.stamp == stamp }.map(\.number).max() ?? 0
+        try writeSafetyCopy(exportData(from: defaults, paths: paths), in: directory, stamp: stamp, after: last)
         try SettingsBackup.apply(archive, to: defaults, templatesFile: paths.templatesFile)
+
+        // Never prune the copy we just made, even if the clock moved back.
+        for old in previous.dropLast(keptSafetyCopies - 1) {
+            unlink(old.url.path)
+        }
+    }
+
+    private struct SafetyCopy {
+        let url: URL
+        let created: Date
+        let stamp: String
+        let number: Int
+    }
+
+    private static func safetyCopies(in directory: URL) throws -> [SafetyCopy] {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .creationDateKey]
+        let entries = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+        let filename = #/([0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}\.[0-9]{2}\.[0-9]{2})(?: \(([1-9][0-9]*)\))?\.json/#
+        let copies = entries.compactMap { url -> SafetyCopy? in
+            let name = url.lastPathComponent
+            guard name.hasPrefix(safetyCopyPrefix),
+                  let match = name.dropFirst(safetyCopyPrefix.count).wholeMatch(of: filename),
+                  let values = try? url.resourceValues(forKeys: keys),
+                  values.isRegularFile == true, values.isSymbolicLink == false,
+                  let created = values.creationDate else { return nil }
+            let number: Int
+            if let suffix = match.2 {
+                guard let index = Int(suffix), index > 1 else { return nil }
+                number = index
+            } else {
+                number = 1
+            }
+            return SafetyCopy(url: url, created: created, stamp: String(match.1), number: number)
+        }
+        // The local time in a filename can repeat or go backwards at the end of daylight saving time.
+        return copies.sorted {
+            ($0.created, $0.stamp, $0.number) < ($1.created, $1.stamp, $1.number)
+        }
+    }
+
+    // Publish only a complete file. An existing name, including a dangling
+    // symlink, must never be replaced even if it appeared during the write.
+    private static func writeSafetyCopy(_ data: Data, in directory: URL, stamp: String, after last: Int) throws {
+        let temporary = directory.appendingPathComponent(".rapto-\(UUID().uuidString)")
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        do {
+            let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try file.write(contentsOf: data)
+            try file.close()
+            var number = last
+            while number < Int.max {
+                number += 1
+                let suffix = number == 1 ? "" : " (\(number))"
+                let destination = directory.appendingPathComponent("\(safetyCopyPrefix)\(stamp)\(suffix).json")
+                if renamex_np(temporary.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+                guard errno == EEXIST else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            throw POSIXError(.EOVERFLOW)
+        } catch {
+            unlink(temporary.path)
+            throw error
+        }
     }
 
     private static let safetyCopyPrefix = "Before Import "

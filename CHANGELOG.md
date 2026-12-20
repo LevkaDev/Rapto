@@ -15,6 +15,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Add `rapto snapshot --json` with optional `--display <id>` to read current desktop layouts, slots, window groups and gaps in one versioned response, including while paused.
 
 ### Fixed
+- Prevent overlapping JSON imports, block settings file operations while awaiting restart and number same-second backups without replacing existing files.
 - Preserve Auto Tiling slots when a window fills its display before macOS reports the full-screen desktop.
 - Fill newly available Auto Tiling slots from existing groups after placing new and returning windows.
 - Refresh the group indicator after cycling between windows of the same app to pick up delayed changes in window order.
