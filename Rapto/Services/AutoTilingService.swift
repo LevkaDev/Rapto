@@ -192,6 +192,8 @@ class AutoTilingService: ObservableObject {
     /// Optional test/dependency seams (default to live system services when nil).
     var enumerateWindowsProvider: (() -> [WindowInfo])?
     var fullScreenWindowList: () -> [[String: Any]] = WindowLayoutManager.allWindowRows
+    var frontmostAppPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var keyboardFocusID: ((pid_t) -> CGWindowID?)?
     var isWindowEligibleOverride: ((WindowInfo) -> Bool)?
     var batchSetFramesHandler: (([AccessibilityService.BatchFrameTarget]) -> [CGWindowID: Bool])?
     var windowMoveInProgress: () -> Bool
@@ -1664,41 +1666,14 @@ class AutoTilingService: ObservableObject {
         screenTemplates[screenID] = newTemplate
         activeTemplate = newTemplate
         
-        // Pre-cache ALL AXWindow references BEFORE moving any windows!
-        // This is necessary because position-based window matching fails after windows move.
-        // When Window A moves to position X, searching for Window B at position X will find Window A.
-        let allWindowsToPosition = newSlots.flatMap { $0.windows }
-        let axWindowCache = accessibilityService.batchGetAXWindows(for: allWindowsToPosition)
-
-        let displayBounds = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
-        var batchTargets: [AccessibilityService.BatchFrameTarget] = []
-        batchTargets.reserveCapacity(allWindowsToPosition.count)
-        for slot in newSlots where !slot.isEmpty {
-            for window in slot.windows.reversed() {
-                batchTargets.append(
-                    AccessibilityService.BatchFrameTarget(
-                        window: window,
-                        axWindow: axWindowCache[window.windowID],
-                        frame: slot.frame,
-                        displayBounds: displayBounds,
-                        stayOnDisplay: true
-                    )
-                )
-            }
-        }
-
+        let batch = prepareWindowBatch(for: newSlots, on: screen, frontToBack: freshWindows, afterRemoval: true)
         var startedTransition = false
-        _ = accessibilityService.batchSetWindowFrames(batchTargets) { [weak self] in
+        _ = accessibilityService.batchSetWindowFrames(batch.targets) { [weak self] in
             startedTransition = true
             self?.onLayoutTransition?(true)
         }
 
-        // Only a group needs its primary on top; raising every tile reshuffles the stacking order
-        for slot in newSlots where slot.windowCount > 1 {
-            if let primary = slot.primaryWindow, let cachedAXWindow = axWindowCache[primary.windowID] {
-                accessibilityService.raiseWindow(axWindow: cachedAXWindow)
-            }
-        }
+        restoreWindowOrder(batch)
         if startedTransition {
             onLayoutTransition?(false)
         } else {
@@ -2039,98 +2014,24 @@ class AutoTilingService: ObservableObject {
             layoutManager.saveLayoutInfo(forSpaceID: spaceID, screenID: screenID)
         }
         
-        // Batch-lookup ALL AXUIElements BEFORE moving any windows
-        // This prevents position-based matching errors when windows move during redistribute.
-        // Without this, when Window A moves to position X, searching for Window B at position X finds Window A.
-        let allWindowsToPosition = newSlots.flatMap { $0.windows }
-        let axWindowCache = batchSetFramesHandler == nil
-            ? accessibilityService.batchGetAXWindows(for: allWindowsToPosition)
-            : [:]
-        debugLog("AutoTiling", "📦 Batch cached \(axWindowCache.count)/\(allWindowsToPosition.count) AXWindows before positioning")
-        
-        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        var frontmostWindowToRaise: WindowInfo?
-        var focusedWindowToRaise: WindowInfo?
-        let displayBounds = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
-        var batchTargets: [AccessibilityService.BatchFrameTarget] = []
-        var groupedFrontWindowsToRaise: [WindowInfo] = []
-
-        for slot in newSlots {
-            guard !slot.isEmpty else { continue }
-
-            // Only a desktop return gets here with a focused window: its slot stays as the user left it
-            if let focused = slot.windows.first(where: { isWindowFocused?($0.windowID) == true }) {
-                onFocusedWindowSlotFrameUpdated?(focused.windowID, slot.frame)
-                focusedWindowToRaise = focused
-                continue
-            }
-
-            if slot.windowCount == 1 {
-                let window = slot.primaryWindow!
-                batchTargets.append(
-                    AccessibilityService.BatchFrameTarget(
-                        window: window,
-                        axWindow: axWindowCache[window.windowID],
-                        frame: slot.frame,
-                        displayBounds: displayBounds,
-                        stayOnDisplay: true
-                    )
-                )
-                if window.ownerPID == frontmostPID {
-                    frontmostWindowToRaise = window
-                }
-            } else {
-                logger.info("Slot \(slot.index + 1) has \(slot.windowCount) windows (group)")
-                let frontmostInGroup = slot.windows.first { $0.ownerPID == frontmostPID }
-
-                // Queue non-frontmost windows first (reversed so primary runs last), then frontmost last
-                for window in slot.windows.reversed() where window.windowID != frontmostInGroup?.windowID {
-                    batchTargets.append(
-                        AccessibilityService.BatchFrameTarget(
-                            window: window,
-                            axWindow: axWindowCache[window.windowID],
-                            frame: slot.frame,
-                            displayBounds: displayBounds,
-                            stayOnDisplay: true
-                        )
-                    )
-                }
-
-                if let frontmost = frontmostInGroup {
-                    batchTargets.append(
-                        AccessibilityService.BatchFrameTarget(
-                            window: frontmost,
-                            axWindow: axWindowCache[frontmost.windowID],
-                            frame: slot.frame,
-                            displayBounds: displayBounds,
-                            stayOnDisplay: true
-                        )
-                    )
-                    frontmostWindowToRaise = frontmost
-                    groupedFrontWindowsToRaise.append(frontmost)
-                } else if let activeWindow = slot.primaryWindow {
-                    groupedFrontWindowsToRaise.append(activeWindow)
-                }
-            }
-        }
-
+        var batch = prepareWindowBatch(for: newSlots, on: screen, frontToBack: allWindows)
         if fullScreenReturn != nil, savedLayoutInfo != nil {
             // macOS may already have put the original pair back in its saved frames.
-            batchTargets.removeAll { AccessibilityService.framesMatch($0.window.frame, $0.frame) }
+            batch.targets.removeAll { AccessibilityService.framesMatch($0.window.frame, $0.frame) }
         }
 
         var startedTransition = false
         let moveResults: [CGWindowID: Bool]
         if let batchSetFramesHandler {
-            moveResults = batchSetFramesHandler(batchTargets)
+            moveResults = batchSetFramesHandler(batch.targets)
         } else {
-            moveResults = accessibilityService.batchSetWindowFrames(batchTargets) { [weak self] in
+            moveResults = accessibilityService.batchSetWindowFrames(batch.targets) { [weak self] in
                 startedTransition = true
                 self?.onLayoutTransition?(true)
             }
         }
 
-        for target in batchTargets where moveResults[target.window.windowID] == true {
+        for target in batch.targets where moveResults[target.window.windowID] == true {
             let newFrame = batchSetFramesHandler != nil
                 ? target.frame
                 : accessibilityService.expectedFrame(target.frame, windowID: target.window.windowID)
@@ -2142,22 +2043,7 @@ class AutoTilingService: ObservableObject {
         }
 
         if batchSetFramesHandler == nil {
-            // Keep grouped slots' active window on top without activating background apps
-            for frontWindow in groupedFrontWindowsToRaise {
-                if let axWin = axWindowCache[frontWindow.windowID] {
-                    accessibilityService.raiseWindow(axWindow: axWin)
-                }
-            }
-
-            // Keep the focused/frontmost window on top without re-activating an already-frontmost app
-            if let frontmost = focusedWindowToRaise ?? frontmostWindowToRaise {
-                if frontmost.ownerPID == frontmostPID, let axWin = axWindowCache[frontmost.windowID] {
-                    accessibilityService.raiseWindow(axWindow: axWin)
-                } else {
-                    accessibilityService.raiseWindow(frontmost)
-                }
-                logger.info("Raised frontmost window \(frontmost.windowID) after redistribution")
-            }
+            restoreWindowOrder(batch)
         }
 
         if startedTransition {
@@ -2193,6 +2079,94 @@ class AutoTilingService: ObservableObject {
         }
     }
     
+    // MARK: - Window order during redistribution
+
+    private struct WindowBatch {
+        let frontmostPID: pid_t?
+        let keyboardWindow: WindowInfo?
+        let axWindows: [CGWindowID: AXUIElement]
+        var focusModeWindow: WindowInfo?
+        var groupPrimaries: [WindowInfo] = []
+        var targets: [AccessibilityService.BatchFrameTarget] = []
+    }
+
+    private func prepareWindowBatch(
+        for slots: [Slot], on screen: NSScreen, frontToBack: [WindowInfo], afterRemoval: Bool = false
+    ) -> WindowBatch {
+        let windows = slots.flatMap(\.windows)
+        // Resolve elements before any frames change. A moved window can otherwise match a sibling's old frame.
+        let axWindows = afterRemoval || batchSetFramesHandler == nil
+            ? accessibilityService.batchGetAXWindows(for: windows)
+            : [:]
+        let pid = frontmostAppPID()
+        // The removal path only needs to restore stacking when a group remains.
+        let needsStacking = !afterRemoval || slots.contains(where: \.hasGroup)
+        let keyboardWindow = needsStacking ? windowToRestore(pid: pid, frontToBack: frontToBack, tiled: windows) : nil
+        var batch = WindowBatch(frontmostPID: pid, keyboardWindow: keyboardWindow, axWindows: axWindows)
+        batch.targets.reserveCapacity(windows.count)
+        let displayBounds = screenManager.convertToCGCoordinates(frame: screen.frame, for: screen)
+
+        for slot in slots where !slot.isEmpty {
+            // A desktop return can leave a Focus Mode window covering its original slot.
+            if !afterRemoval, let focused = slot.windows.first(where: { isWindowFocused?($0.windowID) == true }) {
+                onFocusedWindowSlotFrameUpdated?(focused.windowID, slot.frame)
+                batch.focusModeWindow = focused
+                continue
+            }
+
+            // Place the top member last without changing the order used to cycle through the group.
+            var order = Array(slot.windows.reversed())
+            if slot.hasGroup {
+                if let index = order.firstIndex(where: { $0.windowID == keyboardWindow?.windowID }) {
+                    let active = order.remove(at: index)
+                    order.append(active)
+                } else if let primary = slot.primaryWindow {
+                    batch.groupPrimaries.append(primary)
+                }
+            }
+            for window in order {
+                batch.targets.append(AccessibilityService.BatchFrameTarget(
+                    window: window, axWindow: axWindows[window.windowID], frame: slot.frame,
+                    displayBounds: displayBounds, stayOnDisplay: true
+                ))
+            }
+        }
+        return batch
+    }
+
+    private func windowToRestore(pid: pid_t?, frontToBack: [WindowInfo], tiled: [WindowInfo]) -> WindowInfo? {
+        guard let pid, tiled.contains(where: { $0.ownerPID == pid }) else { return nil }
+        // Even a single listed document can have a dialog in front of it. If AX is unavailable,
+        // check the full window order so a floating window or one on another display keeps focus.
+        let id = keyboardFocusID?(pid) ?? frontToBack.first { $0.ownerPID == pid }?.windowID
+        return tiled.first { $0.ownerPID == pid && $0.windowID == id }
+    }
+
+    private func restoreWindowOrder(_ batch: WindowBatch) {
+        let currentPID = frontmostAppPID()
+        let keyboardElement = batch.keyboardWindow.flatMap { batch.axWindows[$0.windowID] }
+        for primary in batch.groupPrimaries {
+            // Raising a sibling can take the keyboard from an untiled window or the app just selected.
+            if primary.ownerPID == currentPID && (currentPID != batch.frontmostPID || keyboardElement == nil) { continue }
+            if let element = batch.axWindows[primary.windowID] {
+                accessibilityService.raiseWindow(axWindow: element)
+            }
+        }
+
+        guard currentPID == batch.frontmostPID else { return }
+        if let focused = batch.focusModeWindow {
+            if focused.ownerPID == currentPID, let element = batch.axWindows[focused.windowID] {
+                accessibilityService.raiseWindow(axWindow: element)
+            } else {
+                accessibilityService.raiseWindow(focused)
+            }
+        } else if let keyboardElement {
+            accessibilityService.raiseWindow(axWindow: keyboardElement)
+        } else if let window = batch.keyboardWindow {
+            accessibilityService.raiseWindowSilently(window)
+        }
+    }
+
     // MARK: - Slot Assignment by Position
 
     /// Template frames for the zones, in CG coordinates

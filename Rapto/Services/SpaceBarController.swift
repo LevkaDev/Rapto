@@ -1325,6 +1325,12 @@ final class SpaceBarController: ObservableObject {
         return focusedWindowID(pid: pid)
     }
 
+    /// A layout change can fall back to window order if the app is busy.
+    func keyboardFocusID(for pid: pid_t) -> CGWindowID? {
+        guard pid != getpid(), let id = focusedWindowID(pid: pid, timeout: Self.quickAXTimeout), id != 0 else { return nil }
+        return id
+    }
+
     private func focusedWindowID(pid: pid_t, timeout: Float? = nil) -> CGWindowID? {
         if let focusedWindowIDProvider {
             return focusedWindowIDProvider(pid)

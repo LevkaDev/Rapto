@@ -1420,6 +1420,9 @@ class AppState: ObservableObject {
         self.autoTilingService?.isWindowFloating = { [weak self] windowID in
             self?.floatingWindowService?.isFloating(windowID: windowID) == true
         }
+        self.autoTilingService?.keyboardFocusID = { [weak self] pid in
+            self?.spaceBarController.keyboardFocusID(for: pid)
+        }
         self.autoTilingService?.isWindowFocused = { [weak self] windowID in
             self?.focusModeService?.isFocusedWindow(windowID) == true
         }
