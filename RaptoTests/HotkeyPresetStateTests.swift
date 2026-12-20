@@ -101,6 +101,11 @@ struct HotkeyPresetStateTests {
         let old = store.loadState().updating([.focusLeft: .cleared])
         try #require(store.save(old, replacing: store.loadState()) == .saved)
         app.activeHotkeyPreset = old.type
+#if DEBUG
+        let keys = TestHotkeys()
+        keys.install(old.preset, on: app.hotkeyManager)
+        let held = keys.held
+#endif
         defaults.dropKey = "hotkeyPresetType"
         defaults.afterDrop = { [weak defaults] in defaults?.dropKey = "customHotkeyBindings" }
         let vim = HotkeyPresetState(selecting: .vimStyle)
@@ -110,6 +115,10 @@ struct HotkeyPresetStateTests {
         #expect(visible == old && app.shortcutEditorState == old)
         #expect(app.currentHotkeyPreset().bindings == old.bindings)
         #expect(app.activeHotkeyPreset == old.type)
+#if DEBUG
+        #expect(app.hotkeyManager.directional.matches(old.preset))
+        #expect(keys.held == held && keys.released.isEmpty)
+#endif
         #expect(app.settingsRecoveryMessage == ShortcutMessages.recovery)
         #expect(!app.canEditShortcuts)
         let file = URL(fileURLWithPath: domain.name).appendingPathComponent("missing.json")

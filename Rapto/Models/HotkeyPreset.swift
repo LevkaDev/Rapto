@@ -158,22 +158,22 @@ enum HotkeyAction: String, CaseIterable, Codable {
 }
 
 extension HotkeyPreset {
-    /// The shortcuts of one four-direction family (swap, move). A direction the user cleared is
+    /// The shortcuts of one four-direction family (focus, swap, move). A direction the user cleared is
     /// left out, and the other three keep working.
     func directionBindings(
         left: HotkeyAction, right: HotkeyAction, up: HotkeyAction, down: HotkeyAction
-    ) -> [(keyCode: UInt32, modifiers: UInt32, direction: HotkeyManager.SwapDirection)] {
+    ) -> [(action: HotkeyAction, binding: HotkeyBinding, direction: HotkeyManager.SwapDirection)] {
         let directions: [(HotkeyAction, HotkeyManager.SwapDirection)] = [(left, .left), (right, .right), (up, .up), (down, .down)]
         return directions.compactMap { action, direction in
             guard let binding = bindings[action] else { return nil }
-            return (binding.keyCode, binding.modifiers, direction)
+            return (action, binding, direction)
         }
     }
 }
 
 // MARK: - Hotkey Binding
 
-nonisolated struct HotkeyBinding: Codable, Equatable {
+nonisolated struct HotkeyBinding: Codable, Hashable {
     let keyCode: UInt32
     let modifiers: UInt32
     

@@ -196,6 +196,29 @@ struct SettingsAndHotkeysLifecycleTests {
 
     // MARK: - #26: Multi-Monitor Hotkeys on Screen Changes & Resume
 
+#if DEBUG
+    @Test("Switching styles can reuse a screen move shortcut for directional focus")
+    func screenShortcutBecomesFocus() throws {
+        let app = AppState(startServices: false)
+        defer { app.hotkeyManager.unregisterAllHotkeys() }
+        app.screenManager.isMultiMonitorOverride = true
+        var first = Self.makeSafeTestPreset()
+        first.bindings[.toggleFloat] = first.bindings.removeValue(forKey: .toggleFullscreen)
+        app.hotkeyPresetOverride = first
+        app.applyHotkeyPreset(.custom)
+        try #require(app.hotkeyManager.windowMoveHotkeyCount == 2)
+        var next = first
+        next.bindings[.focusLeft] = next.bindings.removeValue(forKey: .moveToScreenLeft)
+        next.bindings[.focusRight] = next.bindings.removeValue(forKey: .openOverlay)
+        next.bindings[.focusUp] = next.bindings.removeValue(forKey: .cycleGroupForward)
+        next.bindings[.focusDown] = next.bindings.removeValue(forKey: .toggleFloat)
+        app.hotkeyPresetOverride = next
+        app.applyHotkeyPreset(.custom)
+        #expect(app.hotkeyManager.windowMoveHotkeyCount == 1)
+        #expect(app.hotkeyManager.directional.matches(next))
+    }
+#endif
+
     @Test("Multi-monitor hotkeys register on 1 -> 2 and unregister on 2 -> 1 without re-applying preset")
     func multiMonitorHotkeysTrackDisplayTransitions() {
         let appState = AppState(startServices: false)

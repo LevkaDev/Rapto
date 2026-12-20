@@ -18,6 +18,10 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Keep Window Flow unassigned when a shortcut edit frees its default key in an older Custom preset. Users can reassign it in Settings or reset the preset.
 
 ### Fixed
+- Leave duplicate directional shortcuts inactive without rewriting saved or imported presets. Mark every conflicting action in Settings.
+- Show failed directional shortcut registrations in Settings and retry only the affected shortcut.
+- Release old bindings before reusing them for a different action when switching shortcut styles.
+- Keep a custom layout with an assigned shortcut until the editor can safely remove both.
 - Roll back partial shortcut edits and keep the previous bindings in use until restart if Settings cannot verify a save.
 - Prevent pending shortcut edits from overwriting a JSON import before Rapto restarts.
 - Prevent overlapping JSON imports, block settings file operations while awaiting restart and number same-second backups without replacing existing files.

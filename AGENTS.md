@@ -34,6 +34,8 @@ launch). Do not "finish" the rename there.
   initializer. Its behaviour lives in extensions, one file per area (`AppState+Modes.swift`,
   `AppState+Hotkeys.swift`, `AppState+WindowMonitoring.swift` and so on). New stored
   properties go in `AppState.swift`; new behaviour goes in the extension for its area.
+  `HotkeyManager` handles Carbon events. `DirectionalHotkeys` manages registrations
+  for focus, move and swap actions.
 - `RaptoTests/`: unit tests with Swift Testing (`import Testing`, `@Test`), not XCTest.
 - `Animations/`: sources of the onboarding videos in `Rapto/Resources/Onboarding/`.
 - `Config/`: signing settings shared by every target; the team itself is local.

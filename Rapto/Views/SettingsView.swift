@@ -191,7 +191,7 @@ struct SettingsView: View {
                         case .apps:
                             AppsSettingsView()
                         case .shortcuts:
-                            ShortcutsSettingsView()
+                            ShortcutsSettingsView(directional: appState.hotkeyManager.directional)
                         case .workspaces:
                             WorkspacesSettingsView()
                         case .whatsNew:
@@ -993,6 +993,7 @@ struct MonitorModeRow: View {
 
 struct ShortcutsSettingsView: View {
     @EnvironmentObject var appState: AppState
+    @ObservedObject var directional: DirectionalHotkeys
     @State private var shortcuts = HotkeyPresetState(selecting: .rapto)
     @State private var recordingRowID: String?
     @State private var showSaveFailure = false
@@ -1021,7 +1022,17 @@ struct ShortcutsSettingsView: View {
     }
 
     private var rowsContext: ShortcutRowsContext {
-        ShortcutRowsContext(shortcuts: raptoShortcuts, readOnly: readOnly, recordingRowID: $recordingRowID)
+        var context = ShortcutRowsContext(
+            shortcuts: raptoShortcuts,
+            conflicts: DirectionalHotkeys.conflictingBindings(in: shortcuts.preset),
+            unavailable: directional.unavailable,
+            readOnly: readOnly,
+            recordingRowID: $recordingRowID
+        )
+        if !readOnly {
+            context.retry = appState.retryShortcut
+        }
+        return context
     }
 
     var body: some View {
@@ -1306,8 +1317,16 @@ struct PresetOptionButton: View {
 /// Shared by the shortcut rows of the Shortcuts page: the shortcuts Rapto uses and the one row that records
 struct ShortcutRowsContext {
     var shortcuts: [RaptoShortcut] = []
+    var conflicts: [HotkeyAction: HotkeyBinding] = [:]
+    var unavailable: [HotkeyAction: DirectionalHotkeys.Unavailable] = [:]
+    var retry: ((HotkeyAction, HotkeyBinding) -> Void)?
     var readOnly = false
     var recordingRowID: Binding<String?> = .constant(nil)
+
+    func conflictNames(for action: HotkeyAction) -> [String] {
+        guard let key = conflicts[action] else { return [] }
+        return HotkeyAction.allCases.filter { conflicts[$0] == key }.map(\.displayName)
+    }
 }
 
 private struct ShortcutRowsContextKey: EnvironmentKey {
@@ -1378,12 +1397,48 @@ struct EditableHotkeyRow: View {
     static func rowID(for action: HotkeyAction) -> String { "action-\(action.rawValue)" }
 
     var body: some View {
-        SettingsRow(action.displayName) {
-            HotkeyRecorderButton(
-                binding: binding,
-                isRecording: $isRecording,
-                onBindingRecorded: handleNewBinding
-            )
+        VStack(alignment: .leading, spacing: 6) {
+            SettingsRow(action.displayName) {
+                HotkeyRecorderButton(
+                    binding: binding,
+                    isRecording: $isRecording,
+                    onBindingRecorded: handleNewBinding
+                )
+            }
+            let names = context.conflictNames(for: action)
+            if !names.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.neuWarning)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(names.joined(separator: " · ")).fontWeight(.semibold)
+                        Text("This shortcut is assigned to more than one action. Change or clear the other assignments to use it here.")
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption)
+            } else if let issue = context.unavailable[action], issue.key == binding {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.neuWarning)
+                        .accessibilityHidden(true)
+                    if issue.needsRestart {
+                        Text("This shortcut is unavailable. Restart \(ShortcutMessages.appName) to try again.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("This shortcut is unavailable. If another app is using it, free it and try again.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        if let retry = context.retry {
+                            Button("Try Again") { retry(action, issue.key) }
+                                .buttonStyle(NeuButtonStyle(compact: true))
+                                .fixedSize()
+                        }
+                    }
+                }
+                .font(.caption)
+            }
         }
         .modifier(ShortcutRowBehavior(rowID: Self.rowID(for: action), isRecording: $isRecording))
         .alert("Shortcut Blocked", isPresented: $showBlockedAlert) {
@@ -1394,6 +1449,7 @@ struct EditableHotkeyRow: View {
     }
 
     private func handleNewBinding(_ newBinding: HotkeyBinding?) {
+        guard !context.readOnly else { return }
         guard let newBinding = newBinding else {
             onBindingChanged(nil)
             return

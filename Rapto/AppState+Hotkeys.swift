@@ -40,6 +40,13 @@ extension AppState {
         shortcutRecoveryState == nil && settingsImportState == .idle
     }
 
+    func retryShortcut(_ action: HotkeyAction, key: HotkeyBinding) {
+        guard canEditShortcuts, !isPaused, !isRecordingShortcut, !hotkeyManager.isSuspended else { return }
+        let saved = shortcutStorage.loadState(repair: false)
+        guard saved.type == activeHotkeyPreset, saved.bindings[action] == key else { return }
+        hotkeyManager.directional.retry(action, key: key, register: hotkeyManager.registerDirection)
+    }
+
     func saveShortcutEdit(_ next: HotkeyPresetState, replacing previous: HotkeyPresetState) -> HotkeyPresetState {
         if let shortcutRecoveryState { return shortcutRecoveryState }
         // The import panel can run the event loop, and a CLI import leaves
@@ -374,8 +381,8 @@ extension AppState {
         
         debugLog("AppState"," Registering swap and move hotkeys from preset: \(preset.type.rawValue)")
         
-        registerSwapHotkeys(from: preset)
-        registerMoveHotkeys(from: preset)
+        registerDirections(.swap, from: preset)
+        registerDirections(.move, from: preset)
     }
     
     @discardableResult
@@ -1094,8 +1101,15 @@ extension AppState {
         
         debugLog("AppState", " Applying hotkey preset: \(presetType.rawValue)")
         
+        // A new style can use a previous screen, group, overlay or floating
+        // shortcut for focus. Release them before registering any direction.
+        let floatingID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+        hotkeyManager.unregisterTemplateHotkey(templateID: floatingID)
+        hotkeyManager.unregisterWindowMoveHotkeys()
+        hotkeyManager.unregisterGroupCyclingHotkeys()
+        hotkeyManager.unregisterMainHotkey()
         hotkeyManager.unregisterResizeHotkeys()
-        hotkeyManager.unregisterFocusDirectionHotkeys()
+        hotkeyManager.directional.reset()
         hotkeyManager.unregisterModeCycleHotkey()
         hotkeyManager.unregisterFullscreenHotkey()
         hotkeyManager.unregisterRestoreLayoutHotkey()
@@ -1124,28 +1138,8 @@ extension AppState {
             }
         }
         
-        var focusBindings: [(keyCode: UInt32, modifiers: UInt32, direction: HotkeyManager.SwapDirection)] = []
-        if let left = preset.bindings[.focusLeft] {
-            focusBindings.append((left.keyCode, left.modifiers, .left))
-        }
-        if let right = preset.bindings[.focusRight] {
-            focusBindings.append((right.keyCode, right.modifiers, .right))
-        }
-        if let up = preset.bindings[.focusUp] {
-            focusBindings.append((up.keyCode, up.modifiers, .up))
-        }
-        if let down = preset.bindings[.focusDown] {
-            focusBindings.append((down.keyCode, down.modifiers, .down))
-        }
-        
-        if !focusBindings.isEmpty {
-            hotkeyManager.registerFocusDirectionHotkeys(bindings: focusBindings) { [weak self] direction in
-                Task { @MainActor in
-                    self?.focusWindowInDirection(direction)
-                }
-            }
-        }
-        
+        registerDirections(.focus, from: preset)
+
         if let cycleLayout = preset.bindings[.cycleLayout] {
             hotkeyManager.registerModeCycleHotkey(
                 keyCode: cycleLayout.keyCode,
@@ -1179,7 +1173,7 @@ extension AppState {
         
         if let toggleFloat = preset.bindings[.toggleFloat] {
             hotkeyManager.registerTemplateHotkey(
-                templateID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!, // Reserved ID for floating
+                templateID: floatingID,
                 keyCode: toggleFloat.keyCode,
                 modifiers: toggleFloat.modifiers
             ) { [weak self] in
@@ -1187,8 +1181,6 @@ extension AppState {
                     self?.toggleFloatingWindow()
                 }
             }
-        } else {
-            hotkeyManager.unregisterTemplateHotkey(templateID: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
         }
         
         updateFocusModeHotkey(using: preset)
@@ -1250,8 +1242,8 @@ extension AppState {
             }
         }
         
-        registerSwapHotkeys(from: preset)
-        registerMoveHotkeys(from: preset)
+        registerDirections(.swap, from: preset)
+        registerDirections(.move, from: preset)
         
         updateGroupCyclingHotkey(using: preset)
         
@@ -1286,8 +1278,6 @@ extension AppState {
                     self?.toggleOverlay()
                 }
             }
-        } else {
-            hotkeyManager.unregisterMainHotkey()
         }
         
         updateMultiMonitorHotkeys(using: preset)
@@ -1313,34 +1303,21 @@ extension AppState {
         logger.info("Applied hotkey preset: \(presetType.rawValue)")
     }
     
-    /// Registers the swap shortcuts the preset has. With none left, the old ones are released.
-    private func registerSwapHotkeys(from preset: HotkeyPreset) {
-        let bindings = preset.directionBindings(left: .swapLeft, right: .swapRight, up: .swapUp, down: .swapDown)
-        guard !bindings.isEmpty else {
-            hotkeyManager.unregisterSwapHotkeys()
-            return
-        }
-        hotkeyManager.registerSwapHotkeysWithBindings(bindings) { [weak self] direction in
+    /// Retain the callback even if the user cleared all four directions.
+    func registerDirections(_ family: DirectionalHotkeys.Family, from preset: HotkeyPreset) {
+        hotkeyManager.directional.set(family, from: preset, suspended: hotkeyManager.isSuspended,
+                                       register: hotkeyManager.registerDirection) { [weak self] direction in
             Task { @MainActor in
-                self?.swapWithAdjacentSlot(direction: direction)
+                guard let self else { return }
+                switch family {
+                case .focus: self.focusWindowInDirection(direction)
+                case .swap: self.swapWithAdjacentSlot(direction: direction)
+                case .move: self.moveToAdjacentSlot(direction: direction)
+                }
             }
         }
     }
-    
-    /// Registers the move-to-slot shortcuts the preset has. With none left, the old ones are released.
-    private func registerMoveHotkeys(from preset: HotkeyPreset) {
-        let bindings = preset.directionBindings(left: .moveLeft, right: .moveRight, up: .moveUp, down: .moveDown)
-        guard !bindings.isEmpty else {
-            hotkeyManager.unregisterMoveToSlotHotkeys()
-            return
-        }
-        hotkeyManager.registerMoveToSlotHotkeysWithBindings(bindings) { [weak self] direction in
-            Task { @MainActor in
-                self?.moveToAdjacentSlot(direction: direction)
-            }
-        }
-    }
-    
+
     private func resizeActiveSlot(direction: HotkeyManager.ResizeDirection) {
         guard !isPaused else { return }
         let windows = activeWindowsProvider?() ?? windowManager.enumerateWindows()
