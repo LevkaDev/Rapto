@@ -1327,6 +1327,12 @@ struct ShortcutRowsContext {
         guard let key = conflicts[action] else { return [] }
         return HotkeyAction.allCases.filter { conflicts[$0] == key }.map(\.displayName)
     }
+
+    func retryMessage(for action: HotkeyAction, key: HotkeyBinding) -> String {
+        let rowID = EditableHotkeyRow.rowID(for: action)
+        return HotkeyConflictDetector.raptoConflictMessage(for: key, rowID: rowID, in: shortcuts)
+            ?? "This shortcut is unavailable. If another app is using it, free it and try again."
+    }
 }
 
 private struct ShortcutRowsContextKey: EnvironmentKey {
@@ -1368,11 +1374,17 @@ private struct ShortcutRowBehavior: ViewModifier {
 }
 
 extension HotkeyConflictDetector {
+    /// Rendering a warning must not try to register the shortcut again.
+    static func raptoConflictMessage(for binding: HotkeyBinding, rowID: String, in shortcuts: [RaptoShortcut]) -> String? {
+        guard let other = raptoConflict(for: binding, rowID: rowID, in: shortcuts) else { return nil }
+        return "This shortcut is already used by “\(other.name)” in Rapto."
+    }
+
     /// Why `binding` can't go to the row `rowID`, nil when it can. `current` is the row's own shortcut:
     /// entering it again is fine, though the system check would fail because Rapto holds it.
     func blockReason(for binding: HotkeyBinding, rowID: String, current: HotkeyBinding?, shortcuts: [RaptoShortcut]) -> String? {
-        if let other = Self.raptoConflict(for: binding, rowID: rowID, in: shortcuts) {
-            return "This shortcut is already used by “\(other.name)” in Rapto."
+        if let message = Self.raptoConflictMessage(for: binding, rowID: rowID, in: shortcuts) {
+            return message
         }
         if binding == current { return nil }
         let result = checkAvailability(for: binding)
@@ -1427,7 +1439,7 @@ struct EditableHotkeyRow: View {
                         Text("This shortcut is unavailable. Restart \(ShortcutMessages.appName) to try again.")
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text("This shortcut is unavailable. If another app is using it, free it and try again.")
+                        Text(context.retryMessage(for: action, key: issue.key))
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 0)
                         if let retry = context.retry {

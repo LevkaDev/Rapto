@@ -196,6 +196,38 @@ struct DirectionalHotkeyTests {
         #expect(directions.unavailable.isEmpty && directions.matches(.rapto))
     }
 
+    @Test("An unavailable direction names its layout until the layout shortcut is cleared")
+    func layoutConflictMessage() throws {
+        let key = try #require(HotkeyPreset.rapto.bindings[.focusLeft])
+        let ownID = EditableHotkeyRow.rowID(for: .focusLeft)
+        let layout = PredefinedTemplates.halvesVertical
+        let layoutID = TemplateShortcutRow.rowID(for: layout.id)
+        let own = RaptoShortcut(rowID: ownID, name: "Focus Left", binding: key)
+        var rows = ShortcutRowsContext(shortcuts: [
+            own,
+            RaptoShortcut(rowID: layoutID, name: layout.name, binding: key)
+        ])
+        keys.rejected.insert(key)
+        keys.install(.rapto, on: manager)
+        let issue = try #require(directions.unavailable[.focusLeft])
+        let requests = keys.requests
+        let message = rows.retryMessage(for: .focusLeft, key: issue.key)
+        #expect(message == "This shortcut is already used by “Halves Vertical” in Rapto.")
+        #expect(message == HotkeyConflictDetector.shared.blockReason(
+            for: key, rowID: ownID, current: key, shortcuts: rows.shortcuts
+        ))
+
+        rows.shortcuts[1] = RaptoShortcut(rowID: layoutID, name: "Reading", binding: key)
+        #expect(rows.retryMessage(for: .focusLeft, key: issue.key).contains("“Reading”"))
+        rows.shortcuts.removeLast()
+        #expect(rows.retryMessage(for: .focusLeft, key: issue.key) ==
+            "This shortcut is unavailable. If another app is using it, free it and try again.")
+        #expect(keys.requests == requests && directions.unavailable[.focusLeft] == issue)
+        keys.rejected.remove(key)
+        directions.retry(.focusLeft, key: key, register: keys.register)
+        #expect(directions.unavailable.isEmpty && directions.matches(.rapto))
+    }
+
     @Test("A retry ignores stale rows and conflicts and routes only the recovered action")
     func retry() throws {
         let focus = try #require(HotkeyPreset.rapto.bindings[.focusUp])
