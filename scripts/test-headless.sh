@@ -13,7 +13,7 @@ mkdir "$work/RaptoTests" "$work/tmp"
 
 # Only link reviewed test files. Xcode still runs the complete suite.
 for file in TestDefaults AppBundleLookupTests AutomationWindowTitleTests DirectionalHotkeyTests DragHintTests \
-    HiddenDesktopWindowsTests HotkeyPresetStateTests OnboardingModeCopyTests ProblemReportTests RaptoCommandTests \
+    HiddenDesktopWindowsTests HotkeyPresetStateTests OnboardingModeCopyTests ProblemReportTests ProfileSafetyCopyTests RaptoCommandTests \
     RaptoSnapshotTests StrictActionTests SettingsBackupTests SharedSpacesTests SlotTests SpaceSyncAndWorkspaceOpenTests \
     StorageIsolationTests WindowLogPrivacyTests WindowAccessTests WindowAccessCandidateTests SpaceBarAccessTests \
     WindowSwitcherMatcherTests WorkspaceSessionTests; do

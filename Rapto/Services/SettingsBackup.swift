@@ -18,7 +18,7 @@
 import Darwin
 import Foundation
 
-enum SettingsBackup {
+nonisolated enum SettingsBackup {
 
     /// Raised only when files of the previous format need converting on import.
     static let formatVersion = 1
@@ -146,7 +146,7 @@ enum SettingsBackup {
         }
     }
 
-    private static let maxFileSize = 10 * 1024 * 1024
+    static let maxFileSize = 10 * 1024 * 1024
 
     // MARK: - Export
 
