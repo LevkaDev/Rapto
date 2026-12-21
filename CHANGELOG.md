@@ -11,6 +11,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ## [Unreleased]
 
 ### Added
+- Add Debug-only `rapto config apply <path>` for full or partial TOML profiles, including 12 directional shortcuts, with verified JSON backups, conflict checks and best-effort rollback on failure.
+- Add Debug-only `rapto config validate <path>` and `rapto config apply <path> --dry-run` for local TOML validation and read-only previews with local overrides and shortcut conflict checks.
+- Add Debug-only `rapto config dump [path]` for deterministic, read-only TOML export of portable settings and directional shortcuts.
 - Add `--strict` to `mode` and `layout` with session, display and desktop checks, exact layout IDs and optional JSON results.
 - Add `rapto snapshot --json` with optional `--display <id>` to read current desktop layouts, slots, window groups and gaps in one versioned response, including while paused.
 

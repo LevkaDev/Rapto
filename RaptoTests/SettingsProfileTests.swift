@@ -260,4 +260,60 @@ struct SettingsProfileTests {
     }
     #endif
 }
+
+#if !RAPTO_HEADLESS_TESTS
+@Suite("Bundled settings export")
+struct ConfigDumpTests {
+    @Test("Only the CLI sees the output path and it never replaces files or links")
+    func dump() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: folder) }
+        let path = "/tmp/rapto-profile-\(UUID().uuidString).sock"
+        let server = RaptoControlServer(socketPath: path) { request in
+            guard request.argv == SettingsProfile.request else { return .failure("Invalid request") }
+            let app = AppState(startServices: false)
+            app.windowGap = 6
+            return RaptoCommandExecutor.execute(.configDump, appState: app)
+        }
+        try #require(server.start())
+        defer { server.stop() }
+
+        func run(_ arguments: [String], status: Int32) throws -> String {
+            let process = Process()
+            process.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/rapto")
+            process.arguments = ["config", "dump"] + arguments
+            process.environment = ["RAPTO_SOCKET": path, "LLVM_PROFILE_FILE": "/dev/null"]
+            process.currentDirectoryURL = folder
+            let output = Pipe()
+            let errors = Pipe()
+            process.standardOutput = output
+            process.standardError = errors
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == status)
+            let error = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(!error.isEmpty)
+            if status == 0 { #expect(error.contains("appearance.windowGap")) }
+            return String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        }
+        let text = try run([], status: 0)
+        #expect(text.hasPrefix("schema = 1\n"))
+        #expect(!text.contains("windowGap"))
+        #expect(try run(["my profile.toml"], status: 0).isEmpty)
+        let file = folder.appendingPathComponent("my profile.toml")
+        #expect(try String(contentsOf: file, encoding: .utf8) == text)
+        try Data("keep".utf8).write(to: file)
+        let link = folder.appendingPathComponent("link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: file)
+        #expect(try run(["my profile.toml"], status: 1).isEmpty)
+        #expect(try run(["link"], status: 1).isEmpty)
+        #expect(try run(["--json"], status: 2).isEmpty)
+        #expect(try fm.destinationOfSymbolicLink(atPath: link.path) == file.path)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "keep")
+        #expect(try fm.contentsOfDirectory(atPath: folder.path).sorted() == ["link", "my profile.toml"])
+    }
+}
+#endif
 #endif
