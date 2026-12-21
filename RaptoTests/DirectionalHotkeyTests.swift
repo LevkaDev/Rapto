@@ -9,11 +9,18 @@ final class TestHotkeys {
     var held: [HotkeyBinding: UInt32] = [:]
     var rejected: Set<HotkeyBinding> = []
     var stuck: Set<HotkeyBinding> = []
-    var requests: [HotkeyBinding] = []
-    var released: [HotkeyBinding] = []
+    struct Request: Equatable {
+        let key: HotkeyBinding
+        let exclusive: Bool
+    }
 
-    func register(_ key: HotkeyBinding) -> DirectionalHotkeys.Registration? {
-        requests.append(key)
+    var requests: [Request] = []
+    var released: [HotkeyBinding] = []
+    var onRequest: ((HotkeyBinding) -> Void)?
+
+    func register(_ key: HotkeyBinding, exclusive: Bool) -> DirectionalHotkeys.Registration? {
+        requests.append(Request(key: key, exclusive: exclusive))
+        onRequest?(key)
         guard held[key] == nil, !rejected.contains(key) else { return nil }
         let id = UInt32(requests.count)
         held[key] = id
@@ -100,7 +107,7 @@ struct DirectionalHotkeyTests {
             manager.resumeHotkeys()
         }
         #expect(received == ["focus-right", "focus-right"])
-        #expect(!keys.requests.contains { $0 == first || $0 == second })
+        #expect(!keys.requests.contains { $0.key == first || $0.key == second })
     }
 
     @Test("A partial refresh cannot route a shared key to the wrong family")
@@ -142,12 +149,32 @@ struct DirectionalHotkeyTests {
         #expect(keys.held[key] == nil && !directions.dispatch(id: id))
     }
 
+    @Test("A profile cannot introduce a duplicate or treat an incomplete preset as active")
+    func conflictingReplacement() throws {
+        var duplicate = HotkeyPreset.rapto
+        duplicate.bindings[.focusUp] = duplicate.bindings[.swapDown]
+        keys.install(.rapto, on: manager)
+        let original = keys.held
+        let rejected = directions.replace(.rapto, with: duplicate, register: keys.register) {
+            Issue.record("Stored a conflicting shortcut")
+            return true
+        }
+        #expect(rejected == .unavailable && keys.held == original && directions.matches(.rapto))
+        directions.reset()
+        keys.install(duplicate, on: manager)
+        let repair = directions.replace(duplicate, with: .rapto, register: keys.register) {
+            Issue.record("Stored changes without verifying the prior registrations")
+            return true
+        }
+        #expect(repair == .unavailable && !directions.matches(duplicate))
+    }
+
     @Test("A restored conflict stays editable and clearing one assignment reactivates the other",
-          arguments: [HotkeyPresetType.rapto, .vimStyle])
-    func restoredConflict(base: HotkeyPresetType) throws {
+          arguments: [HotkeyPresetType.rapto, .vimStyle], [false, true])
+    func restoredConflict(base: HotkeyPresetType, profileCopy: Bool) async throws {
         let source = TestDefaults(prefix: "shortcut-source")
         let target = TestDefaults(prefix: "shortcut-target")
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(source.name, isDirectory: true)
+        let root = URL(fileURLWithPath: source.name, isDirectory: true)
         defer {
             source.remove()
             target.remove()
@@ -160,7 +187,13 @@ struct DirectionalHotkeyTests {
         original.saveBasePresetType(base)
         original.saveCustomBindings([.focusLeft: key])
         let bytes = try #require(source.defaults.data(forKey: "customHotkeyBindings"))
-        let data = try SettingsBackupPanels.exportData(from: source.defaults, paths: paths)
+        let data: Data
+        if profileCopy {
+            let copy = try await ProfileSafetyCopy(defaults: source.defaults, paths: paths).prepare()
+            data = try Data(contentsOf: copy.url)
+        } else {
+            data = try SettingsBackupPanels.exportData(from: source.defaults, paths: paths)
+        }
         let archive = try SettingsBackup.read(data)
         try SettingsBackup.apply(archive, to: target.defaults, templatesFile: paths.templatesFile)
         let store = HotkeyPresetStorage(userDefaults: target.defaults)
@@ -180,6 +213,91 @@ struct DirectionalHotkeyTests {
         #expect(received == ["swap-right"])
     }
 
+    @Test("An exchange across families retains both IDs and dispatches the new actions after resume")
+    func exchange() throws {
+        var received: [String] = []
+        keys.install(.rapto, on: manager) { received.append("\($0)-\($1)") }
+        let initial = keys.held
+        try #require(initial.count == 12)
+        var new = HotkeyPreset.rapto
+        let a = try #require(new.bindings[.focusLeft])
+        let b = try #require(new.bindings[.moveUp])
+        new.bindings[.focusLeft] = b
+        new.bindings[.moveUp] = a
+        let result = directions.replace(.rapto, with: new, register: keys.register) { true }
+        #expect(result == nil)
+        #expect(keys.held == initial && keys.requests.count == 12 && keys.released.isEmpty)
+        for _ in 0..<2 {
+            #expect(directions.dispatch(id: try #require(keys.held[a])))
+            #expect(directions.dispatch(id: try #require(keys.held[b])))
+            manager.suspendHotkeys()
+            #expect(keys.held.isEmpty)
+            manager.resumeHotkeys()
+            #expect(directions.matches(new))
+        }
+        #expect(received == ["move-up", "focus-left", "move-up", "focus-left"])
+    }
+
+    @Test("A newly enabled family keeps its callback and exclusive registration on resume")
+    func enable() throws {
+        let empty = HotkeyPreset(type: .custom, bindings: [:])
+        var count = 0
+        keys.install(empty, on: manager) { family, direction in
+            if family == .swap && direction == .right { count += 1 }
+        }
+        let next = HotkeyPreset(type: .custom, bindings: [.swapRight: first])
+        #expect(directions.replace(empty, with: next, register: keys.register) { true } == nil)
+        manager.suspendHotkeys()
+        manager.resumeHotkeys()
+        #expect(keys.requests.map(\.exclusive) == [true, true])
+        #expect(directions.dispatch(id: try #require(keys.held[first])))
+        #expect(count == 1)
+        #expect(directions.replace(next, with: empty, register: keys.register) { true } == nil)
+        #expect(keys.held.isEmpty && directions.matches(empty))
+    }
+
+    @Test("A failed second reservation releases only the new key and never calls persistence")
+    func busy() {
+        keys.install(.rapto, on: manager)
+        let old = keys.held
+        var next = HotkeyPreset.rapto
+        next.bindings[.focusLeft] = first
+        next.bindings[.moveUp] = second
+        keys.rejected.insert(second)
+        keys.onRequest = { _ in #expect(self.keys.released.isEmpty) }
+        let failure = directions.replace(.rapto, with: next, register: keys.register) {
+            Issue.record("Unexpected write")
+            return true
+        }
+        keys.onRequest = nil
+        #expect(failure == .registration(second))
+        #expect(keys.released == [first])
+        #expect(keys.held == old && directions.matches(.rapto))
+    }
+
+    @Test("If removing an old shortcut fails, restore earlier removals and verify every registration")
+    func releaseFailure() throws {
+        keys.install(.rapto, on: manager)
+        let old = keys.held
+        var next = HotkeyPreset.rapto
+        let a = try #require(next.bindings[.focusLeft])
+        let b = try #require(next.bindings[.focusRight])
+        next.bindings[.focusLeft] = first
+        next.bindings[.focusRight] = nil
+        keys.stuck.insert(b)
+        let failure = directions.replace(.rapto, with: next, register: keys.register) {
+            Issue.record("Unexpected write")
+            return true
+        }
+        #expect(failure == .recovery)
+        #expect(keys.held[a] != old[a] && keys.held[b] == old[b])
+        #expect(keys.released == [a, first] && !directions.matches(.rapto))
+        keys.stuck.removeAll()
+        manager.suspendHotkeys()
+        manager.resumeHotkeys()
+        #expect(directions.matches(.rapto))
+    }
+
     @Test("Partial startup or resume cannot be mistaken for a complete active preset")
     func incomplete() throws {
         let key = try #require(HotkeyPreset.rapto.bindings[.swapRight])
@@ -187,6 +305,7 @@ struct DirectionalHotkeyTests {
         keys.install(.rapto, on: manager)
         #expect(!directions.matches(.rapto))
         #expect(directions.unavailable.mapValues(\.key) == [.swapRight: key])
+        #expect(directions.replace(.rapto, with: .vimStyle, register: keys.register) { true } == .unavailable)
         manager.suspendHotkeys()
         let count = keys.requests.count
         directions.retry(.swapRight, key: key, register: keys.register)
@@ -293,7 +412,7 @@ struct DirectionalHotkeyTests {
         #expect(manager.directional.unavailable.isEmpty && manager.directional.matches(before.preset))
         app.retryShortcut(.focusLeft, key: key)
         #expect(keys.requests.count == count + 2 && keys.released == released)
-        #expect(keys.requests.suffix(2).allSatisfy { $0 == key })
+        #expect(keys.requests.suffix(2).allSatisfy { $0.key == key && !$0.exclusive })
         #expect(keys.held.filter { $0.key != key } == held)
         #expect(app.shortcutEditorState == before)
     }
@@ -341,6 +460,19 @@ struct DirectionalHotkeyTests {
         manager.suspendHotkeys()
         manager.resumeHotkeys()
         #expect(manager.directional.unavailable.isEmpty && manager.directional.matches(.rapto))
+    }
+
+    @Test("Rollback must detect a competing owner even if the original key was shared")
+    func interruptedRestore() throws {
+        keys.install(.rapto, on: manager)
+        let a = try #require(HotkeyPreset.rapto.bindings[.focusLeft])
+        var next = HotkeyPreset.rapto
+        next.bindings[.focusLeft] = nil
+        let failure = directions.replace(.rapto, with: next, register: { key, exclusive in
+            if key == a && exclusive { return nil }
+            return keys.register(key, exclusive: exclusive)
+        }, persist: { false })
+        #expect(failure == .recovery && !directions.matches(.rapto))
     }
 
     @Test("Resetting a preset frees keys previously assigned to a different family")

@@ -10,7 +10,7 @@ import Combine
 final class DirectionalHotkeys: ObservableObject {
     typealias Direction = HotkeyManager.SwapDirection
     typealias Handler = (Direction) -> Void
-    typealias Register = (HotkeyBinding) -> Registration?
+    typealias Register = (HotkeyBinding, _ exclusive: Bool) -> Registration?
 
     struct Registration {
         let id: UInt32
@@ -61,6 +61,7 @@ final class DirectionalHotkeys: ObservableObject {
     private var handlers: [Family: Handler] = [:]
     private var stored = Assignments([:])
     private var active: [HotkeyBinding: Registration] = [:]
+    private var exclusive: Set<HotkeyBinding> = []
     private var uncertain: Set<HotkeyBinding> = []
 
     struct Unavailable: Equatable {
@@ -108,6 +109,7 @@ final class DirectionalHotkeys: ObservableObject {
         let previous = stored.byKey
         stored = Assignments(families, excluding: Set(Self.conflictingBindings(in: preset).values))
         for key in Array(active.keys) where stored.byKey[key] == nil { release(key) }
+        exclusive.formIntersection(stored.byKey.keys)
         if !unavailable.isEmpty {
             let remaining = unavailable.filter { stored.byKey[$0.value.key]?.action == $0.key }
             if remaining != unavailable { unavailable = remaining }
@@ -125,7 +127,7 @@ final class DirectionalHotkeys: ObservableObject {
         // register a second time. Dispatch also ignores its old ID.
         let uncertainID = uncertain.contains(item.key)
         if !uncertainID && active[item.key] == nil {
-            active[item.key] = register(item.key)
+            active[item.key] = register(item.key, exclusive.contains(item.key))
         }
         let issue = uncertainID || active[item.key] == nil
             ? Unavailable(key: item.key, needsRestart: uncertainID) : nil
@@ -138,14 +140,16 @@ final class DirectionalHotkeys: ObservableObject {
         acquire(item, register: register)
     }
 
-    private func release(_ key: HotkeyBinding) {
-        guard let entry = active[key] else { return }
+    @discardableResult
+    private func release(_ key: HotkeyBinding) -> Bool {
+        guard let entry = active[key] else { return true }
         guard entry.release() else {
             uncertain.insert(key)
-            return
+            return false
         }
         uncertain.remove(key)
         active[key] = nil
+        return true
     }
 
     func suspend() {
@@ -157,6 +161,7 @@ final class DirectionalHotkeys: ObservableObject {
         suspend()
         stored = Assignments([:])
         handlers.removeAll()
+        exclusive.removeAll()
     }
 
     func resume(_ family: Family, register: Register) {
@@ -175,6 +180,59 @@ final class DirectionalHotkeys: ObservableObject {
             count += expected.count
         }
         return uncertain.isEmpty && count == stored.byKey.count && count == active.count
+    }
+
+    enum Failure: Error, Equatable {
+        case unavailable
+        case registration(HotkeyBinding)
+        case storage
+        case recovery
+    }
+
+    /// Synchronous on the main thread. Acquire everything new before
+    /// releasing anything old. Exchanges only change the action lookup.
+    func replace(_ old: HotkeyPreset, with new: HotkeyPreset, register: Register,
+                 persist: () -> Bool) -> Failure? {
+        guard matches(old) else { return .unavailable }
+        let previous = stored
+        let previousExclusive = exclusive
+        let next = Dictionary(uniqueKeysWithValues: Family.allCases.map { ($0, $0.assignments(new)) })
+        let keys = Family.allCases.flatMap { next[$0] ?? [] }.map(\.key)
+        let wanted = Set(keys)
+        guard wanted.count == keys.count else { return .unavailable }
+        let additions = keys.filter { active[$0] == nil }
+        let removals = Family.allCases.flatMap { previous.families[$0] ?? [] }.map(\.key).filter { !wanted.contains($0) }
+
+        func undo(_ failure: Failure) -> Failure {
+            stored = previous
+            exclusive = previousExclusive
+            for key in additions { release(key) }
+            for key in removals where active[key] == nil {
+                // Another process may have acquired the key while it was
+                // unregistered. A shared registration cannot detect that.
+                exclusive.insert(key)
+                active[key] = register(key, true)
+            }
+            return matches(old) ? failure : .recovery
+        }
+
+        // Carbon accepts a shared registration even when an exclusive
+        // owner would receive all presses. Ask for exclusivity on new keys.
+        for key in additions {
+            guard let entry = register(key, true) else { return undo(.registration(key)) }
+            active[key] = entry
+            exclusive.insert(key)
+        }
+        for key in removals {
+            // A failed unregister leaves a reference of uncertain validity.
+            // A matching local table alone cannot prove it still works.
+            guard release(key) else { return undo(.recovery) }
+            exclusive.remove(key)
+        }
+        stored = Assignments(next)
+        guard matches(new) else { return undo(.unavailable) }
+        guard persist() else { return undo(.storage) }
+        return nil
     }
 #endif
 }
