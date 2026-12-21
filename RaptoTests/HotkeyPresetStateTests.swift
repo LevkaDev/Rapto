@@ -300,4 +300,32 @@ struct HotkeyPresetStateTests {
         let key = HotkeyBinding(keyCode: 65536, modifiers: 0)
         #expect(key.displayString == "Key 65536")
     }
+
+    #if DEBUG
+    @Test("Profile inspection refuses incomplete custom maps without migration or backup")
+    func strictInspection() throws {
+        let domain = TestDefaults(prefix: "shortcut-inspect")
+        defer { domain.remove() }
+        let store = HotkeyPresetStorage(userDefaults: domain.defaults)
+        domain.defaults.set("Yabai", forKey: "hotkeyPresetType")
+        #expect(store.profileState(active: .vimStyle)?.base == .vimStyle)
+        #expect(store.profileState(active: .rapto) == nil)
+        #expect(domain.defaults.string(forKey: "hotkeyPresetType") == "Yabai")
+        store.saveCustomBindings([.restoreLayout: custom])
+        #expect(store.profileState(active: .vimStyle) == nil)
+        store.saveCustomBindings([:])
+        #expect(store.profileState(active: .vimStyle)?.base == .vimStyle)
+        store.savePresetType(.custom)
+        store.saveBasePresetType(.vimStyle)
+        store.saveCustomBindings([.focusLeft: .cleared])
+        #expect(store.profileState(active: .custom) == store.loadState())
+        for text in ["broken", #"["future",{"keyCode":1,"modifiers":256}]"#, #"["focus_left",{}]"#,
+                     #"["focus_left",{"keyCode":1,"modifiers":256},"focus_left",{"keyCode":2,"modifiers":256}]"#] {
+            domain.defaults.set(Data(text.utf8), forKey: "customHotkeyBindings")
+            let before = domain.defaults.dictionaryRepresentation() as NSDictionary
+            #expect(store.profileState(active: .custom) == nil)
+            #expect(domain.defaults.dictionaryRepresentation() as NSDictionary == before)
+        }
+    }
+    #endif
 }

@@ -288,6 +288,7 @@ struct OnboardingView: View {
                     }
                 ),
                 onArrange: {
+                    guard appState.canReplayOnboarding else { return false }
                     applyAutoTilingPreferencesIfNeeded()
                     let arranged = appState.arrangeWindowsForFirstRun(mode: flow.chosenMode)
                     if arranged {
@@ -348,6 +349,7 @@ struct OnboardingView: View {
                 Button("Done") {
                     finishOnboardingWithoutTour()
                 }
+                .disabled(!canProceed)
                 .buttonStyle(.plain)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(.white.opacity(0.68))
@@ -393,7 +395,9 @@ struct OnboardingView: View {
     }
 
     private var canProceed: Bool {
-        true
+        // A profile may fail while this window is already open. Keep Back
+        // and Put Back available without applying only part of the setup.
+        flow.currentStep != .quickStart || appState.canReplayOnboarding
     }
 
     private func primaryAction() {
@@ -416,6 +420,7 @@ struct OnboardingView: View {
     }
 
     private func finishOnboardingWithoutTour() {
+        guard appState.canReplayOnboarding else { return }
         applyAutoTilingPreferencesIfNeeded()
         applyChosenMode(using: flow.doneScreenPlan())
         appState.defaultModeForNewSpaces = flow.chosenMode
@@ -423,6 +428,7 @@ struct OnboardingView: View {
     }
 
     private func startShortTour() {
+        guard appState.canReplayOnboarding else { return }
         applyAutoTilingPreferencesIfNeeded()
         // For Drag to Snap, activate immediately (it never moves existing windows).
         // For Manual / Auto-tiling, if the user didn't click Arrange Now for this mode yet,

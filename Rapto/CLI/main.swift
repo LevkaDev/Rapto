@@ -49,8 +49,7 @@ Control:
   resume                            Resume Rapto
 
 Settings (dotfiles & Git):
-  config export [path]              Export settings JSON to stdout or a file
-  config import <path>              Import settings JSON (keeps a safety backup and restarts Rapto)
+\(RaptoControlRequest.settingsHelp)
 
 General:
   help, --help, -h                  Show this help
@@ -141,6 +140,19 @@ let target = RaptoControlClient.resolveSocketTarget(
     environment: ProcessInfo.processInfo.environment,
     executablePath: resolvedExecutableURL().path
 )
+#if DEBUG
+if args.count >= 2, args[0].lowercased() == "config", ["validate", "apply"].contains(args[1].lowercased()) {
+    let result = ConfigProfile.run(Array(args.dropFirst()), target: target)
+    writeOut(result.stdout)
+    writeErr(result.stderr)
+    exit(result.exitCode)
+}
+if args.count >= 2, args[0].lowercased() == "config", args[1].lowercased() == "dump" {
+    let result = ConfigDump.run(Array(args.dropFirst(2)), target: target)
+    writeErr(result.stderr)
+    exit(result.exitCode)
+}
+#endif
 let response = RaptoControlClient.send(arguments: resolvedArgs, to: target)
 writeOut(response.stdout)
 writeErr(response.stderr)

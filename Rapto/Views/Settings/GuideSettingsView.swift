@@ -146,6 +146,7 @@ struct GuideSettingsView: View {
                     isActiveProfile: isProfileActive(.dragSnap),
                     onApply: { appState.applyStarterProfile(.dragSnap) }
                 )
+                .disabled(!appState.canApplyStarterProfile(.dragSnap))
 
                 StarterProfileCard(
                     mode: .manualAssignment,
@@ -155,6 +156,7 @@ struct GuideSettingsView: View {
                     isActiveProfile: isProfileActive(.manualAssignment),
                     onApply: { appState.applyStarterProfile(.manualAssignment) }
                 )
+                .disabled(!appState.canApplyStarterProfile(.manualAssignment))
 
                 StarterProfileCard(
                     mode: .autoTiling,
@@ -164,6 +166,7 @@ struct GuideSettingsView: View {
                     isActiveProfile: isProfileActive(.autoTiling),
                     onApply: { appState.applyStarterProfile(.autoTiling) }
                 )
+                .disabled(!appState.canApplyStarterProfile(.autoTiling))
             }
         }
     }
@@ -372,13 +375,14 @@ struct GuideSettingsView: View {
                     : "Applied automatically whenever you create a new macOS desktop",
                 emphasizeWarning: appState.defaultModeForNewSpaces == .none
             ) {
-                Picker("", selection: $appState.defaultModeForNewSpaces) {
+                Picker("", selection: appState.settingsBinding(\.defaultModeForNewSpaces)) {
                     ForEach(TilingMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
                     }
                 }
                 .pickerStyle(.menu)
                 .frame(width: 165)
+                .disabled(appState.isLockedForRecovery(\.defaultModeForNewSpaces))
             }
 
             if appState.defaultModeForNewSpaces == .manualAssignment || appState.defaultModeForNewSpaces == .dragSnap {
@@ -468,10 +472,12 @@ struct GuideSettingsView: View {
                 ForEach([0, 4, 8, 12] as [Int], id: \.self) { (gap: Int) in
                     let isSelected = (matchingGapPreset == gap)
                     Button("\(gap) px") {
+                        guard appState.canSetBothGaps else { return }
                         appState.setWindowGap(CGFloat(gap))
                         appState.setScreenEdgeGap(CGFloat(gap))
                     }
                     .buttonStyle(NeuButtonStyle(kind: isSelected ? .primary : .standard, compact: true))
+                    .disabled(!appState.canSetBothGaps)
                 }
 
                 Button {
@@ -513,6 +519,7 @@ struct GuideSettingsView: View {
                     appState.showOnboarding()
                 }
                 .buttonStyle(NeuButtonStyle(compact: true))
+                .disabled(!appState.canReplayOnboarding)
 
                 Toggle("", isOn: $appState.showsHints)
                     .toggleStyle(.neu)

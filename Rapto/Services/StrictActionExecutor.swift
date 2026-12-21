@@ -19,6 +19,13 @@ extension StrictAction {
         screens: [(id: String, key: String)], spaces: SpaceSnapshot?, cached: [String: DisplaySpaceInfo],
         separate: Bool
     ) -> Result<Int, TargetError> {
+        Self.resolve(displayID: displayID, desktopID: desktopID, screens: screens, spaces: spaces, cached: cached, separate: separate)
+    }
+
+    static func resolve(
+        displayID: String, desktopID: String, screens: [(id: String, key: String)],
+        spaces: SpaceSnapshot?, cached: [String: DisplaySpaceInfo], separate: Bool
+    ) -> Result<Int, TargetError> {
         let matches = screens.indices.filter { screens[$0].id == displayID }
         guard let index = matches.first else { return .failure(.notFound) }
         guard matches.count == 1 else { return .failure(.ambiguousTarget) }

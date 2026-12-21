@@ -11,7 +11,7 @@ import os.log
 private let logger = Logger(subsystem: "app.rapto.mac", category: "CustomTemplateStorage")
 
 class CustomTemplateStorage {
-    private let paths: RaptoStoragePaths
+    let paths: RaptoStoragePaths
     private var storageDirectory: URL { paths.directory }
 
     init(paths: RaptoStoragePaths = .current) {

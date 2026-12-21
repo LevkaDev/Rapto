@@ -274,11 +274,11 @@ class AppState: ObservableObject {
     
     @Published var autoTilingPreferences: AutoTilingPreferences = .default {
         didSet {
-            if startsServices {
-                AutoTilingPreferencesStorage.save(autoTilingPreferences)
+            if startsServices || isApplyingProfile {
+                AutoTilingPreferencesStorage.save(autoTilingPreferences, to: layoutManager.storageDefaults)
             }
             autoTilingService?.preferences = autoTilingPreferences
-            if !isPaused && (currentMode == .autoTiling || autoTilingService?.isActive == true) {
+            if !isApplyingProfile && !isPaused && (currentMode == .autoTiling || autoTilingService?.isActive == true) {
                 autoTilingService?.redistributeNow()
             }
         }
@@ -430,8 +430,8 @@ class AppState: ObservableObject {
         didSet {
             logger.info("AppState windowGap changed to \(self.windowGap)px, updating ScreenManager")
             screenManager.windowGap = windowGap
-            if startsServices {
-                UserDefaults.standard.set(windowGap, forKey: "windowGap")
+            if startsServices || isApplyingProfile {
+                layoutManager.storageDefaults.set(windowGap, forKey: "windowGap")
             }
         }
     }
@@ -441,8 +441,8 @@ class AppState: ObservableObject {
         didSet {
             logger.info("AppState screenEdgeGap changed to \(self.screenEdgeGap)px, updating ScreenManager")
             screenManager.screenEdgeGap = screenEdgeGap
-            if startsServices {
-                UserDefaults.standard.set(screenEdgeGap, forKey: "screenEdgeGap")
+            if startsServices || isApplyingProfile {
+                layoutManager.storageDefaults.set(screenEdgeGap, forKey: "screenEdgeGap")
             }
         }
     }
@@ -451,10 +451,10 @@ class AppState: ObservableObject {
     
     @Published var highlightActiveWindow: Bool = true {
         didSet {
-            if startsServices {
-                UserDefaults.standard.set(highlightActiveWindow, forKey: "highlightActiveWindow")
+            if startsServices || isApplyingProfile {
+                layoutManager.storageDefaults.set(highlightActiveWindow, forKey: "highlightActiveWindow")
             }
-            updateHighlightForCurrentMode()
+            if !isApplyingProfile { updateHighlightForCurrentMode() }
         }
     }
     
@@ -490,10 +490,10 @@ class AppState: ObservableObject {
     
     @Published var disableHighlightInDragSnapMode: Bool = true {
         didSet {
-            if startsServices {
-                UserDefaults.standard.set(disableHighlightInDragSnapMode, forKey: "disableHighlightInDragSnapMode")
+            if startsServices || isApplyingProfile {
+                layoutManager.storageDefaults.set(disableHighlightInDragSnapMode, forKey: "disableHighlightInDragSnapMode")
             }
-            updateHighlightForCurrentMode()
+            if !isApplyingProfile { updateHighlightForCurrentMode() }
         }
     }
     
@@ -1206,6 +1206,21 @@ class AppState: ObservableObject {
     }
 
     @Published var settingsImportState: SettingsImportState = .idle
+
+#if DEBUG
+    // A failed profile write can leave this process reading stale preferences.
+    // Keep file operations off until a fresh launch reloads the stored values.
+    @Published var profileRecoveryRequired = false
+    // Recorded before publishing the warning. Shortcuts have their own
+    // recovery state and can fail before any other setting is written.
+    var unconfirmedProfileSettings = Set<PartialKeyPath<AppState>>()
+    // Keep Settings responsive during the backup. Defer window updates only
+    // during the synchronous write and verification, never across an await.
+    var profileApplyInProgress = false
+    var isApplyingProfile = false
+#else
+    private var isApplyingProfile: Bool { false }
+#endif
 
     /// Optional test override for hotkey preset resolution using harmless unused keys.
     var hotkeyPresetOverride: HotkeyPreset?

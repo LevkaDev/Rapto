@@ -110,6 +110,7 @@ struct AppearanceSettingsView: View {
                     }
                     .pickerStyle(.menu)
                     .frame(width: 100)
+                    .disabled(appState.isLockedForRecovery(\.windowGap))
                 }
 
                 Divider()
@@ -125,13 +126,15 @@ struct AppearanceSettingsView: View {
                     }
                     .pickerStyle(.menu)
                     .frame(width: 100)
+                    .disabled(appState.isLockedForRecovery(\.screenEdgeGap))
                 }
 
                 Divider()
 
                 SettingsRow("Highlight Active Window", subtitle: "Draw a border around the focused window") {
-                    Toggle("", isOn: $appState.highlightActiveWindow)
+                    Toggle("", isOn: appState.settingsBinding(\.highlightActiveWindow))
                         .toggleStyle(.neu)
+                        .disabled(appState.isLockedForRecovery(\.highlightActiveWindow))
                 }
 
                 if appState.highlightActiveWindow {
@@ -178,9 +181,10 @@ struct AppearanceSettingsView: View {
                         .padding(.vertical, 4)
 
                     SettingsRow("Hide in Drag to Snap", subtitle: "No border on desktops in Drag to Snap mode") {
-                        Toggle("", isOn: $appState.disableHighlightInDragSnapMode)
+                        Toggle("", isOn: appState.settingsBinding(\.disableHighlightInDragSnapMode))
                             .toggleStyle(.neu)
                             .labelsHidden()
+                            .disabled(appState.isLockedForRecovery(\.disableHighlightInDragSnapMode))
                     }
                 }
             }

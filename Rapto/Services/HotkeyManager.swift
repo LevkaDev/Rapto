@@ -599,17 +599,20 @@ class HotkeyManager {
         case left, right, up, down
     }
     
-    func registerDirection(_ key: HotkeyBinding) -> DirectionalHotkeys.Registration? {
+    func registerDirection(_ key: HotkeyBinding, exclusive: Bool) -> DirectionalHotkeys.Registration? {
 #if DEBUG
-        if let directionalRegisterOverride { return directionalRegisterOverride(key) }
+        if let directionalRegisterOverride { return directionalRegisterOverride(key, exclusive) }
 #endif
-        guard let ref = registerAdditionalHotkey(keyCode: key.keyCode, modifiers: key.modifiers, handler: {}) else { return nil }
+        let options = exclusive ? UInt32(kEventHotKeyExclusive) : 0
+        guard let ref = registerAdditionalHotkey(keyCode: key.keyCode, modifiers: key.modifiers,
+                                                 options: options, handler: {}) else { return nil }
         return .init(id: nextHotkeyID - 1, release: { UnregisterEventHotKey(ref) == noErr })
     }
 
     private func registerAdditionalHotkey(
         keyCode: UInt32,
         modifiers: UInt32,
+        options: UInt32 = 0,
         handler: @escaping () -> Void
     ) -> EventHotKeyRef? {
         var hotKeyID = EventHotKeyID()
@@ -649,7 +652,7 @@ class HotkeyManager {
             modifiers,
             hotKeyID,
             GetApplicationEventTarget(),
-            0,
+            options,
             &ref
         )
         

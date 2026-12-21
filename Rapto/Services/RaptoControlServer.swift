@@ -21,7 +21,6 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
     private var serverFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
 
-    private static let maxRequestBytes = 64 * 1024
     private static let readTimeoutSeconds = 2
     /// Kept strictly shorter than `RaptoControlClient.defaultReadTimeoutSeconds` (12s)
     /// so the CLI receives the server's timeout response instead of timing out blindly.
@@ -217,7 +216,7 @@ nonisolated final class RaptoControlServer: @unchecked Sendable {
     private static func readLine(from fd: Int32) -> Data? {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 4096)
-        while buffer.count < maxRequestBytes {
+        while buffer.count < RaptoControlRequest.maxRequestBytes {
             let count = read(fd, &chunk, chunk.count)
             if count < 0 {
                 if errno == EINTR { continue }

@@ -116,6 +116,139 @@ one object on stderr with `code` and `message`. The exit code is 0 for success,
 `outcomeUnknown`, read a fresh snapshot before deciding what to do. Never
 retry automatically or drop the guards to talk to an older app.
 
+### Export, check and apply a TOML profile in Rapto Debug
+
+These commands are available in Debug builds only. Use the command line
+tool in the matching build's `Contents/Helpers` folder. If you have set
+`RAPTO_SOCKET`, unset it in this shell first. It overrides `RAPTO_DEBUG`.
+Start Rapto Debug to export, preview or apply a profile. While paused you
+can export and preview.
+
+```sh
+RAPTO_DEBUG=1 ./rapto config dump
+RAPTO_DEBUG=1 ./rapto config dump "$HOME/Rapto profile.toml"
+./rapto config validate "$HOME/Rapto profile.toml"
+RAPTO_DEBUG=1 ./rapto config apply "$HOME/Rapto profile.toml" --dry-run
+```
+
+The profile includes the default mode for new desktops, gaps, highlight
+settings, the global Auto Tiling limit, built-in layout choices and the
+12 directional focus, swap and move shortcuts. Key names use physical US
+keyboard positions. `alt` means Option and `disabled` marks a cleared shortcut.
+
+`dump` lists skipped settings on standard error, including custom layouts,
+unsupported keys or gaps, and the reserved shortcuts `cmd-tab`, `cmd-q` and
+`cmd-w`. If several of the 12 actions share a shortcut, Rapto skips and
+lists all of them. Actions set to `"disabled"` stay in the file.
+
+Rapto validates the generated TOML before writing it. The file leaves out
+apps, displays and individual desktops.
+Pass a file path directly to protect existing files and symbolic links.
+Shell redirection can overwrite an existing file before Rapto runs.
+
+You can keep just the settings you want to compare. For example, save this
+as `gaps.toml` to preview a different gap while keeping all other settings.
+
+```toml
+schema = 1
+
+[appearance]
+windowGap = 12
+```
+
+`validate` checks the file locally, even with Rapto closed. Use a UTF-8 TOML
+1.1 file up to 64 KiB with `schema = 1` and at least one setting. Names are
+case-sensitive. Unknown fields, duplicate keys and invalid values reject
+the whole profile. Gaps are integers from 0 to 24 in steps of 4. The Auto
+Tiling limit is 2 to 8. Write modifiers in `ctrl-alt-shift-cmd` order.
+
+`apply <path> --dry-run` shows differences, local overrides and known
+shortcut conflicts. Other apps may still be using a proposed shortcut.
+The preview leaves settings and windows unchanged.
+
+To try the gap above, preview the file first. The second command can move
+or resize windows.
+
+```sh
+RAPTO_DEBUG=1 ./rapto config apply gaps.toml --dry-run
+RAPTO_DEBUG=1 ./rapto config apply gaps.toml
+```
+
+Rapto reads the file again and changes only the settings you included.
+Saved desktop modes and local Auto Tiling limits stay in place. To change
+the default mode, each display must have a current desktop with a saved
+mode. If Rapto cannot confirm that, omit `general.defaultModeForNewSpaces`.
+Applying matching values again skips the backup and leaves windows alone.
+
+#### Transfer shortcuts
+
+You can copy the `[shortcuts]` section from a dump or list just the actions
+you want to change. Rapto keeps your base preset and all omitted shortcuts.
+For example, save this as `focus.toml` to exchange the left and right focus
+shortcuts in the Rapto preset.
+
+```toml
+schema = 1
+
+[shortcuts]
+focus_left = "ctrl-alt-right"
+focus_right = "ctrl-alt-left"
+```
+
+```sh
+RAPTO_DEBUG=1 ./rapto config apply focus.toml --dry-run
+RAPTO_DEBUG=1 ./rapto config apply focus.toml
+```
+
+Rapto checks the final assignments together, including shortcuts for other
+commands and layouts. In Vim Style, those two combinations already move a
+window between displays. A conflict blocks the whole profile, including
+any gap or layout changes. Choose different keys or omit the conflicting
+lines. Use `"disabled"` to clear an assignment.
+
+An exchange reuses both registered keys. When you apply a profile with new
+combinations, Rapto asks macOS to register them. If macOS refuses a
+combination, Rapto rejects the profile. Finish recording shortcuts in
+Settings first. If Rapto pauses shortcuts for your terminal, run the
+command from a terminal where shortcuts are active.
+
+If a shortcut fails to come back after a pause, `--dry-run` names the
+action and its current shortcut. If another app is using the combination,
+free it there. Then click **Try Again** in Settings → Shortcuts. If Rapto
+asks you to restart, do that first. To apply other settings while a
+shortcut is unavailable, leave out the `[shortcuts]` section.
+
+#### Undo changes
+
+Before making changes, Rapto saves and checks a full JSON backup, then
+prints its path with the result. It keeps the five most recent profile
+backups in `Rapto Debug/Settings Backups/Profiles` under Application Support.
+Keep them private. They may include app lists and other personal settings.
+If a write fails, Rapto tries to restore the previous values and keeps
+the backup. The values shown in Settings may differ from what was saved.
+If Rapto cannot confirm recovery, it shows a warning at the top of every
+Settings tab. Until you restart Rapto Debug, you can't edit the affected
+settings, preview or apply profiles, or import or export settings.
+If the disk is full, free up space first. After restarting, check your
+settings and shortcuts before deciding whether to restore the backup.
+Local validation still works.
+
+To undo just the exchange above, swap the two values in `focus.toml`
+and apply it again. Keep both lines in the same file.
+For other changes, use Settings or apply a profile with the old values.
+For a full restore, substitute the printed path in the command below.
+**Import replaces other settings too, including newer changes, and
+restarts Rapto Debug.** Window positions may differ after restoring.
+
+```sh
+env -u RAPTO_SOCKET RAPTO_DEBUG=1 ./rapto config import "/path/to/your backup.json"
+```
+
+Warnings and errors go to standard error. The exit code is 0 for success,
+2 for invalid input or conflicts within Rapto and 1 for other failures,
+including an unsuccessful registration with macOS. If you lose the
+reply, run the preview again before retrying.
+
 ## Requirements
 
 - macOS 26 or later, Apple Silicon or Intel.
@@ -187,7 +320,9 @@ the released app in `~/Library/Application Support/Rapto/`.
   every build. All of this is for the Debug configuration. Release is signed with a
   Developer ID certificate; without one, build it unsigned by adding
   `CODE_SIGNING_ALLOWED=NO` to the `xcodebuild` command.
-- **Dependencies.** Sparkle is fetched by Swift Package Manager on the first build.
+- **Dependencies.** Swift Package Manager fetches Sparkle and
+  [swift-toml](https://github.com/mattt/swift-toml) on the first build.
+  Only the command line tool links the TOML library.
 - **Tests.** Run `scripts/test-headless.sh` for the same independent tests that GitHub
   Actions runs on each pull request. They use a temporary Swift package and do not
   launch Rapto or need a logged-in desktop. For the full suite, quit Rapto Debug

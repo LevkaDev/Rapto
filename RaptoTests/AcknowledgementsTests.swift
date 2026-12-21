@@ -42,6 +42,7 @@ struct AcknowledgementsTests {
         let notices = Acknowledgements.notices
         #expect(notices.contains(.heading("InstantSpaceSwitcher")))
         #expect(notices.contains(.heading("Sparkle")))
+        #expect(notices.contains(.heading("Swift TOML")))
         #expect(notices.contains { if case .license(let text) = $0 { text.contains("MIT License") } else { false } })
         #expect(Acknowledgements.license.contains("GNU GENERAL PUBLIC LICENSE"))
     }

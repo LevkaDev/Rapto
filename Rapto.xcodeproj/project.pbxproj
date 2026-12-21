@@ -13,6 +13,11 @@
 		0FD1A0062F1B000000A1B2C3 /* LICENSE in Resources */ = {isa = PBXBuildFile; fileRef = 0FD1A0052F1B000000A1B2C3 /* LICENSE */; };
 		0FC110012F99000000A1B2C3 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110022F99000000A1B2C3 /* main.swift */; };
 		0FC1100E2F99000000A1B2C3 /* RaptoControlClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC1100F2F99000000A1B2C3 /* RaptoControlClient.swift */; };
+		0FC110102F99000000A1B2C3 /* SettingsProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110112F99000000A1B2C3 /* SettingsProfile.swift */; };
+		0FC110122F99000000A1B2C3 /* ConfigDump.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110132F99000000A1B2C3 /* ConfigDump.swift */; };
+		0FC110142F99000000A1B2C3 /* ProfilePatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110152F99000000A1B2C3 /* ProfilePatch.swift */; };
+		0FC110162F99000000A1B2C3 /* ConfigProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110172F99000000A1B2C3 /* ConfigProfile.swift */; };
+		0FC110182F99000000A1B2C3 /* TOML in Frameworks */ = {isa = PBXBuildFile; productRef = 0FC110192F99000000A1B2C3 /* TOML */; };
 		0FC110032F99000000A1B2C3 /* rapto in Embed CLI */ = {isa = PBXBuildFile; fileRef = 0FC110042F99000000A1B2C3 /* rapto */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -57,6 +62,10 @@
 /* Begin PBXFileReference section */
 		0FC110022F99000000A1B2C3 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/main.swift; sourceTree = "<group>"; };
 		0FC1100F2F99000000A1B2C3 /* RaptoControlClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/Services/RaptoControlClient.swift; sourceTree = "<group>"; };
+		0FC110112F99000000A1B2C3 /* SettingsProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/Services/SettingsProfile.swift; sourceTree = "<group>"; };
+		0FC110132F99000000A1B2C3 /* ConfigDump.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/ConfigDump.swift; sourceTree = "<group>"; };
+		0FC110152F99000000A1B2C3 /* ProfilePatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/Services/ProfilePatch.swift; sourceTree = "<group>"; };
+		0FC110172F99000000A1B2C3 /* ConfigProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/ConfigProfile.swift; sourceTree = "<group>"; };
 		0FC110042F99000000A1B2C3 /* rapto */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = rapto; sourceTree = BUILT_PRODUCTS_DIR; };
 		0FD1A0012F1B000000A1B2C3 /* RELEASE_NOTES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = RELEASE_NOTES.md; sourceTree = "<group>"; };
 		0FD1A0032F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
@@ -71,6 +80,8 @@
 		0FCA4C182F0AB115007FDFB1 /* Exceptions for "Rapto" folder in "Rapto" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				CLI/ConfigDump.swift,
+				CLI/ConfigProfile.swift,
 				CLI/main.swift,
 				Info.plist,
 			);
@@ -126,6 +137,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				0FC110182F99000000A1B2C3 /* TOML in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -252,6 +264,7 @@
 			);
 			name = RaptoCLI;
 			packageProductDependencies = (
+				0FC110192F99000000A1B2C3 /* TOML */,
 			);
 			productName = rapto;
 			productReference = 0FC110042F99000000A1B2C3 /* rapto */;
@@ -294,6 +307,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				0FCA4C172F0AB018007FDFB1 /* XCRemoteSwiftPackageReference "Sparkle" */,
+				0FC1101A2F99000000A1B2C3 /* XCRemoteSwiftPackageReference "swift-toml" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 0FE875912EFF01EF00855E5B /* Products */;
@@ -363,6 +377,10 @@
 			files = (
 				0FC110012F99000000A1B2C3 /* main.swift in Sources */,
 				0FC1100E2F99000000A1B2C3 /* RaptoControlClient.swift in Sources */,
+				0FC110102F99000000A1B2C3 /* SettingsProfile.swift in Sources */,
+				0FC110122F99000000A1B2C3 /* ConfigDump.swift in Sources */,
+				0FC110142F99000000A1B2C3 /* ProfilePatch.swift in Sources */,
+				0FC110162F99000000A1B2C3 /* ConfigProfile.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -760,6 +778,14 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		0FC1101A2F99000000A1B2C3 /* XCRemoteSwiftPackageReference "swift-toml" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/mattt/swift-toml.git";
+			requirement = {
+				kind = exactVersion;
+				version = 2.3.1;
+			};
+		};
 		0FCA4C172F0AB018007FDFB1 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/sparkle-project/Sparkle";
@@ -771,6 +797,11 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		0FC110192F99000000A1B2C3 /* TOML */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 0FC1101A2F99000000A1B2C3 /* XCRemoteSwiftPackageReference "swift-toml" */;
+			productName = TOML;
+		};
 		0FCA4C1A2F0AB178007FDFB1 /* Sparkle */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 0FCA4C172F0AB018007FDFB1 /* XCRemoteSwiftPackageReference "Sparkle" */;

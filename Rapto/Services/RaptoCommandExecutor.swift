@@ -42,6 +42,10 @@ enum RaptoCommandExecutor {
             return .failure(error.message, exitCode: error.exitCode)
         case .success(let command):
             switch command {
+#if DEBUG
+            case .configApply(let patch):
+                return await patch.apply(in: appState)
+#endif
             case .switchSpace, .moveWindowToSpace:
                 let reply = DesktopCommandReply()
                 return await reply.run { execute(command, appState: appState, desktopReply: reply) }
@@ -78,6 +82,17 @@ enum RaptoCommandExecutor {
                 return action.failure("paused", pausedErrorMessage)
             }
             return .failure(pausedErrorMessage)
+        }
+        if let message = appState.settingsRecoveryMessage {
+            switch command {
+            case .configExport, .configImport:
+                return .failure(message)
+#if DEBUG
+            case .configDump, .configPreview:
+                return .failure(message)
+#endif
+            default: break
+            }
         }
         switch command {
         case .help:
@@ -213,14 +228,38 @@ enum RaptoCommandExecutor {
             return .success(appState.isPaused ? "Rapto paused\n" : "Rapto resumed\n")
 
         case .configExport(let path):
-            if let message = appState.settingsRecoveryMessage { return .failure(message) }
             guard appState.settingsImportState != .awaitingRestart else {
                 return .failure(settingsRestartMessage)
             }
             return executeConfigExport(path: path)
 
+#if DEBUG
+        case .configApply:
+            return .failure("Use the command line tool to apply a profile.")
+
+        case .configPreview(let patch):
+            guard appState.settingsImportState != .awaitingRestart else {
+                return .failure(ProfilePatch.restartMessage)
+            }
+            return patch.preview(in: appState)
+
+        case .configDump:
+            guard appState.settingsImportState != .awaitingRestart else {
+                return .failure(ProfilePatch.restartMessage)
+            }
+            let profile = SettingsProfile(appState: appState)
+            guard let data = try? JSONEncoder().encode(profile) else {
+                return .failure("Could not read the settings profile.")
+            }
+            return .success(String(decoding: data, as: UTF8.self))
+#endif
+
         case .configImport(let path):
-            if let message = appState.settingsRecoveryMessage { return .failure(message) }
+#if DEBUG
+            guard !appState.profileApplyInProgress else {
+                return .failure(ProfilePatch.busyMessage)
+            }
+#endif
             return executeConfigImport(path: path, appState: appState) {
                 // Give the CLI time to receive the success reply before exiting.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
