@@ -84,11 +84,22 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
     case pause(RaptoPauseAction)
     case configExport(path: String?)
     case configImport(path: String)
+#if DEBUG
+    case configDump
+    case configPreview(ProfilePatch)
+    case configApply(ProfilePatch)
+#endif
 
     /// While Rapto is paused, only read-only inspection, settings export, and pause/resume stay allowed.
     /// Every command that arranges, focuses, moves, or restarts window management is blocked.
     var isAllowedWhilePaused: Bool {
         switch self {
+#if DEBUG
+        case .configDump, .configPreview:
+            return true
+        case .configApply:
+            return false
+#endif
         case .help,
              .version,
              .status,
@@ -180,8 +191,7 @@ nonisolated enum RaptoCommandParser {
       resume                            Resume Rapto
 
     Settings (dotfiles & Git):
-      config export [path]              Export settings JSON to stdout or a file
-      config import <path>              Import settings JSON (keeps a safety backup and restarts Rapto)
+    \(RaptoControlRequest.settingsHelp)
 
     General:
       help, --help, -h                  Show this help
@@ -558,11 +568,37 @@ nonisolated enum RaptoCommandParser {
     }
 
     private static func parseConfig(_ args: [String]) -> Result<RaptoCommand, RaptoCommandError> {
+#if DEBUG
+        let usage = "Usage: rapto config <export [path]|import <path>|dump [path]|validate <path>|apply <path> [--dry-run]>"
+        let choices = "export, import, dump, validate or apply"
+#else
+        let usage = "Usage: rapto config <export [path]|import <path>>"
+        let choices = "export or import"
+#endif
         guard let subcommand = args.first?.lowercased() else {
-            return .failure(RaptoCommandError("Usage: rapto config <export [path]|import <path>>"))
+            return .failure(RaptoCommandError(usage))
         }
         let rest = Array(args.dropFirst())
         switch subcommand {
+#if DEBUG
+        case "dump":
+            // Only a matching CLI can render this reply. The output path is
+            // local to that client and must never reach the app.
+            guard rest == Array(SettingsProfile.request.dropFirst(2)) else {
+                return .failure(RaptoCommandError("Use the matching Rapto Debug command line tool for config dump."))
+            }
+            return .success(.configDump)
+        case "apply":
+            let writing = rest.first == "--write"
+            do {
+                let patch = try ProfilePatch(arguments: ["config", "apply"] + rest, writing: writing)
+                return .success(writing ? .configApply(patch) : .configPreview(patch))
+            } catch let error as ProfilePatch.Invalid {
+                return .failure(RaptoCommandError(error.message))
+            } catch {
+                return .failure(RaptoCommandError("Invalid profile request. Use the matching Rapto Debug tool."))
+            }
+#endif
         case "export":
             if rest.isEmpty {
                 return .success(.configExport(path: nil))
@@ -577,7 +613,7 @@ nonisolated enum RaptoCommandParser {
             }
             return .success(.configImport(path: rest[0]))
         default:
-            return .failure(RaptoCommandError("Unknown config subcommand '\(subcommand)'. Expected export or import."))
+            return .failure(RaptoCommandError("Unknown config subcommand '\(subcommand)'. Expected \(choices)."))
         }
     }
 

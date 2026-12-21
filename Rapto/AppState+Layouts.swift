@@ -809,9 +809,34 @@ extension AppState {
         syncOverlaySelectionState(for: nil)
     }
 
+    // MARK: - Profile recovery
+
+    func isLockedForRecovery(_ setting: PartialKeyPath<AppState>) -> Bool {
+#if DEBUG
+        profileRecoveryRequired && unconfirmedProfileSettings.contains(setting)
+#else
+        false
+#endif
+    }
+
+    // A menu or binding can outlive the enabled state it was created with.
+    func editSetting<Value>(_ setting: ReferenceWritableKeyPath<AppState, Value>, _ value: Value) {
+        guard !isLockedForRecovery(setting) else { return }
+        self[keyPath: setting] = value
+    }
+
+    func settingsBinding<Value>(_ setting: ReferenceWritableKeyPath<AppState, Value>) -> Binding<Value> {
+        Binding(get: { self[keyPath: setting] }, set: { self.editSetting(setting, $0) })
+    }
+
     // MARK: - Gap Settings Methods
-    
+
+    var canSetBothGaps: Bool {
+        !isLockedForRecovery(\.windowGap) && !isLockedForRecovery(\.screenEdgeGap)
+    }
+
     func setWindowGap(_ gap: CGFloat) {
+        guard !isLockedForRecovery(\.windowGap) else { return }
         let previousGaps = screenManager.currentGaps
         windowGap = gap
         screenManager.windowGap = gap
@@ -831,6 +856,7 @@ extension AppState {
     }
     
     func setScreenEdgeGap(_ gap: CGFloat) {
+        guard !isLockedForRecovery(\.screenEdgeGap) else { return }
         let previousGaps = screenManager.currentGaps
         screenEdgeGap = gap
         screenManager.screenEdgeGap = gap
@@ -848,6 +874,48 @@ extension AppState {
 
         reapplyLayoutWithNewGaps(previousGaps: previousGaps)
     }
+
+#if DEBUG
+    /// Settings reapplies immediately. A profile waits until all its values have been verified.
+    @discardableResult
+    func updateGapValues(windowGap: CGFloat? = nil, screenEdgeGap: CGFloat? = nil) -> ScreenManager.GapSettings {
+        let previousGaps = screenManager.currentGaps
+        if let windowGap { self.windowGap = windowGap }
+        if let screenEdgeGap { self.screenEdgeGap = screenEdgeGap }
+        return previousGaps
+    }
+
+    func reapplyProfileLayout(previousGaps: ScreenManager.GapSettings, previousPreferences: AutoTilingPreferences) {
+        guard !isPaused else { return }
+        if previousGaps != screenManager.currentGaps {
+            // Hidden desktops miss the live reflow. Preserve their original insets
+            // only after the profile write succeeded, just as on JSON restore.
+            WindowLayoutManager.stampMissingGaps(previousGaps, in: layoutManager.storageDefaults)
+            // Reapplying gaps already chooses the layout using the final Auto Tiling preferences.
+            reapplyLayoutWithNewGaps(previousGaps: previousGaps)
+            return
+        }
+
+        let current = autoTilingPreferences
+        guard previousPreferences != current, let autoTilingService else { return }
+        for screen in screenManager.allScreens() {
+            let id = screenManager.identifier(for: screen)
+            guard !isScreenPendingResume(id), autoTilingService.isActive(forScreenID: id) else { continue }
+            let config = configuration(forSpaceID: spaceID(for: screen), screenID: id)
+            guard config.mode == .autoTiling else { continue }
+
+            // A local limit can mask the global limit and layouts above it.
+            let maximum = AutoTilingPreferences.maxWindowsRange.upperBound
+            let oldLimit = previousPreferences.effectiveWindowCount(for: maximum, maxWindows: config.autoTilingMaxWindows)
+            let limit = current.effectiveWindowCount(for: maximum, maxWindows: config.autoTilingMaxWindows)
+            if oldLimit != limit || (1...limit).contains(where: {
+                previousPreferences.templateID(for: $0) != current.templateID(for: $0)
+            }) {
+                autoTilingService.redistributeNow(forScreenID: id)
+            }
+        }
+    }
+#endif
 
     func applyDeferredGapChangesIfNeeded() {
         guard !isPaused, let previousGaps = pendingGapsBeforePause else { return }
@@ -1024,7 +1092,12 @@ extension AppState {
     }
 
     func canDeleteCustomTemplate(_ template: GridTemplate) -> Bool {
-        canEditShortcuts || hotkey(for: template) == nil
+        // Deleting an assigned layout can also rewrite global Auto Tiling preferences.
+        if isLockedForRecovery(\.autoTilingPreferences),
+           autoTilingPreferences.replacingDeletedTemplate(template.id) != autoTilingPreferences {
+            return false
+        }
+        return canEditShortcuts || hotkey(for: template) == nil
     }
 
     @discardableResult

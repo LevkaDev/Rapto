@@ -255,12 +255,29 @@ extension AppState {
 
     // MARK: - Setup Guide & Starter Profiles
 
+    var canReplayOnboarding: Bool {
+        !isLockedForRecovery(\.defaultModeForNewSpaces) && !isLockedForRecovery(\.autoTilingPreferences)
+    }
+
+    // A starter profile changes several settings at once. Stop before changing
+    // any window or desktop if the whole selection cannot be applied.
+    func canApplyStarterProfile(_ mode: TilingMode) -> Bool {
+        guard canSetBothGaps, !isLockedForRecovery(\.defaultModeForNewSpaces) else { return false }
+        switch mode {
+        case .dragSnap: return !isLockedForRecovery(\.disableHighlightInDragSnapMode)
+        case .manualAssignment: return !isLockedForRecovery(\.highlightActiveWindow)
+        case .autoTiling:
+            return !isLockedForRecovery(\.highlightActiveWindow) && !isLockedForRecovery(\.autoTilingPreferences)
+        case .none: return false
+        }
+    }
+
     /// Applies one of the three starter profiles from Settings → Guide:
     /// sets the mode on all connected displays and for newly created desktops,
     /// tunes Auto-tiling for the connected displays, sets 4 px window & screen-edge gaps,
     /// and configures mode-appropriate border defaults.
     func applyStarterProfile(_ mode: TilingMode) {
-        guard mode != .none else { return }
+        guard canApplyStarterProfile(mode) else { return }
 
         if mode == .autoTiling {
             let screens = screenManager.allScreens()

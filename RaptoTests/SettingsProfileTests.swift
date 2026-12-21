@@ -22,6 +22,28 @@ struct SettingsProfileTests {
         #expect(RaptoControlRequest.settingsHelp.contains("restart Rapto Debug before importing"))
     }
 
+    @Test("The app only accepts a versioned, path-free request, including while paused")
+    func request() throws {
+        #expect(RaptoCommandParser.helpText.contains("config dump [path]"))
+        for args in [["config"], ["config", "dmp"]] {
+            guard case .failure(let error) = RaptoCommandParser.parse(cliArguments: args) else {
+                Issue.record("Expected a usage error")
+                continue
+            }
+            #expect(error.message.contains("dump"))
+        }
+        let command = try RaptoCommandParser.parse(cliArguments: SettingsProfile.request).get()
+        #expect(command == .configDump)
+        #expect(command.isAllowedWhilePaused)
+        for args in [[], ["file.toml"], ["--profile-v2"], ["--profile-v1", "file.toml"]] {
+            #expect(throws: RaptoCommandError.self) {
+                try RaptoCommandParser.parse(cliArguments: ["config", "dump"] + args).get()
+            }
+        }
+        let url = try #require(URL(string: "rapto://config/dump"))
+        #expect(throws: RaptoCommandError.self) { try RaptoCommandParser.parse(url: url).get() }
+    }
+
     @Test("Built-in layout names cover every ID once and map retired IDs to the current layout")
     func builtInLayouts() {
         let layouts = SettingsProfile.Layout.allCases
@@ -198,5 +220,44 @@ struct SettingsProfileTests {
         #expect(empty.skipped == SettingsProfile.actions.map { "shortcuts." + $0 })
         #expect(sample(["unknown": "cmd-w"]).render() == nil)
     }
+
+    #if !RAPTO_HEADLESS_TESTS
+    @Test("Exports the running global settings on pause without saving or exposing local data")
+    func liveState() throws {
+        let app = AppState(startServices: false)
+        app.isPaused = true
+        let defaults = app.layoutManager.storageDefaults
+        defaults.set("private-data", forKey: "unrelated")
+        app.windowGap = 6.5
+        app.screenEdgeGap = 0
+        app.defaultModeForNewSpaces = .dragSnap
+        app.highlightActiveWindow = false
+        app.disableHighlightInDragSnapMode = false
+        var preferences = AutoTilingPreferences.default
+        let custom = UUID()
+        preferences.templateFor2Windows = custom
+        preferences.templateFor3Windows = PredefinedTemplates.retiredTwoOneTwoID
+        app.autoTilingPreferences = preferences
+        let original = defaults.dictionaryRepresentation() as NSDictionary
+        let reply = RaptoCommandExecutor.execute(.configDump, appState: app)
+        #expect(reply.ok)
+        #expect(!reply.stdout.contains("private-data"))
+        #expect(!reply.stdout.contains(custom.uuidString))
+        let profile = try JSONDecoder().decode(SettingsProfile.self, from: Data(reply.stdout.utf8))
+        #expect(profile.defaultModeForNewSpaces == .dragSnap)
+        #expect(profile.screenEdgeGap == 0)
+        #expect(!profile.highlightActiveWindow && !profile.disableHighlightInDragSnapMode)
+        #expect(profile.layouts["3"] == .centerSplitSidebars)
+        #expect(profile.layouts.count == 7)
+        #expect(profile.render()?.skipped == ["appearance.windowGap", "autoTiling.layouts.2"])
+        #expect(SettingsProfile(appState: app).render()?.toml == profile.render()?.toml)
+        #expect(defaults.dictionaryRepresentation() as NSDictionary == original)
+        #expect(app.autoTilingPreferences == preferences)
+        #expect(app.windowGap == 6.5)
+        #expect(app.isPaused)
+        app.settingsImportState = .awaitingRestart
+        #expect(!RaptoCommandExecutor.execute(.configDump, appState: app).ok)
+    }
+    #endif
 }
 #endif

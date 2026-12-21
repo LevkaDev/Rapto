@@ -285,6 +285,7 @@ struct BehaviorSettingsView: View {
                         windowCount: count,
                         label: count == 1 ? "1 Window" : "\(count) Windows"
                     )
+                    .disabled(appState.isLockedForRecovery(\.autoTilingPreferences))
                 }
 
                 Divider()
@@ -295,7 +296,7 @@ struct BehaviorSettingsView: View {
                         set: { newValue in
                             var prefs = appState.autoTilingPreferences
                             prefs.maxWindows = newValue
-                            appState.autoTilingPreferences = prefs
+                            appState.editSetting(\.autoTilingPreferences, prefs)
                         }
                     )) {
                         ForEach(AutoTilingPreferences.maxWindowsRange, id: \.self) { count in
@@ -304,6 +305,7 @@ struct BehaviorSettingsView: View {
                     }
                     .pickerStyle(.menu)
                     .frame(width: 80)
+                    .disabled(appState.isLockedForRecovery(\.autoTilingPreferences))
                 }
 
                 if appState.screenManager.isMultiMonitor {
@@ -476,7 +478,7 @@ struct AutoTilingTemplateRow: View {
                     Button {
                         var prefs = appState.autoTilingPreferences
                         prefs.setTemplateID(template.id, for: windowCount)
-                        appState.autoTilingPreferences = prefs
+                        appState.editSetting(\.autoTilingPreferences, prefs)
                     } label: {
                         HStack {
                             Image(systemName: template.icon)

@@ -555,7 +555,7 @@ struct QuickStartStepView: View {
                             }
                         }
                         .buttonStyle(WindowFlowPrimaryButtonStyle(compact: true))
-                        .disabled(appState.isPaused)
+                        .disabled(appState.isPaused || !appState.canReplayOnboarding)
                     } else {
                         Button("Open 2 Windows") {
                             appState.openTourSandboxWindows()

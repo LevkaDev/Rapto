@@ -302,7 +302,23 @@ class WindowLayoutManager: ObservableObject {
 
     /// Layout snapshots and desktop settings must follow the same store, including when a
     /// test injects one after creating AppState.
+#if DEBUG
+    var storageDefaults: UserDefaults {
+        didSet { profileDefaultsDomain = nil }
+    }
+
+    // UserDefaults does not expose its suite name. Keep the readback target
+    // paired with the store and never fall back to the app's domain in tests.
+    private(set) var profileDefaultsDomain: String?
+
+    func useTemporaryDefaults(_ store: UserDefaults, domain: String) {
+        precondition(temporaryDomain != nil && domain.hasPrefix("/"))
+        storageDefaults = store
+        profileDefaultsDomain = domain
+    }
+#else
     var storageDefaults: UserDefaults
+#endif
     private let temporaryDomain: String?
     
     // MARK: - Initialization
@@ -320,6 +336,9 @@ class WindowLayoutManager: ObservableObject {
             temporaryDomain = domain
             storageDefaults = UserDefaults(suiteName: domain)!
         }
+#if DEBUG
+        profileDefaultsDomain = temporaryDomain ?? Bundle.main.bundleIdentifier
+#endif
         self.activeScreenID = ScreenIdentifier.mainScreenID
         logger.info("WindowLayoutManager initialized with Slot-based architecture and multi-screen support")
     }

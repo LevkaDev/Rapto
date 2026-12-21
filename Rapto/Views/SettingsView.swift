@@ -206,6 +206,9 @@ struct SettingsView: View {
             }
             .defaultScrollAnchor(.top)
             .id("\(themeManager.current.id)-\(isSearching ? "search" : selectedTab.rawValue)")
+#if DEBUG
+            .modifier(SettingsRecoveryHeader(message: appState.profileRecoveryNotice))
+#endif
             .frame(minWidth: 500)
         }
         .frame(minWidth: 720, minHeight: 520)
@@ -711,6 +714,25 @@ struct SeparateSpacesWarning: View {
     }
 }
 
+#if DEBUG
+// A profile can fail while any tab or the search results are scrolled.
+// Keep a single notice above the scroll view without replacing its content.
+private struct SettingsRecoveryHeader: ViewModifier {
+    let message: String?
+
+    func body(content: Content) -> some View {
+        VStack(spacing: 0) {
+            if let message {
+                SettingsRecoveryWarning(message: message)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 16)
+            }
+            content
+        }
+    }
+}
+#endif
+
 private struct SettingsRecoveryWarning: View {
     let message: String
 
@@ -835,11 +857,12 @@ struct GeneralSettingsView: View {
                     .padding(.bottom, 8)
 
                 SettingsRow("Default Mode", subtitle: "Tiling mode for new Spaces") {
-                    Picker("", selection: $appState.defaultModeForNewSpaces) {
+                    Picker("", selection: appState.settingsBinding(\.defaultModeForNewSpaces)) {
                         ForEach(TilingMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
                         }
                     }
+                    .disabled(appState.isLockedForRecovery(\.defaultModeForNewSpaces))
                     .pickerStyle(.menu)
                     .frame(width: 150)
                 }
@@ -866,7 +889,7 @@ struct GeneralSettingsView: View {
             }
 
             SettingsSection("Settings File", icon: "externaldrive") {
-                if let message = appState.settingsRecoveryMessage {
+                if appState.profileRecoveryNotice == nil, let message = appState.settingsRecoveryMessage {
                     SettingsRecoveryWarning(message: message)
                 }
 
@@ -893,6 +916,9 @@ struct GeneralSettingsView: View {
 
                         Button("Import…") {
                             guard appState.settingsRecoveryMessage == nil, appState.settingsImportState == .idle else { return }
+#if DEBUG
+                            guard !appState.profileApplyInProgress else { return }
+#endif
                             appState.settingsImportState = .importing
                             defer { appState.settingsImportState = .idle }
                             SettingsBackupPanels.importSettings(isPaused: { appState.isPaused },
@@ -1029,7 +1055,7 @@ struct ShortcutsSettingsView: View {
             readOnly: readOnly,
             recordingRowID: $recordingRowID
         )
-        if !readOnly {
+        if !readOnly && appState.profileRecoveryNotice == nil {
             context.retry = appState.retryShortcut
         }
         return context
@@ -1074,8 +1100,8 @@ struct ShortcutsSettingsView: View {
                 }
                 .disabled(readOnly)
 
-                if let message = appState.settingsRecoveryMessage {
-                    SettingsRecoveryWarning(message: message)
+                if appState.shortcutRecoveryState != nil && appState.profileRecoveryNotice == nil {
+                    SettingsRecoveryWarning(message: ShortcutMessages.recovery)
                 } else if !readOnly && shortcuts.type == .custom {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
@@ -1260,7 +1286,7 @@ struct ShortcutsSettingsView: View {
 
     private func apply(_ next: HotkeyPresetState) {
         shortcuts = appState.saveShortcutEdit(next, replacing: shortcuts)
-        if appState.settingsRecoveryMessage != nil { showSaveFailure = true }
+        if appState.shortcutRecoveryState != nil { showSaveFailure = true }
     }
 }
 
@@ -2000,6 +2026,7 @@ struct AboutSettingsView: View {
                         appState.showOnboarding()
                     }
                     .buttonStyle(.neu)
+                    .disabled(!appState.canReplayOnboarding)
                 }
 
                 Text("View the setup guide and learn about Rapto's features.")
