@@ -429,6 +429,10 @@ struct HotkeyPreset: Codable {
 // MARK: - Shortcut Messages
 
 enum ShortcutMessages {
+#if DEBUG
+    static let appName = ProfileAppName.current
+    static let recovery = ProfileAppName.shortcutRecoveryMessage
+#else
     static let appName: String = {
         let bundle = Bundle.main
         for key in ["CFBundleDisplayName", "CFBundleName"] {
@@ -440,6 +444,7 @@ enum ShortcutMessages {
     }()
 
     static let recovery = "Couldn’t confirm that your shortcuts were saved. Restart \(appName) and check your shortcuts before making more changes."
+#endif
 }
 
 // MARK: - Preset Editing
@@ -531,7 +536,8 @@ class HotkeyPresetStorage {
 
     /// Two Custom presets can have different bindings. Reject a stale edit
     /// before touching any of the three preferences that describe a preset.
-    func save(_ next: HotkeyPresetState, replacing previous: HotkeyPresetState) -> SaveResult {
+    func save(_ next: HotkeyPresetState, replacing previous: HotkeyPresetState,
+              commitPreferences: () -> Bool = { true }) -> SaveResult {
         func read() -> [String: NSObject] {
             var values: [String: NSObject] = [:]
             for key in Self.settingKeys { values[key] = userDefaults.object(forKey: key) as? NSObject }
@@ -556,7 +562,7 @@ class HotkeyPresetStorage {
                 break
             }
         }
-        if verified { return .saved }
+        if verified && commitPreferences() { return .saved }
 
         // Even a read of the old value can be stale after a successful write.
         // Restore every attempted change unless a different edit is visible.
@@ -629,6 +635,9 @@ class HotkeyPresetStorage {
     private struct LossyBindingList: Decodable {
         var bindings: [HotkeyAction: HotkeyBinding] = [:]
         var skipped = 0
+#if DEBUG
+        var ambiguous: Set<HotkeyAction> = []
+#endif
         
         init(from decoder: Decoder) throws {
             var container = try decoder.unkeyedContainer()
@@ -636,6 +645,11 @@ class HotkeyPresetStorage {
                 let rawAction = try container.decode(String.self)
                 guard !container.isAtEnd else { throw DecodingError.dataCorruptedError(in: container, debugDescription: "Key without a value") }
                 let binding = try container.decode(LossyDecodable<HotkeyBinding>.self).value
+#if DEBUG
+                if let action = HotkeyAction(rawValue: rawAction), binding == nil || bindings[action] != nil {
+                    ambiguous.insert(action)
+                }
+#endif
                 if let action = HotkeyAction(rawValue: rawAction), let binding {
                     bindings[action] = binding
                 } else {
@@ -651,6 +665,61 @@ class HotkeyPresetStorage {
         }
     }
 
+#if DEBUG
+    /// The normal loaders migrate preferences and save backups. Inspection must
+    /// do neither, even when a single override cannot be decoded.
+    private func inspect(active: HotkeyPresetType) -> (state: HotkeyPresetState, ambiguous: Set<HotkeyAction>, skipped: Int)? {
+        if let stored = userDefaults.object(forKey: Key.type) {
+            guard let name = stored as? String,
+                  (HotkeyPresetType(rawValue: name) ?? Self.legacyPreset(name)) == active else { return nil }
+        }
+        guard active == .custom else { return (HotkeyPresetState(selecting: active), [], 0) }
+        var base = HotkeyPresetType.rapto
+        if let stored = userDefaults.object(forKey: Key.base) {
+            guard let name = stored as? String, let preset = HotkeyPresetType(rawValue: name),
+                  preset != .custom else { return nil }
+            base = preset
+        }
+        guard let stored = userDefaults.object(forKey: Key.overrides) else {
+            return (HotkeyPresetState(base: base, overrides: [:]), [], 0)
+        }
+        guard let data = stored as? Data,
+              let entries = try? JSONDecoder().decode(LossyBindingList.self, from: data) else { return nil }
+        return (HotkeyPresetState(base: base, overrides: entries.bindings), entries.ambiguous, entries.skipped)
+    }
+
+    /// Writing a partial profile must never drop an unknown or damaged entry.
+    func profileState(active: HotkeyPresetType) -> HotkeyPresetState? {
+        guard let source = inspect(active: active), source.ambiguous.isEmpty, source.skipped == 0 else { return nil }
+        // A built-in style normally has no overrides. An imported archive
+        // can still contain an inactive set that a new edit would overwrite.
+        if active != .custom, let stored = userDefaults.object(forKey: Key.overrides) {
+            guard let data = stored as? Data,
+                  let entries = try? JSONDecoder().decode(LossyBindingList.self, from: data),
+                  entries.bindings.isEmpty, entries.skipped == 0 else { return nil }
+        }
+        return source.state
+    }
+
+    func profileBindings(active: HotkeyPresetType) -> (bindings: [HotkeyAction: HotkeyBinding], ambiguous: Set<HotkeyAction>)? {
+        guard let source = inspect(active: active) else { return nil }
+        return (source.state.bindings, source.ambiguous)
+    }
+
+    func profileShortcuts(active: HotkeyPresetType) -> [String: String] {
+        guard let (bindings, ambiguous) = profileBindings(active: active) else { return [:] }
+        var result: [String: String] = [:]
+        for name in SettingsProfile.actions {
+            guard let action = HotkeyAction(rawValue: name), !ambiguous.contains(action) else { continue }
+            if let binding = bindings[action] {
+                result[name] = binding.profileName
+            } else {
+                result[name] = "disabled"
+            }
+        }
+        return result
+    }
+#endif
     
     func loadCurrentPreset() -> HotkeyPreset {
         loadState().preset

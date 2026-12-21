@@ -10,6 +10,7 @@ import Foundation
 import Darwin
 
 nonisolated struct RaptoControlRequest: Codable, Sendable, Equatable {
+    static let maxRequestBytes = 64 * 1024
     let argv: [String]
 
     // A legacy layout or workspace name can contain every one of these flags.
@@ -37,6 +38,14 @@ nonisolated struct RaptoControlResponse: Codable, Sendable, Equatable {
     let exitCode: Int32
     let stdout: String
     let stderr: String
+#if DEBUG
+    // A generic reply or transport error cannot confirm a profile write.
+    enum ProfileResult: String, Codable, Sendable {
+        case applied, unchanged, rejected, recoveryRequired
+        case rolledBack // Decode replies from earlier Debug builds.
+    }
+    var profileApplyV1: ProfileResult? = nil
+#endif
 
     static func success(_ output: String = "") -> RaptoControlResponse {
         RaptoControlResponse(ok: true, exitCode: 0, stdout: output, stderr: "")
