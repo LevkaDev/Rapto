@@ -3,7 +3,6 @@
 //  rapto
 //
 
-#if DEBUG
 import Darwin
 import Foundation
 import TOML
@@ -23,10 +22,8 @@ enum ConfigProfile {
             guard apply else {
                 return .success("Valid TOML profile (schema 1). Settings checked: \(patch.fields.count).\n")
             }
-            switch target {
-            case .explicitDebug, .explicitSocket: break
-            case .auto, .explicitRelease:
-                return .failure("Use RAPTO_DEBUG=1 with Rapto Debug to preview or apply this profile.")
+            guard let target = target.profileTarget() else {
+                return .failure("Use RAPTO_DEBUG=\(ProfileAppName.isDebugBuild ? 1 : 0) with \(ProfileAppName.current) to preview or apply this profile.")
             }
             let response = RaptoControlClient.send(arguments: try patch.arguments(writing: writing), to: target)
             if writing {
@@ -37,7 +34,7 @@ enum ConfigProfile {
                     if !response.ok, response.exitCode != 0, !response.stderr.isEmpty { return response }
                 case nil:
                     if !response.ok, response.stderr == target.notRunningMessage + "\n" {
-                        return .failure("Could not connect to Rapto Debug. Start the matching build to apply this file.")
+                        return .failure("Could not connect to \(ProfileAppName.current). Start the matching build to apply this file.")
                     }
                 }
                 return .failure("Could not confirm the result. Run config apply with --dry-run before trying again.")
@@ -49,7 +46,7 @@ enum ConfigProfile {
                 return .failure(response.stderr, exitCode: 2)
             }
             if !response.ok, response.exitCode == 1, response.stderr == target.notRunningMessage + "\n" {
-                return .failure("Could not connect to Rapto Debug. Start the matching build to preview this file.")
+                return .failure("Could not connect to \(ProfileAppName.current). Start the matching build to preview this file.")
             }
             if !response.ok, response.exitCode == 1,
                [ProfilePatch.restartMessage, ProfilePatch.recoveryMessage, ProfileAppName.shortcutRecoveryMessage,
@@ -57,7 +54,7 @@ enum ConfigProfile {
                 .contains(response.stderr.trimmingCharacters(in: .newlines)) {
                 return .failure(response.stderr)
             }
-            return .failure("Could not read the preview. Use matching versions of Rapto Debug and its command line tool.")
+            return .failure("Could not read the preview. Use matching versions of \(ProfileAppName.current) and its command line tool.")
         } catch let error as ProfilePatch.Invalid {
             return .failure(error.message, exitCode: 2)
         } catch {
@@ -144,4 +141,3 @@ enum ConfigProfile {
         return try ProfilePatch(fields)
     }
 }
-#endif

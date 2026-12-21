@@ -16,7 +16,10 @@ struct SettingsProfileTests {
         #expect(ProfileAppName.resolve(bundleID: release, displayName: "Example App", bundleName: "Example") == "Example App")
         #expect(ProfileAppName.resolve(bundleID: debug, displayName: nil, bundleName: "Example") == "Example Debug")
         #expect(ProfileAppName.resolve(bundleID: release, displayName: " ", bundleName: "") == "Rapto")
-        #expect(ProfileAppName.resolve(bundleID: nil, displayName: "rapto", bundleName: "rapto") == "Rapto Debug")
+        for id in [nil, "app.rapto.mac.cli"] {
+            #expect(ProfileAppName.resolve(bundleID: id, displayName: "rapto", bundleName: "rapto", debugBuild: true) == "Rapto Debug")
+            #expect(ProfileAppName.resolve(bundleID: id, displayName: "rapto", bundleName: "rapto", debugBuild: false) == "Rapto")
+        }
         #expect(ProfilePatch.recoveryMessage.contains("Restart Rapto Debug before"))
         #expect(ProfilePatch.restartMessage.contains("Wait for Rapto Debug to restart"))
         #expect(RaptoControlRequest.settingsHelp.contains("restart Rapto Debug before importing"))

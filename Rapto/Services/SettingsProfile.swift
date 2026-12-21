@@ -5,8 +5,13 @@
 
 import Foundation
 
-#if DEBUG
 nonisolated enum ProfileAppName {
+#if DEBUG
+    static let isDebugBuild = true
+#else
+    static let isDebugBuild = false
+#endif
+
     static let importRestartMessage = "Wait for \(current) to restart after importing settings."
     static let shortcutRecoveryMessage = "Couldn’t confirm that your shortcuts were saved. Restart \(current) and check your shortcuts before making more changes."
 
@@ -16,7 +21,8 @@ nonisolated enum ProfileAppName {
         bundleName: Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
     )
 
-    static func resolve(bundleID: String?, displayName: String?, bundleName: String?) -> String {
+    static func resolve(bundleID: String?, displayName: String?, bundleName: String?,
+                        debugBuild: Bool = isDebugBuild) -> String {
         let isDebug = bundleID == RaptoControlPaths.debugBundleID
         let isApp = isDebug || bundleID == RaptoControlPaths.releaseBundleID
         if isApp, let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
@@ -27,24 +33,20 @@ nonisolated enum ProfileAppName {
         // A standalone CLI or test runner needs the name of the matching app.
         let name = isApp ? bundleName?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
         let base = name.flatMap { $0.isEmpty ? nil : $0 } ?? "Rapto"
-        let includeDebug = isDebug || !isApp
+        let includeDebug = isApp ? isDebug : debugBuild
         return includeDebug ? "\(base) Debug" : base
     }
 }
-#endif
 
 extension RaptoControlRequest {
     nonisolated static var settingsHelp: String {
-        let json = """
+        """
           config export [path]              Export settings JSON to stdout or a file
           config import <path>              Import settings JSON (keeps a safety backup and restarts Rapto)
-        """
-#if DEBUG
-        return json + "\n" + """
-          config dump [path]                Export portable settings as TOML to stdout or a new file (Debug only)
-          config validate <path>            Check a TOML profile without running Rapto (Debug only)
-          config apply <path> --dry-run     Preview changes and shortcut conflicts within Rapto (Debug only)
-          config apply <path>               Back up settings and apply a TOML profile (Debug only)
+          config dump [path]                Export portable settings as TOML to stdout or a new file
+          config validate <path>            Check a TOML profile without running Rapto
+          config apply <path> --dry-run     Preview changes and shortcut conflicts within Rapto
+          config apply <path>               Back up settings and apply a TOML profile
 
           [shortcuts] can change the 12 directional focus, swap and move shortcuts.
           When you run config dump, Rapto lists any shortcuts it skips, including
@@ -57,13 +59,9 @@ extension RaptoControlRequest {
           with the printed JSON backup path. This replaces newer settings too.
           If Rapto cannot confirm recovery, restart \(ProfileAppName.current) before importing.
         """
-#else
-        return json
-#endif
     }
 }
 
-#if DEBUG
 /// Only portable settings cross the socket. In particular there is no user text
 /// to escape, no desktop identity, and no path or reference to a settings backup.
 nonisolated struct SettingsProfile: Codable, Equatable, Sendable {
@@ -209,4 +207,3 @@ nonisolated struct SettingsProfile: Codable, Equatable, Sendable {
         return (code, modifiers)
     }
 }
-#endif

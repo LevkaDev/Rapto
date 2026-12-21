@@ -170,7 +170,6 @@ final class DirectionalHotkeys: ObservableObject {
         }
     }
 
-#if DEBUG
     func matches(_ preset: HotkeyPreset) -> Bool {
         var count = 0
         for family in Family.allCases {
@@ -234,5 +233,4 @@ final class DirectionalHotkeys: ObservableObject {
         guard persist() else { return undo(.storage) }
         return nil
     }
-#endif
 }

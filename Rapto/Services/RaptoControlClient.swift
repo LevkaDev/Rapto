@@ -38,14 +38,12 @@ nonisolated struct RaptoControlResponse: Codable, Sendable, Equatable {
     let exitCode: Int32
     let stdout: String
     let stderr: String
-#if DEBUG
     // A generic reply or transport error cannot confirm a profile write.
     enum ProfileResult: String, Codable, Sendable {
         case applied, unchanged, rejected, recoveryRequired
         case rolledBack // Decode replies from earlier Debug builds.
     }
     var profileApplyV1: ProfileResult? = nil
-#endif
 
     static func success(_ output: String = "") -> RaptoControlResponse {
         RaptoControlResponse(ok: true, exitCode: 0, stdout: output, stderr: "")
@@ -179,6 +177,18 @@ nonisolated enum RaptoControlClient {
                 return [path]
             case .auto(let primary, let fallback):
                 return [primary, fallback]
+            }
+        }
+
+        /// A preview and a subsequent write must never switch apps when one quits.
+        /// Even a copied tool with no bundle path still belongs to one build.
+        func profileTarget(debugBuild: Bool = ProfileAppName.isDebugBuild) -> Self? {
+            switch self {
+            case .auto(let release, let debug):
+                return debugBuild ? .explicitDebug(debug) : .explicitRelease(release)
+            case .explicitRelease: return debugBuild ? nil : self
+            case .explicitDebug: return debugBuild ? self : nil
+            case .explicitSocket: return self
             }
         }
 

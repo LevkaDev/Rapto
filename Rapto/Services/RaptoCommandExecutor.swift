@@ -42,10 +42,8 @@ enum RaptoCommandExecutor {
             return .failure(error.message, exitCode: error.exitCode)
         case .success(let command):
             switch command {
-#if DEBUG
             case .configApply(let patch):
                 return await patch.apply(in: appState)
-#endif
             case .switchSpace, .moveWindowToSpace:
                 let reply = DesktopCommandReply()
                 return await reply.run { execute(command, appState: appState, desktopReply: reply) }
@@ -85,12 +83,8 @@ enum RaptoCommandExecutor {
         }
         if let message = appState.settingsRecoveryMessage {
             switch command {
-            case .configExport, .configImport:
+            case .configExport, .configImport, .configDump, .configPreview:
                 return .failure(message)
-#if DEBUG
-            case .configDump, .configPreview:
-                return .failure(message)
-#endif
             default: break
             }
         }
@@ -233,7 +227,6 @@ enum RaptoCommandExecutor {
             }
             return executeConfigExport(path: path)
 
-#if DEBUG
         case .configApply:
             return .failure("Use the command line tool to apply a profile.")
 
@@ -252,14 +245,11 @@ enum RaptoCommandExecutor {
                 return .failure("Could not read the settings profile.")
             }
             return .success(String(decoding: data, as: UTF8.self))
-#endif
 
         case .configImport(let path):
-#if DEBUG
             guard !appState.profileApplyInProgress else {
                 return .failure(ProfilePatch.busyMessage)
             }
-#endif
             return executeConfigImport(path: path, appState: appState) {
                 // Give the CLI time to receive the success reply before exiting.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {

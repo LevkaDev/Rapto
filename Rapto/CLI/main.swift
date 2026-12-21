@@ -140,7 +140,6 @@ let target = RaptoControlClient.resolveSocketTarget(
     environment: ProcessInfo.processInfo.environment,
     executablePath: resolvedExecutableURL().path
 )
-#if DEBUG
 if args.count >= 2, args[0].lowercased() == "config", ["validate", "apply"].contains(args[1].lowercased()) {
     let result = ConfigProfile.run(Array(args.dropFirst()), target: target)
     writeOut(result.stdout)
@@ -152,7 +151,6 @@ if args.count >= 2, args[0].lowercased() == "config", args[1].lowercased() == "d
     writeErr(result.stderr)
     exit(result.exitCode)
 }
-#endif
 let response = RaptoControlClient.send(arguments: resolvedArgs, to: target)
 writeOut(response.stdout)
 writeErr(response.stderr)

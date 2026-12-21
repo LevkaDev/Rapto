@@ -3,7 +3,6 @@
 //  Rapto
 //
 
-#if DEBUG
 import Darwin
 import Foundation
 
@@ -319,4 +318,3 @@ nonisolated struct ProfileSafetyCopy: @unchecked Sendable {
         }
     }
 }
-#endif

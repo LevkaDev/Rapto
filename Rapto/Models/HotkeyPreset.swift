@@ -429,22 +429,8 @@ struct HotkeyPreset: Codable {
 // MARK: - Shortcut Messages
 
 enum ShortcutMessages {
-#if DEBUG
     static let appName = ProfileAppName.current
     static let recovery = ProfileAppName.shortcutRecoveryMessage
-#else
-    static let appName: String = {
-        let bundle = Bundle.main
-        for key in ["CFBundleDisplayName", "CFBundleName"] {
-            if let name = bundle.object(forInfoDictionaryKey: key) as? String, !name.isEmpty {
-                return name.replacingOccurrences(of: " (Debug)", with: " Debug")
-            }
-        }
-        return "Rapto"
-    }()
-
-    static let recovery = "Couldn’t confirm that your shortcuts were saved. Restart \(appName) and check your shortcuts before making more changes."
-#endif
 }
 
 // MARK: - Preset Editing
@@ -635,9 +621,7 @@ class HotkeyPresetStorage {
     private struct LossyBindingList: Decodable {
         var bindings: [HotkeyAction: HotkeyBinding] = [:]
         var skipped = 0
-#if DEBUG
         var ambiguous: Set<HotkeyAction> = []
-#endif
         
         init(from decoder: Decoder) throws {
             var container = try decoder.unkeyedContainer()
@@ -645,11 +629,9 @@ class HotkeyPresetStorage {
                 let rawAction = try container.decode(String.self)
                 guard !container.isAtEnd else { throw DecodingError.dataCorruptedError(in: container, debugDescription: "Key without a value") }
                 let binding = try container.decode(LossyDecodable<HotkeyBinding>.self).value
-#if DEBUG
                 if let action = HotkeyAction(rawValue: rawAction), binding == nil || bindings[action] != nil {
                     ambiguous.insert(action)
                 }
-#endif
                 if let action = HotkeyAction(rawValue: rawAction), let binding {
                     bindings[action] = binding
                 } else {
@@ -665,7 +647,6 @@ class HotkeyPresetStorage {
         }
     }
 
-#if DEBUG
     /// The normal loaders migrate preferences and save backups. Inspection must
     /// do neither, even when a single override cannot be decoded.
     private func inspect(active: HotkeyPresetType) -> (state: HotkeyPresetState, ambiguous: Set<HotkeyAction>, skipped: Int)? {
@@ -719,7 +700,6 @@ class HotkeyPresetStorage {
         }
         return result
     }
-#endif
     
     func loadCurrentPreset() -> HotkeyPreset {
         loadState().preset

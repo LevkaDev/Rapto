@@ -206,9 +206,7 @@ struct SettingsView: View {
             }
             .defaultScrollAnchor(.top)
             .id("\(themeManager.current.id)-\(isSearching ? "search" : selectedTab.rawValue)")
-#if DEBUG
             .modifier(SettingsRecoveryHeader(message: appState.profileRecoveryNotice))
-#endif
             .frame(minWidth: 500)
         }
         .frame(minWidth: 720, minHeight: 520)
@@ -714,7 +712,6 @@ struct SeparateSpacesWarning: View {
     }
 }
 
-#if DEBUG
 // A profile can fail while any tab or the search results are scrolled.
 // Keep a single notice above the scroll view without replacing its content.
 private struct SettingsRecoveryHeader: ViewModifier {
@@ -731,7 +728,6 @@ private struct SettingsRecoveryHeader: ViewModifier {
         }
     }
 }
-#endif
 
 private struct SettingsRecoveryWarning: View {
     let message: String
@@ -916,9 +912,7 @@ struct GeneralSettingsView: View {
 
                         Button("Import…") {
                             guard appState.settingsRecoveryMessage == nil, appState.settingsImportState == .idle else { return }
-#if DEBUG
                             guard !appState.profileApplyInProgress else { return }
-#endif
                             appState.settingsImportState = .importing
                             defer { appState.settingsImportState = .idle }
                             SettingsBackupPanels.importSettings(isPaused: { appState.isPaused },
