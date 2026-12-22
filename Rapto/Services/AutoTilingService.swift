@@ -72,6 +72,13 @@ class AutoTilingService: ObservableObject {
     /// Using per-screen cache prevents cross-monitor redistribution when windows change on one screen
     private var knownWindowIDsPerScreen: [String: Set<CGWindowID>] = [:]
 
+    /// Windows that already stood on a display at an earlier check and have been on screen since.
+    /// Follow App to Monitor is for windows that just opened: one of these was moved, so it stays.
+    private var seenWindowIDs: Set<CGWindowID> = []
+
+    /// Windows that have been in the Dock. They aren't new when they come back either.
+    private var minimizedWindowIDs: Set<CGWindowID> = []
+
     /// One request per screen while a desktop change or a display transfer settles.
     /// A nil value requests a live refresh without a saved layout.
     private var pendingRedistributions: [String: String?] = [:]
@@ -440,6 +447,8 @@ class AutoTilingService: ObservableObject {
         activeTemplate = nil
         screenTemplates.removeAll()
         knownWindowIDsPerScreen.removeAll()
+        seenWindowIDs.removeAll()
+        minimizedWindowIDs.removeAll()
         pendingRedistributions.removeAll()
         spaceChangeInProgress = false
         _ = nextSpaceChangeGeneration()
@@ -1052,6 +1061,20 @@ class AutoTilingService: ObservableObject {
         }
     }
 
+    /// Call before a check handles new windows. On a display with Auto Tiling they are not known yet.
+    /// A window that was sent to its app's display but is not there yet still counts as new.
+    private func updateSeenWindows(_ windows: [WindowInfo]) {
+        for screen in screenManager.allScreens() {
+            let screenID = screenManager.identifier(for: screen)
+            var onScreen = Set(filterWindowsOnScreen(windows, screen: screen).map(\.windowID))
+            if activeScreens.contains(screenID) {
+                onScreen.formIntersection(knownWindowIDsPerScreen[screenID] ?? [])
+            }
+            seenWindowIDs.formUnion(onScreen)
+        }
+        seenWindowIDs.formIntersection(windows.map(\.windowID))
+    }
+
     func compareWindowsWithKnown(verifyDelay: TimeInterval) async {
         // A window being dragged is between screens; it is handled after the drop
         guard !windowMoveInProgress() else { return }
@@ -1062,6 +1085,7 @@ class AutoTilingService: ObservableObject {
         var filteredWindows = snapshot()
         // macOS can start showing the desktop while the windows are being read
         guard !windowMoveInProgress() else { return }
+        updateSeenWindows(filteredWindows)
         
         for screenID in self.activeScreens {
             guard pendingRedistributions[screenID] == nil,
@@ -1123,7 +1147,7 @@ class AutoTilingService: ObservableObject {
                         self.takeFromOtherScreens(addedWindows, into: screenID)
                         
                         if self.isFollowAppToMonitorEnabled?() == true {
-                            for addedWindowID in addedWindows {
+                            for addedWindowID in addedWindows.subtracting(seenWindowIDs).subtracting(minimizedWindowIDs) {
                                 guard let addedWindow = verifyEligible.first(where: { $0.windowID == addedWindowID }) else { continue }
                                 if dockGroups[screenID]?.values.contains(where: {
                                     $0.minimized.contains(Member(addedWindow))
@@ -1201,6 +1225,11 @@ class AutoTilingService: ObservableObject {
                 }
                 return
             }
+            if notification as String == kAXWindowMiniaturizedNotification as String {
+                MainActor.assumeIsolated {
+                    if let id = service.accessibilityService.axWindowID(of: element) { service.windowMinimized(id) }
+                }
+            }
             Task { @MainActor in
                 service.windowNotificationArrived()
             }
@@ -1228,6 +1257,10 @@ class AutoTilingService: ObservableObject {
         guard !added.isEmpty else { return }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
         windowObservers[pid] = observer
+    }
+
+    func windowMinimized(_ windowID: CGWindowID) {
+        minimizedWindowIDs.insert(windowID)
     }
 
     private func stopObservingWindows(of pid: pid_t) {
@@ -1273,10 +1306,8 @@ class AutoTilingService: ObservableObject {
     private func findScreenWithSameApp(_ window: WindowInfo, excludingScreen: String) -> String? {
         guard let layoutManager = layoutManager else { return nil }
         
-        for otherScreenID in activeScreens where otherScreenID != excludingScreen {
-            let screenState = layoutManager.state(forScreenID: otherScreenID)
-            
-            let hasSameApp = screenState.slots.contains { slot in
+        func hasSameApp(_ screenID: String) -> Bool {
+            layoutManager.state(forScreenID: screenID).slots.contains { slot in
                 slot.windows.contains { existingWindow in
                     // The window itself: it was just moved away from there
                     guard existingWindow.windowID != window.windowID else { return false }
@@ -1287,14 +1318,13 @@ class AutoTilingService: ObservableObject {
                     existingWindow.ownerName == window.ownerName
                 }
             }
-            
-            if hasSameApp {
-                logger.debug("Found same app '\(window.ownerName)' on screen \(otherScreenID)")
-                return otherScreenID
-            }
         }
         
-        return nil
+        // The window opened next to its app, or is another tab of a window there. Manual does the same.
+        guard !hasSameApp(excludingScreen),
+              let targetScreenID = activeScreens.first(where: { $0 != excludingScreen && hasSameApp($0) }) else { return nil }
+        logger.debug("Found same app '\(window.ownerName)' on screen \(targetScreenID)")
+        return targetScreenID
     }
     
     // MARK: - Mouse Monitor for Snap-back

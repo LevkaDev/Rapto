@@ -38,6 +38,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Prevent pending shortcut edits from overwriting a JSON import before Rapto restarts.
 - Prevent overlapping JSON imports, block settings file operations while awaiting restart and number same-second backups without replacing existing files.
 - Preserve Auto Tiling slots when a window fills its display before macOS reports the full-screen desktop.
+- Apply Follow App to Monitor in Auto Tiling only to windows that were not on screen at the previous check, so a window moved to another display is not sent back.
+- Leave a new window or tab on its display in Auto Tiling when the app already has a window there, as in Manual, and bring minimized windows back to their own display.
 - Fill newly available Auto Tiling slots from existing groups after placing new and returning windows.
 - Refresh the group indicator after cycling between windows of the same app to pick up delayed changes in window order.
 - Share directional slot selection across focus, move and swap. Prefer aligned slots over diagonal candidates and ignore center offsets of one point or less.
