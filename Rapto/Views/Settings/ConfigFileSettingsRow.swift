@@ -58,7 +58,7 @@ struct ConfigFileSettingsRow: View {
 
     private var subtitle: String {
         switch file.status {
-        case .off: "Edit your settings as text. Changes in the file and in Rapto stay in step."
+        case .off: "Edit your settings in a TOML file. Changes in the file and in Rapto stay in step."
         case .waiting(let message): message
         case .synced, .problem: file.displayPath
         }

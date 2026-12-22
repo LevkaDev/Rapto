@@ -116,9 +116,9 @@ one object on stderr with `code` and `message`. The exit code is 0 for success,
 `outcomeUnknown`, read a fresh snapshot before deciding what to do. Never
 retry automatically or drop the guards to talk to an older app.
 
-### Keep your settings in a text file
+### Keep your settings in a TOML file
 
-Settings, a text file and the command line change the same settings, so use
+Settings, a TOML file and the command line change the same settings, so use
 whichever you like. The file is optional. Create it in Settings → General →
 Settings File, or in Terminal:
 

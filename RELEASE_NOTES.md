@@ -3,7 +3,7 @@
 ## Version 6.13
 
 ### New
-- Keep your settings in a text file. Create it in Settings → General → Settings File, edit it in any editor, and Rapto applies your changes when you save. Changes you make in Settings appear in the file too.
+- Keep your settings in a TOML file. Create it in Settings → General → Settings File, edit it in any editor, and Rapto applies your changes when you save. Changes you make in Settings appear in the file too.
 
 ### Command line (CLI)
 - Read or change any single setting in Terminal, for example `rapto config set appearance.windowGap 8`.

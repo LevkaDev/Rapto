@@ -111,7 +111,7 @@ enum SettingsSearch {
         SettingsSearchEntry(
             id: "general.configFile",
             title: "Configuration File",
-            subtitle: "Edit settings as text in config.toml",
+            subtitle: "Edit your settings in a TOML file, config.toml",
             section: "Settings File",
             tab: .general,
             keywords: ["toml", "config", "dotfiles", "text"]
