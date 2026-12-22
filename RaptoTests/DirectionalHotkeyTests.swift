@@ -9,6 +9,14 @@ final class TestHotkeys {
     var held: [HotkeyBinding: UInt32] = [:]
     var rejected: Set<HotkeyBinding> = []
     var stuck: Set<HotkeyBinding> = []
+    /// Keys another process has registered exclusively. As on macOS, only a second exclusive
+    /// registration fails. A shared one succeeds.
+    var ownedElsewhere: Set<HotkeyBinding> = []
+    /// Fail only the shared registration, or only the release of an exclusive one.
+    var rejectedShared: Set<HotkeyBinding> = []
+    var stuckExclusive: Set<HotkeyBinding> = []
+    /// Which of the registrations held now are exclusive
+    var heldExclusively: Set<HotkeyBinding> = []
     struct Request: Equatable {
         let key: HotkeyBinding
         let exclusive: Bool
@@ -16,20 +24,36 @@ final class TestHotkeys {
 
     var requests: [Request] = []
     var released: [HotkeyBinding] = []
+    /// Where the two histories stood when `install` finished. Installing probes every key, so
+    /// what a test does afterwards is counted from here. The histories themselves stay whole.
+    private var installed = (requests: 0, released: 0)
+    var requestsSinceInstall: [Request] { Array(requests.dropFirst(installed.requests)) }
+    var releasedSinceInstall: [HotkeyBinding] { Array(released.dropFirst(installed.released)) }
     var onRequest: ((HotkeyBinding) -> Void)?
 
     func register(_ key: HotkeyBinding, exclusive: Bool) -> DirectionalHotkeys.Registration? {
         requests.append(Request(key: key, exclusive: exclusive))
         onRequest?(key)
-        guard held[key] == nil, !rejected.contains(key) else { return nil }
+        guard held[key] == nil, !rejected.contains(key),
+              !(exclusive && ownedElsewhere.contains(key)),
+              !(!exclusive && rejectedShared.contains(key)) else { return nil }
         let id = UInt32(requests.count)
         held[key] = id
+        if exclusive { heldExclusively.insert(key) }
         return .init(id: id) { [self] in
-            guard held[key] == id, !stuck.contains(key) else { return false }
+            guard held[key] == id, !stuck.contains(key),
+                  !(exclusive && stuckExclusive.contains(key)) else { return false }
             held[key] = nil
+            heldExclusively.remove(key)
             released.append(key)
             return true
         }
+    }
+
+    /// One ID per request for a key, in order, whether the request succeeded or not. An ID
+    /// of a refused request was never registered. `held` has the one in use.
+    func ids(for key: HotkeyBinding) -> [UInt32] {
+        requests.indices.filter { requests[$0].key == key }.map { UInt32($0 + 1) }
     }
 
     func install(_ preset: HotkeyPreset, on manager: HotkeyManager,
@@ -39,6 +63,7 @@ final class TestHotkeys {
             manager.directional.set(family, from: preset, suspended: manager.isSuspended,
                                     register: manager.registerDirection) { pressed(family, $0) }
         }
+        installed = (requests.count, released.count)
     }
 }
 
@@ -97,7 +122,9 @@ struct DirectionalHotkeyTests {
                 received.append("\(family)-\($0)")
             }
         }
-        #expect(keys.requests.count == 8)
+        // Eight keys are unique: each is probed and then registered once. The two shared by
+        // several actions are never requested at all.
+        #expect(keys.requests.count == 16 && keys.requests.filter { !$0.exclusive }.count == 8)
         #expect(!directions.matches(preset))
         for _ in 0..<2 {
             #expect(keys.held.count == 8)
@@ -226,7 +253,7 @@ struct DirectionalHotkeyTests {
         new.bindings[.moveUp] = a
         let result = directions.replace(.rapto, with: new, register: keys.register) { true }
         #expect(result == nil)
-        #expect(keys.held == initial && keys.requests.count == 12 && keys.released.isEmpty)
+        #expect(keys.held == initial && keys.requestsSinceInstall.isEmpty && keys.releasedSinceInstall.isEmpty)
         for _ in 0..<2 {
             #expect(directions.dispatch(id: try #require(keys.held[a])))
             #expect(directions.dispatch(id: try #require(keys.held[b])))
@@ -264,14 +291,14 @@ struct DirectionalHotkeyTests {
         next.bindings[.focusLeft] = first
         next.bindings[.moveUp] = second
         keys.rejected.insert(second)
-        keys.onRequest = { _ in #expect(self.keys.released.isEmpty) }
+        keys.onRequest = { _ in #expect(self.keys.releasedSinceInstall.isEmpty) }
         let failure = directions.replace(.rapto, with: next, register: keys.register) {
             Issue.record("Unexpected write")
             return true
         }
         keys.onRequest = nil
         #expect(failure == .registration(second))
-        #expect(keys.released == [first])
+        #expect(keys.releasedSinceInstall == [first])
         #expect(keys.held == old && directions.matches(.rapto))
     }
 
@@ -291,7 +318,7 @@ struct DirectionalHotkeyTests {
         }
         #expect(failure == .recovery)
         #expect(keys.held[a] != old[a] && keys.held[b] == old[b])
-        #expect(keys.released == [a, first] && !directions.matches(.rapto))
+        #expect(keys.releasedSinceInstall == [a, first] && !directions.matches(.rapto))
         keys.stuck.removeAll()
         manager.suspendHotkeys()
         manager.resumeHotkeys()
@@ -411,8 +438,12 @@ struct DirectionalHotkeyTests {
         app.retryShortcut(.focusLeft, key: key)
         #expect(manager.directional.unavailable.isEmpty && manager.directional.matches(before.preset))
         app.retryShortcut(.focusLeft, key: key)
-        #expect(keys.requests.count == count + 2 && keys.released == released)
-        #expect(keys.requests.suffix(2).allSatisfy { $0.key == key && !$0.exclusive })
+        // The refused retry was one probe. The successful one was a probe, released, and the
+        // shared registration. The third call found the key active and requested nothing.
+        #expect(Array(keys.requests.suffix(from: count)) == [
+            .init(key: key, exclusive: true), .init(key: key, exclusive: true), .init(key: key, exclusive: false)
+        ])
+        #expect(keys.released == released + [key] && keys.heldExclusively.isEmpty)
         #expect(keys.held.filter { $0.key != key } == held)
         #expect(app.shortcutEditorState == before)
     }
@@ -428,7 +459,7 @@ struct DirectionalHotkeyTests {
         app.isRecordingShortcut = true
         app.checkPassthroughState(frontmostBundleID: "example.editor")
         app.retryShortcut(.focusLeft, key: key)
-        #expect(app.hotkeyManager.isSuspended && keys.requests.count == 12 && keys.held.isEmpty)
+        #expect(app.hotkeyManager.isSuspended && keys.requestsSinceInstall.isEmpty && keys.held.isEmpty)
         app.isRecordingShortcut = false
         #expect(app.hotkeyManager.directional.unavailable[.focusLeft]?.key == key)
         keys.rejected.removeAll()
@@ -475,6 +506,170 @@ struct DirectionalHotkeyTests {
         #expect(failure == .recovery && !directions.matches(.rapto))
     }
 
+    @Test("A key another process holds for itself is shown as unavailable at start, on resume and on retry")
+    func heldByAnotherProcess() throws {
+        let key = try #require(HotkeyPreset.rapto.bindings[.focusLeft])
+        let other = try #require(HotkeyPreset.rapto.bindings[.focusRight])
+        let missing = DirectionalHotkeys.Unavailable(key: key, needsRestart: false)
+        var received: [String] = []
+        keys.ownedElsewhere = [key]
+        keys.install(.rapto, on: manager) { received.append("\($0)-\($1)") }
+        // The assignment is still there to see. It is not in use, and nothing was taken for it.
+        #expect(directions.unavailable == [.focusLeft: missing] && !directions.matches(.rapto))
+        #expect(keys.held.count == 11 && keys.held[key] == nil && keys.heldExclusively.isEmpty)
+        #expect(keys.requests.filter { $0.key == key } == [.init(key: key, exclusive: true)])
+        #expect(!directions.dispatch(id: try #require(keys.ids(for: key).last)))
+
+        manager.suspendHotkeys()
+        manager.resumeHotkeys()
+        #expect(directions.unavailable == [.focusLeft: missing] && keys.held[key] == nil)
+
+        // Try Again while the key is still held: one probe, the same result, nothing else moves.
+        let held = keys.held
+        var count = keys.requests.count
+        directions.retry(.focusLeft, key: key, register: keys.register)
+        #expect(directions.unavailable == [.focusLeft: missing] && keys.held == held)
+        #expect(keys.requests.count == count + 1 && keys.requests.last == .init(key: key, exclusive: true))
+
+        // Try Again once it is free: the probe, then the shared registration that stays.
+        keys.ownedElsewhere = []
+        count = keys.requests.count
+        directions.retry(.focusLeft, key: key, register: keys.register)
+        #expect(directions.unavailable.isEmpty && directions.matches(.rapto))
+        #expect(Array(keys.requests.suffix(from: count)) == [.init(key: key, exclusive: true), .init(key: key, exclusive: false)])
+        #expect(keys.heldExclusively.isEmpty && keys.held.filter { $0.key != key } == held)
+        let ids = keys.ids(for: key)
+        #expect(keys.held[key] == ids.last)
+        // Only the registration in use delivers. No refused request and no probe does.
+        for id in ids.dropLast() { #expect(!directions.dispatch(id: id)) }
+        #expect(directions.dispatch(id: try #require(ids.last)))
+        #expect(directions.dispatch(id: try #require(keys.held[other])))
+        #expect(received == ["focus-left", "focus-right"])
+        // An active key is never probed again.
+        count = keys.requests.count
+        directions.retry(.focusLeft, key: key, register: keys.register)
+        directions.resume(.focus, register: keys.register)
+        #expect(keys.requests.count == count)
+    }
+
+    @Test("Every key ends up with a shared registration and no probe stays registered")
+    func probesAreReleased() throws {
+        let key = try #require(HotkeyPreset.rapto.bindings[.moveUp])
+        var received: [String] = []
+        keys.install(.rapto, on: manager) { received.append("\($0)-\($1)") }
+        #expect(directions.unavailable.isEmpty && directions.matches(.rapto))
+        #expect(keys.held.count == 12 && keys.heldExclusively.isEmpty)
+        // Each key was probed once and then registered once, shared.
+        for binding in keys.held.keys {
+            #expect(keys.requests.filter { $0.key == binding }.map(\.exclusive) == [true, false])
+        }
+        #expect(directions.dispatch(id: try #require(keys.held[key])))
+        manager.suspendHotkeys()
+        #expect(keys.held.isEmpty)
+        manager.resumeHotkeys()
+        #expect(keys.held.count == 12 && keys.heldExclusively.isEmpty && directions.matches(.rapto))
+        #expect(received == ["move-up"])
+    }
+
+    @Test("A probe that cannot be released asks for a restart and is never repeated or delivered")
+    func stuckProbe() throws {
+        let key = try #require(HotkeyPreset.rapto.bindings[.swapLeft])
+        keys.stuckExclusive = [key]
+        keys.install(.rapto, on: manager) { _, _ in Issue.record("Delivered through a registration that should not be in use") }
+        let uncertain = DirectionalHotkeys.Unavailable(key: key, needsRestart: true)
+        #expect(directions.unavailable == [.swapLeft: uncertain] && !directions.matches(.rapto))
+        // The reference is kept, so that it can still be let go of. It delivers nothing.
+        let id = try #require(keys.held[key])
+        #expect(keys.heldExclusively == [key] && !directions.dispatch(id: id))
+        let count = keys.requests.count
+        directions.retry(.swapLeft, key: key, register: keys.register)
+        directions.resume(.swap, register: keys.register)
+        manager.suspendHotkeys()
+        manager.resumeHotkeys()
+        // Every other key came back. This one was not requested again while it is uncertain.
+        #expect(keys.requests.suffix(from: count).allSatisfy { $0.key != key })
+        #expect(keys.held[key] == id && directions.unavailable == [.swapLeft: uncertain])
+        keys.stuckExclusive = []
+        manager.suspendHotkeys()
+        #expect(keys.held.isEmpty)
+        manager.resumeHotkeys()
+        #expect(directions.unavailable.isEmpty && directions.matches(.rapto) && keys.heldExclusively.isEmpty)
+        #expect(!directions.dispatch(id: id))
+    }
+
+    @Test("If the shared registration fails after the probe, nothing stays registered and a retry recovers")
+    func sharedRegistrationFails() throws {
+        let key = try #require(HotkeyPreset.rapto.bindings[.moveDown])
+        keys.rejectedShared = [key]
+        keys.install(.rapto, on: manager)
+        #expect(directions.unavailable == [.moveDown: .init(key: key, needsRestart: false)])
+        #expect(keys.held[key] == nil && keys.heldExclusively.isEmpty && keys.held.count == 11)
+        #expect(keys.requests.filter { $0.key == key }.map(\.exclusive) == [true, false])
+        keys.rejectedShared = []
+        directions.retry(.moveDown, key: key, register: keys.register)
+        #expect(directions.unavailable.isEmpty && directions.matches(.rapto) && keys.heldExclusively.isEmpty)
+    }
+
+    @Test("A saved custom shortcut that another process holds is reported after settings are loaded again")
+    func heldAfterRestore() throws {
+        let store = TestDefaults(prefix: "shortcut-held")
+        defer { store.remove() }
+        let storage = HotkeyPresetStorage(userDefaults: store.defaults)
+        storage.savePresetType(.custom)
+        storage.saveBasePresetType(.rapto)
+        storage.saveCustomBindings([.focusLeft: first])
+        let bytes = try #require(store.defaults.data(forKey: "customHotkeyBindings"))
+        // A new start: nothing remembers how the key was once taken. Only the saved preset is there.
+        let preset = HotkeyPresetStorage(userDefaults: store.defaults).loadCurrentPreset()
+        try #require(preset.bindings[.focusLeft] == first)
+        keys.ownedElsewhere = [first]
+        keys.install(preset, on: manager)
+        #expect(directions.unavailable == [.focusLeft: .init(key: first, needsRestart: false)])
+        #expect(keys.held.count == 11 && keys.heldExclusively.isEmpty)
+        #expect(store.defaults.data(forKey: "customHotkeyBindings") == bytes)
+        keys.ownedElsewhere = []
+        directions.retry(.focusLeft, key: first, register: keys.register)
+        #expect(directions.matches(preset) && keys.heldExclusively.isEmpty)
+        #expect(store.defaults.data(forKey: "customHotkeyBindings") == bytes)
+    }
+
+    @Test("A key added by a profile is still registered directly, and a key freed by a repair is probed")
+    func directAndCascade() throws {
+        keys.install(.rapto, on: manager)
+        // Added through a replacement: one exclusive registration, kept as it is.
+        var next = HotkeyPreset.rapto
+        next.bindings[.focusLeft] = first
+        var count = keys.requests.count
+        let released = keys.released
+        #expect(directions.replace(.rapto, with: next, register: keys.register) { true } == nil)
+        #expect(Array(keys.requests.suffix(from: count)) == [.init(key: first, exclusive: true)])
+        #expect(keys.heldExclusively == [first] && keys.released.count == released.count + 1)
+        manager.suspendHotkeys()
+        count = keys.requests.count
+        manager.resumeHotkeys()
+        #expect(keys.requests.suffix(from: count).filter { $0.key == first } == [.init(key: first, exclusive: true)])
+        #expect(keys.heldExclusively == [first] && directions.matches(next))
+
+        // A duplicate in another family is repaired while its key is held elsewhere.
+        directions.reset()
+        var duplicate = HotkeyPreset.rapto
+        duplicate.bindings[.swapDown] = second
+        duplicate.bindings[.moveLeft] = second
+        keys.install(duplicate, on: manager)
+        #expect(keys.held[second] == nil && !keys.requests.contains { $0.key == second })
+        keys.ownedElsewhere = [second]
+        var repaired = duplicate
+        repaired.bindings[.swapDown] = HotkeyPreset.rapto.bindings[.swapDown]
+        directions.set(.swap, from: repaired, suspended: false, register: keys.register) { _ in }
+        #expect(directions.unavailable == [.moveLeft: .init(key: second, needsRestart: false)])
+        #expect(keys.requests.filter { $0.key == second } == [.init(key: second, exclusive: true)])
+        // Refreshing one family while suspended requests nothing.
+        manager.suspendHotkeys()
+        count = keys.requests.count
+        directions.set(.move, from: repaired, suspended: true, register: keys.register) { _ in }
+        #expect(keys.requests.count == count && keys.held.isEmpty)
+    }
+
     @Test("Resetting a preset frees keys previously assigned to a different family")
     func reset() {
         var old = HotkeyPreset.rapto
@@ -482,8 +677,9 @@ struct DirectionalHotkeyTests {
         old.bindings[.swapLeft] = HotkeyPreset.rapto.bindings[.focusLeft]
         keys.install(old, on: manager)
         directions.reset()
+        #expect(keys.releasedSinceInstall.count == 12 && keys.held.isEmpty)
         keys.install(.rapto, on: manager)
-        #expect(keys.released.count == 12 && directions.matches(.rapto))
+        #expect(keys.held.count == 12 && directions.matches(.rapto))
     }
 }
 #endif

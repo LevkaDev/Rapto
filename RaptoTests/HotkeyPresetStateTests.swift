@@ -117,7 +117,7 @@ struct HotkeyPresetStateTests {
         #expect(app.activeHotkeyPreset == old.type)
 #if DEBUG
         #expect(app.hotkeyManager.directional.matches(old.preset))
-        #expect(keys.held == held && keys.released.isEmpty)
+        #expect(keys.held == held && keys.releasedSinceInstall.isEmpty)
 #endif
         #expect(app.settingsRecoveryMessage == ShortcutMessages.recovery)
         #expect(!app.canEditShortcuts)
