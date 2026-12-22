@@ -11,12 +11,27 @@
 - See how windows are arranged on each display with a single command in Terminal.
 - Choose the display and desktop for a mode or layout change. If you switch desktops before the command runs, Rapto skips the change.
 
+### Fixes: Auto Tiling
+- When you raise the window limit, grouped windows now fill the new slots.
+- Windows stay on their sides after you leave full screen.
+- Keyboard focus stays on the same window when Auto Tiling rearranges windows.
+
+### Fixes: Manual and groups
+- Slots you resized keep their proportions when you change gaps or restore settings.
+- The group indicator now highlights the right window when you switch between windows of the same app.
+
 ### Fixes: Layouts and overlay
 - When you switch focus, move a window, or swap windows, Rapto now prefers the window or space directly in the direction you chose.
 - When you switch focus to a group, Rapto now selects the window you see on top, even after you move a window into or out of the group.
 
 ### Fixes: Desktops and workspaces
 - With the Neumorphic style, the current desktop in the Desktops Bar now has an outline, so it is easy to spot.
+- Clicking an app icon in the Desktops Bar no longer moves its window to a new desktop by accident. To cancel a drag, drop the icon away from the bar.
+
+### Fixes: Shortcuts and Settings
+- Settings now shows which shortcuts conflict or are unavailable, and lets you try again.
+- Importing settings twice in a row no longer overwrites your backup.
+- Settings now also warns you after a restart or pause when another app has taken one of your focus, swap or move shortcuts.
 
 ---
 
