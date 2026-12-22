@@ -1261,6 +1261,9 @@ class AppState: ObservableObject {
     var controlServer: RaptoControlServer?
     lazy var snapshotSession = RaptoSnapshotSession()
 
+    /// The optional `config.toml` that mirrors the settings.
+    lazy var configFile = ConfigFile(app: self)
+
     // MARK: - Initialization
     
     /// `startServices` defaults to `false` under `XCTest` so tests calling `AppState()` work
@@ -1628,6 +1631,7 @@ class AppState: ObservableObject {
         ReleaseNotes.showIfUpdated(appState: self)
         _ = oneTimeHints
         hasFinishedLaunchSetup = true
+        configFile.start()
     }
 
     private func startControlServer() {

@@ -47,6 +47,12 @@ extension RaptoControlRequest {
           config validate <path>            Check a TOML profile without running Rapto
           config apply <path> --dry-run     Preview changes and shortcut conflicts within Rapto
           config apply <path>               Back up settings and apply a TOML profile
+          config list                       List every setting with its value
+          config get <setting>              Show one setting, such as appearance.windowGap
+          config set <setting> <value>      Change one setting (separate the items of a list with spaces)
+          config reset <setting>            Return one setting to its default
+          config init                       Create a settings file that stays in step with Rapto
+          config status                     Show whether the settings file is in use and up to date
 
           [shortcuts] can change the 12 directional focus, swap and move shortcuts.
           When you run config dump, Rapto lists any shortcuts it skips, including

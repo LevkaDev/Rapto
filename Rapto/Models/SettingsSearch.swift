@@ -109,6 +109,14 @@ enum SettingsSearch {
             keywords: ["backup", "restore", "json", "export", "import", "sync", "transfer"]
         ),
         SettingsSearchEntry(
+            id: "general.configFile",
+            title: "Configuration File",
+            subtitle: "Edit settings as text in config.toml",
+            section: "Settings File",
+            tab: .general,
+            keywords: ["toml", "config", "dotfiles", "text"]
+        ),
+        SettingsSearchEntry(
             id: "general.cli",
             title: "Command Line Tool & URL Scheme",
             subtitle: "Install the rapto CLI for scripts, dotfiles, Shortcuts, Stream Deck and rapto:// links",

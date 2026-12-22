@@ -87,6 +87,7 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
     case configDump
     case configPreview(ProfilePatch)
     case configApply(ProfilePatch)
+    case configFile(ConfigFileCommand)
 
     /// While Rapto is paused, only read-only inspection, settings export, and pause/resume stay allowed.
     /// Every command that arranges, focuses, moves, or restarts window management is blocked.
@@ -104,7 +105,9 @@ nonisolated enum RaptoCommand: Sendable, Equatable {
              .pause,
              .configDump,
              .configPreview,
-             .configExport:
+             .configExport,
+             // Checks for itself: reading works while paused, changing does not
+             .configFile:
             return true
         case .strict,
              .setMode,
@@ -563,8 +566,8 @@ nonisolated enum RaptoCommandParser {
     }
 
     private static func parseConfig(_ args: [String]) -> Result<RaptoCommand, RaptoCommandError> {
-        let usage = "Usage: rapto config <export [path]|import <path>|dump [path]|validate <path>|apply <path> [--dry-run]>"
-        let choices = "export, import, dump, validate or apply"
+        let usage = "Usage: rapto config <export [path]|import <path>|dump [path]|validate <path>|apply <path> [--dry-run]|init|status|list|get <setting>|set <setting> <value>|reset <setting>>"
+        let choices = "export, import, dump, validate, apply, init, status, list, get, set or reset"
         guard let subcommand = args.first?.lowercased() else {
             return .failure(RaptoCommandError(usage))
         }
@@ -600,6 +603,8 @@ nonisolated enum RaptoCommandParser {
                 return .failure(RaptoCommandError("Usage: rapto config import <path>"))
             }
             return .success(.configImport(path: rest[0]))
+        case _ where ConfigFileCommand.names.contains(subcommand):
+            return ConfigFileCommand.parse(subcommand, rest).map(RaptoCommand.configFile)
         default:
             return .failure(RaptoCommandError("Unknown config subcommand '\(subcommand)'. Expected \(choices)."))
         }

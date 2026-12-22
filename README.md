@@ -116,6 +116,39 @@ one object on stderr with `code` and `message`. The exit code is 0 for success,
 `outcomeUnknown`, read a fresh snapshot before deciding what to do. Never
 retry automatically or drop the guards to talk to an older app.
 
+### Keep your settings in a text file
+
+Settings, a text file and the command line change the same settings, so use
+whichever you like. The file is optional. Create it in Settings → General →
+Settings File, or in Terminal:
+
+```bash
+rapto config init
+```
+
+Rapto writes your current settings to `~/.config/rapto/config.toml`. Save an edit
+and Rapto applies it. Change something in Settings and Rapto updates that line,
+leaving your comments and formatting as they are. If both change, the last save
+wins. The file can be a link into your dotfiles folder.
+
+A file with a mistake is not applied at all: your settings stay as they were, and
+Settings and `rapto config status` say what to fix. Remove a line to manage that
+setting only in Rapto. If you turn the file off or delete it, your settings stay.
+
+Custom layouts, layout shortcuts, workspaces and the modes of your desktops are not
+in the file. Move them to another Mac with `rapto config export`. Import them there
+before using a file that names a custom layout.
+
+Single settings work with or without the file:
+
+```bash
+rapto config list
+rapto config get appearance.windowGap
+rapto config set appearance.windowGap 8
+rapto config set apps.ignored com.example.one com.example.two
+rapto config reset appearance.windowGap
+```
+
 ### Share selected settings with a TOML profile
 
 Use the command line tool from the same version of Rapto. Start Rapto to

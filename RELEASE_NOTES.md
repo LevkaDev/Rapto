@@ -2,7 +2,11 @@
 
 ## Version 6.13
 
+### New
+- Keep your settings in a text file. Create it in Settings → General → Settings File, edit it in any editor, and Rapto applies your changes when you save. Changes you make in Settings appear in the file too.
+
 ### Command line (CLI)
+- Read or change any single setting in Terminal, for example `rapto config set appearance.windowGap 8`.
 - Share your Rapto settings as a TOML file. Preview changes and apply just the settings you want, including keyboard shortcuts.
 - See how windows are arranged on each display with a single command in Terminal.
 - Choose the display and desktop for a mode or layout change. If you switch desktops before the command runs, Rapto skips the change.

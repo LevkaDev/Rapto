@@ -44,6 +44,8 @@ enum RaptoCommandExecutor {
             switch command {
             case .configApply(let patch):
                 return await patch.apply(in: appState)
+            case .configFile(let command):
+                return await command.run(in: appState)
             case .switchSpace, .moveWindowToSpace:
                 let reply = DesktopCommandReply()
                 return await reply.run { execute(command, appState: appState, desktopReply: reply) }
@@ -229,6 +231,9 @@ enum RaptoCommandExecutor {
 
         case .configApply:
             return .failure("Use the command line tool to apply a profile.")
+
+        case .configFile:
+            return .failure("Use the command line tool to change settings.")
 
         case .configPreview(let patch):
             guard appState.settingsImportState != .awaitingRestart else {
