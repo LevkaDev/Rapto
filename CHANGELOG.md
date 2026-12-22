@@ -10,6 +10,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+### Changed
+- Name the TOML settings file next to the JSON backup in the Command Line Tool caption in Settings.
+
 ## [6.13] - 2026-12-22
 
 ### Added

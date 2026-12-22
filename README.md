@@ -136,8 +136,9 @@ Settings and `rapto config status` say what to fix. Remove a line to manage that
 setting only in Rapto. If you turn the file off or delete it, your settings stay.
 
 Custom layouts, layout shortcuts, workspaces and the modes of your desktops are not
-in the file. Move them to another Mac with `rapto config export`. Import them there
-before using a file that names a custom layout.
+in the file. `rapto config export` saves all of them to a JSON file. On another Mac,
+import it with `rapto config import` before using a settings file that names a custom
+layout. The modes and layouts of your desktops do not carry over, so choose them there.
 
 Single settings work with or without the file:
 
