@@ -72,6 +72,8 @@ struct GuideSettingsView: View {
             fineTuneChecklistSection
 
             essentialGesturesSection
+
+            settingsFileSection
         }
         .task(id: appState.dismissedAppSuggestions) {
             isScanningApps = true
@@ -543,6 +545,25 @@ struct GuideSettingsView: View {
                         SettingsNavigation.shared.selectedTab = card.targetTab
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Settings File
+
+    private var settingsFileSection: some View {
+        SettingsSection("Optional: Settings in a TOML File", icon: "doc.text") {
+            SettingsRow("Configuration File", subtitle: "Edit your settings in any text editor. Rapto applies your changes when you save.") {
+                Button {
+                    SettingsNavigation.shared.selectedTab = .general
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Set Up in General")
+                        Image(systemName: "arrow.right")
+                    }
+                    .font(.caption.weight(.medium))
+                }
+                .buttonStyle(NeuButtonStyle(compact: true))
             }
         }
     }
