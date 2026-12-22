@@ -80,6 +80,13 @@ enum ReleaseNotes {
         return notes
     }
 
+    /// Shows `commands` as code and **bold** text as bold, like GitHub and the update window.
+    /// Block syntax and spacing stay as written.
+    static func styled(_ item: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: item, options: options)) ?? AttributedString(item)
+    }
+
     private static let shownVersionKey = "whatsNewShownVersion"
 
     /// Opens What's New once after Rapto was updated. Fresh installs get onboarding instead.

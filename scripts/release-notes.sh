@@ -62,3 +62,49 @@ prepare_release_notes() {
   fi
   RELEASE_NOTES="$(/usr/bin/python3 "$notes_planner" "$mode" "$file" "$1" "$MANUAL_NOTES")" || return 1
 }
+
+# Sparkle's update window shows the notes as HTML.
+convert_markdown_to_html() {
+  local markdown="$1"
+  local html=""
+  local in_list=false
+  
+  while IFS= read -r line; do
+    # Skip empty lines
+    [ -z "$line" ] && continue
+    
+    # Escape HTML first, so `rapto space <number>` keeps its placeholder. Then convert
+    # **bold** to <strong>bold</strong> and `command` to <code>command</code>
+    line="$(echo "$line" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+      -e 's/\*\*\([^*]*\)\*\*/<strong>\1<\/strong>/g' -e 's/`\([^`]*\)`/<code>\1<\/code>/g')"
+    
+    # Convert ### Heading to <h2>Heading</h2>
+    if [[ "$line" =~ ^###[[:space:]](.+)$ ]]; then
+      local heading="${BASH_REMATCH[1]}"
+      # Close list if open
+      if [ "$in_list" = true ]; then
+        html+="        </ul>"$'\n'
+        in_list=false
+      fi
+      html+="        <h2>$heading</h2>"$'\n'
+    # Convert - List item to <li>List item</li>
+    elif [[ "$line" =~ ^-[[:space:]](.+)$ ]]; then
+      local item="${BASH_REMATCH[1]}"
+      # Convert **bold** in item text (already done above, but ensure)
+      item="$(echo "$item" | sed 's/\*\*\([^*]*\)\*\*/<strong>\1<\/strong>/g')"
+      # Open list if not open
+      if [ "$in_list" = false ]; then
+        html+="        <ul>"$'\n'
+        in_list=true
+      fi
+      html+="          <li>$item</li>"$'\n'
+    fi
+  done <<< "$markdown"
+  
+  # Close list if still open
+  if [ "$in_list" = true ]; then
+    html+="        </ul>"$'\n'
+  fi
+  
+  echo "$html"
+}

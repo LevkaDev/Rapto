@@ -13,6 +13,9 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ### Changed
 - Name the TOML settings file next to the JSON backup in the Command Line Tool caption in Settings.
 
+### Fixed
+- Show inline code and bold text in What's New, and inline code in the update window, instead of the Markdown marks. Escape HTML in the update window notes so that placeholders such as `<number>` stay visible.
+
 ## [6.13] - 2026-12-22
 
 ### Added
