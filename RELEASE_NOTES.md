@@ -19,6 +19,7 @@
 ### Fixes: Manual and groups
 - Slots you resized keep their proportions when you change gaps or restore settings.
 - The group indicator now highlights the right window when you switch between windows of the same app.
+- Move and swap shortcuts are now more reliable in groups with several windows of the same app.
 
 ### Fixes: Layouts and overlay
 - When you switch focus, move a window, or swap windows, Rapto now prefers the window or space directly in the direction you chose.

@@ -586,6 +586,58 @@ struct GroupCyclingAndCLIResultsTests {
         #expect(raised == moved.windowID)
     }
 
+    @Test("Move and swap take the active window of a group, not the first one of the same app",
+          arguments: [TilingMode.manualAssignment, .autoTiling])
+    func moveAndSwapTakeTheActiveGroupMember(mode: TilingMode) {
+        let app = AppState(startServices: false)
+        let ctx = activeScreenFrame(for: app)
+        let (left, right) = ctx.cgVisibleFrame.divided(atDistance: ctx.cgVisibleFrame.width / 2, from: .minXEdge)
+        let first = makeWindow(id: 641, pid: 991, frame: left)
+        let active = makeWindow(id: 642, pid: 991, frame: left)
+        let other = makeWindow(id: 643, pid: 992, frame: right)
+        let slots = [
+            Slot(id: UUID(), index: 0, frame: left, windows: [first, active]),
+            Slot(id: UUID(), index: 1, frame: right, windows: [other])
+        ]
+        app.setConfiguration(ScreenConfiguration(mode: mode), forSpaceID: ctx.spaceID, screenID: ctx.screenID)
+        func reset() {
+            app.layoutManager.setLayoutWithSlots(template: PredefinedTemplates.halvesVertical, slots: slots,
+                                                 forScreenID: ctx.screenID, spaceID: ctx.spaceID)
+        }
+        func groups() -> [[CGWindowID]] {
+            app.layoutManager.state(forScreenID: ctx.screenID).slots.map { $0.windows.map(\.windowID) }
+        }
+        app.frontmostAppPIDProvider = { active.ownerPID }
+        app.focusedWindowPositionProvider = { _ in left.origin }
+        var focusedID: CGWindowID? = active.windowID
+        app.spaceBarController.focusedWindowIDProvider = { _ in focusedID }
+        app.actionPositionWindowHandler = { _, _, _ in true }
+        var framed: Set<CGWindowID> = []
+        app.actionSetWindowFramesHandler = { targets in
+            framed = Set(targets.map(\.window.windowID))
+            return Dictionary(uniqueKeysWithValues: targets.map { ($0.window.windowID, true) })
+        }
+
+        reset()
+        #expect(RaptoCommandExecutor.execute(.move(.right), appState: app).ok)
+        #expect(groups() == [[641], [642, 643]])
+
+        for swap in [RaptoCommand.swap(.right), .swapSlot(slot: 2, otherSlot: nil, app: nil, windowID: nil)] {
+            reset()
+            framed = []
+            #expect(RaptoCommandExecutor.execute(swap, appState: app).ok)
+            #expect(framed == [642, 643])
+            #expect(groups()[0].contains(641) && groups()[0].contains(643))
+            #expect(groups()[1] == [642])
+        }
+
+        // An app that doesn't report its active window keeps the previous choice.
+        focusedID = nil
+        reset()
+        #expect(RaptoCommandExecutor.execute(.move(.right), appState: app).ok)
+        #expect(groups() == [[642], [641, 643]])
+    }
+
     @Test("Focus follows the exposed window after a move without changing the order for cycling",
           arguments: [TilingMode.manualAssignment, .autoTiling])
     func focusExposedGroupMember(mode: TilingMode) {

@@ -828,7 +828,7 @@ enum RaptoCommandExecutor {
             guard screenState.isActive,
                   screenState.belongsTo(spaceID: currentSpaceID),
                   let sourceIndex = screenState.findSlotIndex(forPID: focusedPID, windowOrigin: focusedPos),
-                  let window = screenState.slots[sourceIndex].windows.first(where: { $0.ownerPID == focusedPID }) else {
+                  let window = appState.focusedMember(of: screenState.slots[sourceIndex].windows, pid: focusedPID) else {
                 return .failure("The active window is not in a layout slot.")
             }
             sourceMatch = (screen, screenID, sourceIndex, window)
