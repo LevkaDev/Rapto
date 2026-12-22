@@ -15,6 +15,9 @@
 - When you switch focus, move a window, or swap windows, Rapto now prefers the window or space directly in the direction you chose.
 - When you switch focus to a group, Rapto now selects the window you see on top, even after you move a window into or out of the group.
 
+### Fixes: Desktops and workspaces
+- With the Neumorphic style, the current desktop in the Desktops Bar now has an outline, so it is easy to spot.
+
 ---
 
 ## Version 6.12

@@ -39,6 +39,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Share directional slot selection across focus, move and swap. Prefer aligned slots over diagonal candidates and ignore center offsets of one point or less.
 - Make the window moved by direction primary in its destination group before saving the layout, matching moves by slot number.
 - Use the frontmost visible member for directional and numbered slot focus without changing the group's cycling order.
+- Outline the current desktop in the Glass Desktops Bar with the Neumorphic theme, as in every other bar style.
 
 ## [6.12] - 2026-12-16
 

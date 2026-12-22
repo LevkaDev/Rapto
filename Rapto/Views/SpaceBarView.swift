@@ -219,13 +219,13 @@ struct SpaceBarView: View {
             let segmentShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
             if look == .glass && themeManager.current.isNeumorphic && space.isCurrent {
                 NeuSurface(shape: segmentShape, level: .inset(.small))
-            } else {
-                segmentShape
-                    .strokeBorder(
-                        space.isCurrent ? currentDesktopColor : Color.clear,
-                        lineWidth: 1.5
-                    )
             }
+            // The carved surface alone almost disappears on a dark bar
+            segmentShape
+                .strokeBorder(
+                    space.isCurrent ? currentDesktopColor : Color.clear,
+                    lineWidth: 1.5
+                )
         }
         .background {
             if isDropTarget(space) {
