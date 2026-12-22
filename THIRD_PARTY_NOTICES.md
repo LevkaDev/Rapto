@@ -46,7 +46,7 @@ of the components it includes are at
 
 <https://github.com/mattt/swift-toml>
 
-The Debug command line tool uses Swift TOML, including toml++ and its UTF-8 decoder.
+The command line tool uses Swift TOML, including toml++ and its UTF-8 decoder.
 
 <https://github.com/marzer/tomlplusplus>
 

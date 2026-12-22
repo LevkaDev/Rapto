@@ -3,7 +3,6 @@
 //  Rapto
 //
 
-#if DEBUG
 import AppKit
 
 extension ProfilePatch {
@@ -397,4 +396,3 @@ private struct ProfileValues: Equatable {
         }
     }
 }
-#endif

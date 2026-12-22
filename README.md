@@ -116,20 +116,56 @@ one object on stderr with `code` and `message`. The exit code is 0 for success,
 `outcomeUnknown`, read a fresh snapshot before deciding what to do. Never
 retry automatically or drop the guards to talk to an older app.
 
-### Export, check and apply a TOML profile in Rapto Debug
+### Keep your settings in a TOML file
 
-These commands are available in Debug builds only. Use the command line
-tool in the matching build's `Contents/Helpers` folder. If you have set
-`RAPTO_SOCKET`, unset it in this shell first. It overrides `RAPTO_DEBUG`.
-Start Rapto Debug to export, preview or apply a profile. While paused you
-can export and preview.
+Settings, a TOML file and the command line change the same settings, so use
+whichever you like. The file is optional. Create it in Settings → General →
+Settings File, or in Terminal:
+
+```bash
+rapto config init
+```
+
+Rapto writes your current settings to `~/.config/rapto/config.toml`. Save an edit
+and Rapto applies it. Change something in Settings and Rapto updates that line,
+leaving your comments and formatting as they are. If both change, the last save
+wins. The file can be a link into your dotfiles folder.
+
+A file with a mistake is not applied at all: your settings stay as they were, and
+Settings and `rapto config status` say what to fix. Remove a line to manage that
+setting only in Rapto. If you turn the file off or delete it, your settings stay.
+
+Custom layouts, layout shortcuts, workspaces and the modes of your desktops are not
+in the file. Move them to another Mac with `rapto config export`. Import them there
+before using a file that names a custom layout.
+
+Single settings work with or without the file:
+
+```bash
+rapto config list
+rapto config get appearance.windowGap
+rapto config set appearance.windowGap 8
+rapto config set apps.ignored com.example.one com.example.two
+rapto config reset appearance.windowGap
+```
+
+### Share selected settings with a TOML profile
+
+Use the command line tool from the same version of Rapto. Start Rapto to
+export, preview or apply a profile. While paused you can export and preview.
+If you have set `RAPTO_SOCKET`, unset it before following these examples.
+Profile commands never fall back to another running copy.
 
 ```sh
-RAPTO_DEBUG=1 ./rapto config dump
-RAPTO_DEBUG=1 ./rapto config dump "$HOME/Rapto profile.toml"
-./rapto config validate "$HOME/Rapto profile.toml"
-RAPTO_DEBUG=1 ./rapto config apply "$HOME/Rapto profile.toml" --dry-run
+rapto config dump
+rapto config dump "$HOME/Rapto profile.toml"
+rapto config validate "$HOME/Rapto profile.toml"
+rapto config apply "$HOME/Rapto profile.toml" --dry-run
 ```
+
+A profile is optional. Rapto keeps your settings in the app. It reads a
+profile only when you ask it to. After editing a file, run `config apply`
+again. To share changes made in Settings, export a new file.
 
 The profile includes the default mode for new desktops, gaps, highlight
 settings, the global Auto Tiling limit, built-in layout choices and the
@@ -170,8 +206,8 @@ To try the gap above, preview the file first. The second command can move
 or resize windows.
 
 ```sh
-RAPTO_DEBUG=1 ./rapto config apply gaps.toml --dry-run
-RAPTO_DEBUG=1 ./rapto config apply gaps.toml
+rapto config apply gaps.toml --dry-run
+rapto config apply gaps.toml
 ```
 
 Rapto reads the file again and changes only the settings you included.
@@ -196,8 +232,8 @@ focus_right = "ctrl-alt-left"
 ```
 
 ```sh
-RAPTO_DEBUG=1 ./rapto config apply focus.toml --dry-run
-RAPTO_DEBUG=1 ./rapto config apply focus.toml
+rapto config apply focus.toml --dry-run
+rapto config apply focus.toml
 ```
 
 Rapto checks the final assignments together, including shortcuts for other
@@ -222,12 +258,12 @@ shortcut is unavailable, leave out the `[shortcuts]` section.
 
 Before making changes, Rapto saves and checks a full JSON backup, then
 prints its path with the result. It keeps the five most recent profile
-backups in `Rapto Debug/Settings Backups/Profiles` under Application Support.
+backups in `Rapto/Settings Backups/Profiles` under Application Support.
 Keep them private. They may include app lists and other personal settings.
 If a write fails, Rapto tries to restore the previous values and keeps
 the backup. The values shown in Settings may differ from what was saved.
 If Rapto cannot confirm recovery, it shows a warning at the top of every
-Settings tab. Until you restart Rapto Debug, you can't edit the affected
+Settings tab. Until you restart Rapto, you can't edit the affected
 settings, preview or apply profiles, or import or export settings.
 If the disk is full, free up space first. After restarting, check your
 settings and shortcuts before deciding whether to restore the backup.
@@ -238,10 +274,10 @@ and apply it again. Keep both lines in the same file.
 For other changes, use Settings or apply a profile with the old values.
 For a full restore, substitute the printed path in the command below.
 **Import replaces other settings too, including newer changes, and
-restarts Rapto Debug.** Window positions may differ after restoring.
+restarts Rapto.** Window positions may differ after restoring.
 
 ```sh
-env -u RAPTO_SOCKET RAPTO_DEBUG=1 ./rapto config import "/path/to/your backup.json"
+env -u RAPTO_SOCKET rapto config import "/path/to/your backup.json"
 ```
 
 Warnings and errors go to standard error. The exit code is 0 for success,

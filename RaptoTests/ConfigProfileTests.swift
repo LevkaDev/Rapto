@@ -29,7 +29,7 @@ struct ConfigProfileTests {
         return (out, error)
     }
 
-    @Test("Both Debug help screens show the same shortcut and recovery guidance")
+    @Test("Both help screens show the same shortcut and recovery guidance")
     func shortcutHelp() throws {
         let process = Process()
         process.executableURL = tool
@@ -173,7 +173,7 @@ struct ConfigProfileTests {
         #expect(preview.error.contains(rejected.error))
     }
 
-    @Test("Apply sends just typed settings to the selected Debug instance and checks the reply")
+    @Test("Apply sends just typed settings to the selected instance and checks the reply")
     func write() throws {
         let files = FileManager.default
         let dir = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

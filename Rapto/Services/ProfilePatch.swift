@@ -3,7 +3,6 @@
 //  Rapto and rapto
 //
 
-#if DEBUG
 import Foundation
 
 /// A partial profile. Missing fields are never filled from defaults. Validate
@@ -107,7 +106,7 @@ nonisolated struct ProfilePatch: Equatable, Sendable {
         let prefix = writing ? Self.writePrefix : Self.prefix
         guard arguments.count == prefix.count + 1, arguments.starts(with: prefix),
               let payload = arguments.last, payload.utf8.count < RaptoControlRequest.maxRequestBytes else {
-            throw Invalid("Use the matching Rapto Debug command line tool for this profile.")
+            throw Invalid("Use the matching \(ProfileAppName.current) command line tool for this profile.")
         }
         let fields = try JSONDecoder().decode([String: Value].self, from: Data(payload.utf8))
         try self.init(fields)
@@ -118,4 +117,3 @@ nonisolated struct ProfilePatch: Equatable, Sendable {
         }
     }
 }
-#endif

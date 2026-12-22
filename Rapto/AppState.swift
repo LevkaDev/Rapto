@@ -1207,7 +1207,6 @@ class AppState: ObservableObject {
 
     @Published var settingsImportState: SettingsImportState = .idle
 
-#if DEBUG
     // A failed profile write can leave this process reading stale preferences.
     // Keep file operations off until a fresh launch reloads the stored values.
     @Published var profileRecoveryRequired = false
@@ -1218,9 +1217,6 @@ class AppState: ObservableObject {
     // during the synchronous write and verification, never across an await.
     var profileApplyInProgress = false
     var isApplyingProfile = false
-#else
-    private var isApplyingProfile: Bool { false }
-#endif
 
     /// Optional test override for hotkey preset resolution using harmless unused keys.
     var hotkeyPresetOverride: HotkeyPreset?
@@ -1264,6 +1260,9 @@ class AppState: ObservableObject {
     /// Local Unix socket server used by the bundled `rapto` CLI.
     var controlServer: RaptoControlServer?
     lazy var snapshotSession = RaptoSnapshotSession()
+
+    /// The optional `config.toml` that mirrors the settings.
+    lazy var configFile = ConfigFile(app: self)
 
     // MARK: - Initialization
     
@@ -1632,6 +1631,7 @@ class AppState: ObservableObject {
         ReleaseNotes.showIfUpdated(appState: self)
         _ = oneTimeHints
         hasFinishedLaunchSetup = true
+        configFile.start()
     }
 
     private func startControlServer() {

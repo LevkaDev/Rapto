@@ -37,9 +37,7 @@ extension AppState {
     }
 
     var profileRecoveryNotice: String? {
-#if DEBUG
         if profileRecoveryRequired { return ProfilePatch.recoveryMessage }
-#endif
         return nil
     }
 
@@ -49,9 +47,7 @@ extension AppState {
 
     func retryShortcut(_ action: HotkeyAction, key: HotkeyBinding) {
         guard canEditShortcuts, !isPaused, !isRecordingShortcut, !hotkeyManager.isSuspended else { return }
-#if DEBUG
         guard !profileApplyInProgress, !profileRecoveryRequired else { return }
-#endif
         let saved = shortcutStorage.loadState(repair: false)
         guard saved.type == activeHotkeyPreset, saved.bindings[action] == key else { return }
         hotkeyManager.directional.retry(action, key: key, register: hotkeyManager.registerDirection)

@@ -3,7 +3,6 @@
 //  Rapto
 //
 
-#if DEBUG
 import Foundation
 
 extension ProfilePatch {
@@ -163,4 +162,3 @@ extension ProfilePatch {
                                     stderr: warnings.map { $0 + "\n" }.joined())
     }
 }
-#endif

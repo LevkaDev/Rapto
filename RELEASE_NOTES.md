@@ -3,11 +3,13 @@
 ## Version 6.13
 
 ### New
-- You can now check how windows are arranged across your displays with a single command in Terminal.
-- You can now choose a display and desktop for mode and layout changes in Terminal. If you switch desktops first, Rapto skips the change.
+- Keep your settings in a TOML file. Create it in Settings → General → Settings File, edit it in any editor, and Rapto applies your changes when you save. Changes you make in Settings appear in the file too.
 
-### Improvements
--
+### Command line (CLI)
+- Read or change any single setting in Terminal, for example `rapto config set appearance.windowGap 8`.
+- Share your Rapto settings as a TOML file. Preview changes and apply just the settings you want, including keyboard shortcuts.
+- See how windows are arranged on each display with a single command in Terminal.
+- Choose the display and desktop for a mode or layout change. If you switch desktops before the command runs, Rapto skips the change.
 
 ### Fixes: Layouts and overlay
 - When you switch focus, move a window, or swap windows, Rapto now prefers the window or space directly in the direction you chose.

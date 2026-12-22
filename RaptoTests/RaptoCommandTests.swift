@@ -6,6 +6,44 @@ import Darwin
 @Suite("CLI & URL Scheme")
 struct RaptoCommandTests {
 
+    @Test("Profile requests stay with the matching build even when the tool is copied")
+    func profileRouting() {
+        typealias Target = RaptoControlClient.SocketTarget
+        let automatic = Target.auto(primary: "/release", fallback: "/debug")
+        let debug = Target.explicitDebug("/debug")
+        let release = Target.explicitRelease("/release")
+        let custom = Target.explicitSocket("/fixture")
+        #expect(automatic.profileTarget(debugBuild: false) == release)
+        #expect(automatic.profileTarget(debugBuild: true) == debug)
+        #expect(release.profileTarget(debugBuild: false) == release)
+        #expect(release.profileTarget(debugBuild: true) == nil)
+        #expect(debug.profileTarget(debugBuild: true) == debug)
+        #expect(debug.profileTarget(debugBuild: false) == nil)
+        for build in [false, true] {
+            #expect(custom.profileTarget(debugBuild: build) == custom)
+            #expect(automatic.profileTarget(debugBuild: build)?.candidatePaths.count == 1)
+        }
+        #expect(automatic.candidatePaths == ["/release", "/debug"])
+    }
+
+    @Test("Profile commands are listed in both builds and blocked in URLs")
+    func profileAvailability() throws {
+        let help = RaptoCommandParser.helpText
+        #expect(!help.contains("Debug only"))
+        for verb in ["dump", "validate", "apply"] {
+            #expect(help.contains("config " + verb))
+            let url = try #require(URL(string: "rapto://config/" + verb))
+            #expect(throws: RaptoCommandError.self) { try RaptoCommandParser.parse(url: url).get() }
+        }
+        #expect(help.contains("config apply <path> --dry-run"))
+        let patch = try ProfilePatch(["appearance.windowGap": .integer(12)])
+        let preview = try patch.arguments()
+        let write = try patch.arguments(writing: true)
+        #expect(RaptoCommandParser.parse(cliArguments: SettingsProfile.request) == .success(.configDump))
+        #expect(RaptoCommandParser.parse(cliArguments: preview) == .success(.configPreview(patch)))
+        #expect(RaptoCommandParser.parse(cliArguments: write) == .success(.configApply(patch)))
+    }
+
     @Test("Parses inspect, control, and dotfiles CLI commands and rejects invalid input")
     func cliParsing() {
         #expect(RaptoCommandParser.parse(cliArguments: []) == .success(.help))

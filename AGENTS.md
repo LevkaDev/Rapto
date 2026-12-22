@@ -27,11 +27,14 @@ launch). Do not "finish" the rename there.
   Graphics), run the modes (Manual, Auto Tiling, Drag to Snap), hotkeys, desktops (Spaces),
   AppleScript, `rapto://` URLs, and the local control socket (`RaptoControlServer`). `CLI/`
   holds the standalone `rapto` command-line tool target, embedded into
-  `Rapto.app/Contents/Helpers/rapto`. Keep swift-toml in RaptoCLI only. The Debug
-  client parses profiles locally and sends only typed settings for preview or
-  application. Only Debug can apply TOML. Verify a full safety copy before
-  changing preferences. Check the final shortcut assignments and reserve new
+  `Rapto.app/Contents/Helpers/rapto`. Keep swift-toml in RaptoCLI only: the
+  client parses profiles locally and sends only typed settings, and the app runs the
+  bundled tool (`TOMLHelper`) to parse the settings file. Verify a full safety copy before
+  applying a profile or a file. Check the final shortcut assignments and reserve new
   keys before releasing old ones or writing any profile settings.
+  `ConfigSettings` is the one table of settings for `config.toml` and `rapto config
+  get/set`: add every new user setting to it. `ConfigFile` keeps the file and the app the
+  same; the stored preferences stay the source of truth.
   `Models/` hold layouts, zones, windows, hotkeys and
   Settings search/mode models. `Views/` hold the overlay, Settings (`SettingsView.swift` and
   `Views/Settings/`), the Desktops Bar and onboarding (`Views/Onboarding/`).

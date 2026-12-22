@@ -3,7 +3,6 @@
 //  Rapto
 //
 
-#if DEBUG
 import Carbon
 import Foundation
 
@@ -90,4 +89,3 @@ extension SettingsProfile {
         )
     }
 }
-#endif

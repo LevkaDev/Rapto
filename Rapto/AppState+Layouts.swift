@@ -812,11 +812,7 @@ extension AppState {
     // MARK: - Profile recovery
 
     func isLockedForRecovery(_ setting: PartialKeyPath<AppState>) -> Bool {
-#if DEBUG
         profileRecoveryRequired && unconfirmedProfileSettings.contains(setting)
-#else
-        false
-#endif
     }
 
     // A menu or binding can outlive the enabled state it was created with.
@@ -875,7 +871,6 @@ extension AppState {
         reapplyLayoutWithNewGaps(previousGaps: previousGaps)
     }
 
-#if DEBUG
     /// Settings reapplies immediately. A profile waits until all its values have been verified.
     @discardableResult
     func updateGapValues(windowGap: CGFloat? = nil, screenEdgeGap: CGFloat? = nil) -> ScreenManager.GapSettings {
@@ -915,7 +910,6 @@ extension AppState {
             }
         }
     }
-#endif
 
     func applyDeferredGapChangesIfNeeded() {
         guard !isPaused, let previousGaps = pendingGapsBeforePause else { return }

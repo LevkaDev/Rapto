@@ -3,7 +3,6 @@
 //  rapto
 //
 
-#if DEBUG
 import Darwin
 import Foundation
 
@@ -14,11 +13,8 @@ enum ConfigDump {
               path?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true else {
             return .failure("Usage: rapto config dump [path]", exitCode: 2)
         }
-        // Never fall back to the installed app when Debug is unavailable.
-        switch target {
-        case .explicitDebug, .explicitSocket: break
-        case .auto, .explicitRelease:
-            return .failure("Use RAPTO_DEBUG=1 with Rapto Debug for config dump.")
+        guard let target = target.profileTarget() else {
+            return .failure("Use RAPTO_DEBUG=\(ProfileAppName.isDebugBuild ? 1 : 0) with \(ProfileAppName.current) for config dump.")
         }
         let response = RaptoControlClient.send(arguments: SettingsProfile.request, to: target)
         if !response.ok, response.exitCode == 1,
@@ -29,7 +25,7 @@ enum ConfigDump {
         guard response.ok, response.exitCode == 0, response.stderr.isEmpty,
               let profile = try? JSONDecoder().decode(SettingsProfile.self, from: Data(response.stdout.utf8)),
               let output = profile.render() else {
-            return .failure("Could not read the settings profile. Check that the matching Rapto Debug is running.")
+            return .failure("Could not read the settings profile. Check that the matching \(ProfileAppName.current) is running.")
         }
         let warnings = output.skipped.isEmpty ? "" :
             "Skipped unavailable or unsupported settings: \(output.skipped.joined(separator: ", ")).\n"
@@ -76,4 +72,3 @@ enum ConfigDump {
         }
     }
 }
-#endif
