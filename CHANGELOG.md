@@ -13,7 +13,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 ### Added
 - Add an optional `~/.config/rapto/config.toml` that mirrors 113 settings in both directions. The stored preferences stay the source of truth, an invalid file is rejected as a whole, and edits by the app keep comments and formatting.
 - Add `rapto config init`, `status`, `list`, `get`, `set` and `reset` for the settings file and for single settings, with or without a file.
-- Keep TOML export, preview and apply on the matching Rapto or Rapto Debug socket, with no automatic fallback between apps.
+- Keep TOML export, preview and apply on the matching app's socket, with no automatic fallback to another running copy.
 - Add `rapto config apply <path>` for full or partial TOML profiles, including 12 directional shortcuts, with verified JSON backups, conflict checks and best-effort rollback on failure.
 - Add `rapto config validate <path>` and `rapto config apply <path> --dry-run` for local TOML validation and read-only previews with local overrides and shortcut conflict checks.
 - Add `rapto config dump [path]` for deterministic, read-only TOML export of portable settings and directional shortcuts.

@@ -153,8 +153,8 @@ rapto config reset appearance.windowGap
 
 Use the command line tool from the same version of Rapto. Start Rapto to
 export, preview or apply a profile. While paused you can export and preview.
-If you have set `RAPTO_SOCKET` or `RAPTO_DEBUG`, unset them before following
-these examples. Profile commands never fall back to another running copy.
+If you have set `RAPTO_SOCKET`, unset it before following these examples.
+Profile commands never fall back to another running copy.
 
 ```sh
 rapto config dump
@@ -277,7 +277,7 @@ For a full restore, substitute the printed path in the command below.
 restarts Rapto.** Window positions may differ after restoring.
 
 ```sh
-env -u RAPTO_SOCKET RAPTO_DEBUG=0 rapto config import "/path/to/your backup.json"
+env -u RAPTO_SOCKET rapto config import "/path/to/your backup.json"
 ```
 
 Warnings and errors go to standard error. The exit code is 0 for success,
