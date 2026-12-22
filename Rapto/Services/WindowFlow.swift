@@ -415,8 +415,8 @@ final class WindowFlowController {
     var onDidFocusWindow: (() -> Void)?
     var toggleBinding: (() -> HotkeyBinding?)?
 
-    private static let themeDefaultsKey = "windowFlowTheme"
-    private static let iconOverlayScrimDefaultsKey = "windowFlowIconOverlayScrim"
+    static let themeDefaultsKey = "windowFlowTheme"
+    static let iconOverlayScrimDefaultsKey = "windowFlowIconOverlayScrim"
     private static let maxCachedThumbnails = 32
 
     private let spaceBar: SpaceBarController
@@ -445,6 +445,15 @@ final class WindowFlowController {
     private var theme: WindowFlowTheme {
         didSet { UserDefaults.standard.set(theme.rawValue, forKey: Self.themeDefaultsKey) }
     }
+    /// Takes over a look that was saved by the settings file or the command line. Used the
+    /// next time Window Flow opens or `B` is pressed.
+    func loadSavedLook() {
+        let saved = UserDefaults.standard
+        let scrim = saved.bool(forKey: Self.iconOverlayScrimDefaultsKey)
+        theme = saved.string(forKey: Self.themeDefaultsKey).flatMap(WindowFlowTheme.init(rawValue:)) ?? .azure
+        iconModeUseOverlayScrim = scrim
+    }
+
     private var art: WindowFlowArt?
     /// Points the sliding backdrop layers reach beyond the screen on every side.
     static let decorMargin: CGFloat = 56
