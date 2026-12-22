@@ -226,6 +226,18 @@ extension AppState {
         }
     }
 
+    /// The group member that has the keyboard. A slot can hold several windows of one app at the
+    /// same position, so only the window ID tells them apart. The first one is used if the app
+    /// doesn't report it.
+    func focusedMember(of windows: [WindowInfo], pid: pid_t) -> WindowInfo? {
+        let members = windows.filter { $0.ownerPID == pid }
+        guard members.count > 1,
+              startsServices || spaceBarController.focusedWindowIDProvider != nil,
+              let focusedID = spaceBarController.keyboardFocusID(for: pid)
+        else { return members.first }
+        return members.first { $0.windowID == focusedID } ?? members.first
+    }
+
     @discardableResult
     func cycleActiveWindowGroup(direction: CycleDirection) -> RaptoActionResult {
         guard !isPaused else {
@@ -435,7 +447,7 @@ extension AppState {
         // The nearest slot, so that two windows of one app side by side are told apart
         let sourceSlotIndex = screenState.findSlotIndex(forPID: focusedPID, windowOrigin: focusedPos)
         let focusedWindow = sourceSlotIndex.flatMap { index in
-            screenState.slots[index].windows.first { $0.ownerPID == focusedPID }
+            focusedMember(of: screenState.slots[index].windows, pid: focusedPID)
         }
         
         guard let sourceSlotIndex = sourceSlotIndex, focusedWindow != nil else {
@@ -581,7 +593,7 @@ extension AppState {
         // The nearest slot, so that two windows of one app side by side are told apart
         let sourceSlotIndex = screenState.findSlotIndex(forPID: focusedPID, windowOrigin: focusedPos)
         let focusedWindow = sourceSlotIndex.flatMap { index in
-            screenState.slots[index].windows.first { $0.ownerPID == focusedPID }
+            focusedMember(of: screenState.slots[index].windows, pid: focusedPID)
         }
         
         guard let sourceSlotIndex = sourceSlotIndex, let focusedWindow = focusedWindow else {
