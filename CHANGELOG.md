@@ -15,6 +15,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ### Fixed
 - Show inline code and bold text in What's New, and inline code in the update window, instead of the Markdown marks. Escape HTML in the update window notes so that placeholders such as `<number>` stay visible.
+- Keep the settings of every test in the temporary folder, so test runs leave no empty files in `~/Library/Preferences`.
 
 ## [6.13] - 2026-12-22
 

@@ -5,18 +5,13 @@ import Testing
 @Suite("macOS Spaces Settings Warnings")
 struct MacOSSpacesSettingsTests {
 
-    private func makeIsolatedDefaults() -> (UserDefaults, String) {
-        let suiteName = "app.rapto.tests.spaces-settings.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        return (defaults, suiteName)
-    }
-
     // MARK: - Auto-Rearrange Spaces
 
     @Test("Detects silent desktop reorder only when mru-spaces is enabled and set of desktops is unchanged")
     func detectsSilentReorderOnlyWhenEligible() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.spaces-settings.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let detector = MacOSAutoRearrangeSpacesDetector(defaults: defaults)
         let t0 = Date(timeIntervalSince1970: 1_000)
@@ -76,8 +71,9 @@ struct MacOSSpacesSettingsTests {
 
     @Test("Suppresses manual reordering during and right after Mission Control or screen changes")
     func suppressesMissionControlAndDisplayReconfigurations() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.spaces-settings.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let detector = MacOSAutoRearrangeSpacesDetector(defaults: defaults, suppressionGraceSeconds: 3.0)
         let t0 = Date(timeIntervalSince1970: 2_000)
@@ -129,8 +125,9 @@ struct MacOSSpacesSettingsTests {
 
     @Test("Auto-rearrange popup honors cooldown, max display cap, reset, and permanent dismissal")
     func autoRearrangePopupThrottlingAndDismissal() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.spaces-settings.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let detector = MacOSAutoRearrangeSpacesDetector(
             defaults: defaults,
@@ -164,8 +161,9 @@ struct MacOSSpacesSettingsTests {
     @Test("Separate Spaces conflict fires strictly on 2+ displays when disabled")
     @MainActor
     func separateSpacesConflictRequiresMultipleDisplaysAndDisabledSetting() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.spaces-settings.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         #expect(!MacOSSeparateSpaces.hasConflict(displayCount: 1, screensHaveSeparateSpaces: false))
         #expect(!MacOSSeparateSpaces.hasConflict(displayCount: 1, screensHaveSeparateSpaces: true))
@@ -194,8 +192,9 @@ struct MacOSSpacesSettingsTests {
 
     @Test("Separate Spaces popup policy limits to once per session, honors cap, and respects dismissal")
     func separateSpacesPopupPolicy() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.spaces-settings.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let session1 = MacOSSeparateSpacesNoticePolicy(defaults: defaults, maxPopupDisplays: 2)
         #expect(!session1.canPresentPopup(displayCount: 1, screensHaveSeparateSpaces: false, isUserSessionActive: true))
