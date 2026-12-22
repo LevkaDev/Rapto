@@ -2,7 +2,7 @@
 //  MissionControl.swift
 //  Rapto
 //
-//  Detects whether Mission Control is open.
+//  Detects whether Mission Control is open and whether macOS is showing the desktop.
 //
 
 import AppKit
@@ -57,6 +57,7 @@ final class MissionControlWatcher {
     private(set) var lastClosedAt: Date?
     private var sentinel: NSPanel?
     private var occlusionObserver: NSObjectProtocol?
+    private var desktopProbe: NSPanel?
 
     private init() {}
 
@@ -69,8 +70,23 @@ final class MissionControlWatcher {
     func start() {
         guard sentinel == nil else { return }
 
+        let panel = Self.makeInvisiblePanel(at: .zero)
+        sentinel = panel
+        let primary = NSScreen.screens.first?.frame ?? .zero
+        desktopProbe = Self.makeInvisiblePanel(at: CGPoint(x: primary.midX.rounded(), y: primary.midY.rounded()))
+
+        occlusionObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification,
+            object: panel,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sentinelOcclusionChanged() }
+        }
+    }
+
+    private static func makeInvisiblePanel(at origin: CGPoint) -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
+            contentRect: NSRect(origin: origin, size: CGSize(width: 1, height: 1)),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -83,15 +99,26 @@ final class MissionControlWatcher {
         panel.ignoresMouseEvents = true
         panel.isReleasedWhenClosed = false
         panel.orderFrontRegardless()
-        sentinel = panel
+        return panel
+    }
 
-        occlusionObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didChangeOcclusionStateNotification,
-            object: panel,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sentinelOcclusionChanged() }
-        }
+    // MARK: - Workaround: Show Desktop looks like windows moved by hand
+    // Cause: Clicking the wallpaper (or the Show Desktop shortcut) slides every window to the
+    //        screen edges. The window server reports the shifted positions, so with two displays
+    //        a window can seem to be on the other one. macOS posts no event for it.
+    // Context: An invisible window in the middle of the screen is shifted too, while AppKit
+    //          still reports where it belongs. A difference means the desktop is being shown.
+    /// Whether window positions are temporarily wrong because macOS is showing the desktop.
+    var isDesktopShown: Bool {
+        guard let desktopProbe, desktopProbe.windowNumber > 0,
+              let primaryHeight = NSScreen.screens.first?.frame.height,
+              let actual = WindowManager.liveFrame(of: CGWindowID(desktopProbe.windowNumber)) else { return false }
+        return Self.isShifted(actual, from: desktopProbe.frame, primaryHeight: primaryHeight)
+    }
+
+    /// Compares a window server frame (origin at the top left) with an AppKit one (bottom left).
+    nonisolated static func isShifted(_ actual: CGRect, from expected: CGRect, primaryHeight: CGFloat) -> Bool {
+        abs(actual.minX - expected.minX) > 4 || abs(actual.minY - (primaryHeight - expected.maxY)) > 4
     }
 
     private func sentinelOcclusionChanged() {

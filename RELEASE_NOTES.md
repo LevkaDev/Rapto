@@ -11,6 +11,9 @@
 - See how windows are arranged on each display with a single command in Terminal.
 - Choose the display and desktop for a mode or layout change. If you switch desktops before the command runs, Rapto skips the change.
 
+### Fixes: Multiple displays
+- Windows now stay on their display when you click the wallpaper to show the desktop.
+
 ### Fixes: Auto Tiling
 - When you raise the window limit, grouped windows now fill the new slots.
 - Windows stay on their sides after you leave full screen.

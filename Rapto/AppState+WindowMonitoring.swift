@@ -738,6 +738,10 @@ extension AppState {
             debugLog("AppState", " Integration check skipped: desktop changed under us")
             return
         }
+        guard !MissionControlWatcher.shared.isDesktopShown else {
+            debugLog("AppState", " Integration check skipped: macOS is showing the desktop")
+            return
+        }
         let currentWindows = currentWindowsOverride ?? windowManager.enumerateWindows()
         let screensInFocusMode = screensShowingFocusMode(among: currentWindows)
         

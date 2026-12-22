@@ -27,6 +27,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Require active drag movement and pointer coordinates within the Desktops Bar bounds before committing an icon drag, and clear active icon drags when the current desktop changes.
 - Preserve resized Manual dividers when restoring settings or changing window and screen edge gaps.
 - Preserve keyboard focus by window ID when Auto Tiling rearranges multiple windows of the same app.
+- Pause Auto Tiling checks, snap-back and Manual integration while macOS shows the desktop, so windows pushed aside are not taken for windows moved to another display.
 - Leave duplicate directional shortcuts inactive without rewriting saved or imported presets. Mark every conflicting action in Settings.
 - Show failed directional shortcut registrations in Settings, name the conflicting Rapto action or layout when known and retry only the affected shortcut.
 - Detect a directional shortcut that another process has registered exclusively at launch, on resume and on Try Again. Carbon accepts a shared registration for such a key and refuses only a second exclusive one, so probe with an exclusive registration first and release it before registering the shared one.

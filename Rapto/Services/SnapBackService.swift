@@ -55,6 +55,7 @@ class SnapBackService: ObservableObject {
     private let snapBackThreshold: CGFloat = 50
     
     /// When the last drag ended in a swap. Only that mouse up skips the snap-back
+    var isDesktopShown: () -> Bool = { MissionControlWatcher.shared.isDesktopShown }
     private var lastSwapDropAt: Date?
     
     // MARK: - Initialization
@@ -285,9 +286,15 @@ class SnapBackService: ObservableObject {
             return
         }
         
-        layoutManager.setMode(.snappingBack)
-
+        // The click that shows the desktop, or hides it again, is not a drag
+        let desktopWasShown = isDesktopShown()
         let currentWindows = windowManager.enumerateWindows()
+        guard !desktopWasShown, !isDesktopShown() else {
+            debugLog("SnapBackService", " Skipped: macOS is showing the desktop")
+            return
+        }
+
+        layoutManager.setMode(.snappingBack)
 
         let sizeChangeThreshold: CGFloat = 5
         let positionChangeThreshold: CGFloat = 10
