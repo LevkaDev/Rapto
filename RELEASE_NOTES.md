@@ -13,6 +13,7 @@
 
 ### Fixes: Multiple displays
 - Windows now stay on their display when you click the wallpaper to show the desktop.
+- When an app is open on two displays, its windows now stay where you open, drag or restore them.
 
 ### Fixes: Auto Tiling
 - When you raise the window limit, grouped windows now fill the new slots.
