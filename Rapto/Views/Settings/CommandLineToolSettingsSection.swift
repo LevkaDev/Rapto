@@ -63,7 +63,7 @@ struct CommandLineToolSettingsSection: View {
                     .padding(.vertical, 2)
             }
 
-            Text("Control Rapto from Terminal, scripts, dotfiles (rapto config export / import), or rapto:// links in Apple Shortcuts, Stream Deck, and BetterTouchTool. Updates automatically with Rapto.")
+            Text("Control Rapto from Terminal, scripts, or rapto:// links in Apple Shortcuts, Stream Deck, and BetterTouchTool. Keep your settings with your dotfiles as a TOML file (`rapto config init`) or a JSON backup (`rapto config export`). Updates automatically with Rapto.")
                 .font(.caption)
                 .foregroundStyle(.neuTextSecondary)
                 .padding(.vertical, 4)
