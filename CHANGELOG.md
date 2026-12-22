@@ -10,6 +10,8 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 
 ## [Unreleased]
 
+## [6.13] - 2026-12-22
+
 ### Added
 - Add an optional `~/.config/rapto/config.toml` that mirrors 113 settings in both directions. The stored preferences stay the source of truth, an invalid file is rejected as a whole, and edits by the app keep comments and formatting.
 - Add `rapto config init`, `status`, `list`, `get`, `set` and `reset` for the settings file and for single settings, with or without a file.
