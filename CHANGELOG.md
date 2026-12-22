@@ -24,6 +24,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Keep Window Flow unassigned when a shortcut edit frees its default key in an older Custom preset. Users can reassign it in Settings or reset the preset.
 
 ### Fixed
+- Require active drag movement and pointer coordinates within the Desktops Bar bounds before committing an icon drag, and clear active icon drags when the current desktop changes.
 - Preserve resized Manual dividers when restoring settings or changing window and screen edge gaps.
 - Preserve keyboard focus by window ID when Auto Tiling rearranges multiple windows of the same app.
 - Leave duplicate directional shortcuts inactive without rewriting saved or imported presets. Mark every conflicting action in Settings.

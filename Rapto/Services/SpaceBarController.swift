@@ -2138,7 +2138,7 @@ final class SpaceBarController: ObservableObject {
 
     // MARK: - Adding desktops
 
-    static let addDesktopSegmentID = UInt64.max
+    nonisolated static let addDesktopSegmentID = UInt64.max
     private var isAddingDesktop: Bool { navigationTracker.isAddingDesktop }
 
     /// Allocates a unique handle that scopes a caller's desktop creation or switch so cancellation
@@ -4031,9 +4031,90 @@ final class SpaceBarController: ObservableObject {
         }?.key.pid
     }
 
-    /// The desktop segment nearest to this x position in the pill.
+    /// Margins outside the Desktops Bar segments that still accept a dragged app icon.
+    /// Small overshoots past "+" or slightly below the menu bar still work, while dragging down
+    /// into app windows or far to the side cancels the move instead of snapping to the nearest edge.
+    nonisolated static let glyphDragHorizontalTolerance: CGFloat = 24
+    nonisolated static let glyphDragVerticalTolerance: CGFloat = 44
+
+    /// The desktop segment nearest to this x position in the pill (used for right-clicks inside the bar).
     func spaceID(atX x: CGFloat, displayID: String) -> UInt64? {
         segmentFrames[displayID]?.min { distance(x, to: $0.value) < distance(x, to: $1.value) }?.key
+    }
+
+    /// Resolves the drop target for an icon drag only while the pointer stays within the bar bounds
+    /// (plus a small edge tolerance), so pulling away cancels instead of hitting an edge segment.
+    nonisolated static func dropTargetSpaceID(
+        at point: CGPoint,
+        segmentFrames: [UInt64: CGRect]
+    ) -> UInt64? {
+        let validFrames = segmentFrames.filter { !$0.value.isNull && !$0.value.isEmpty }
+        guard let firstFrame = validFrames.values.first else { return nil }
+        let bounds = validFrames.values.dropFirst().reduce(firstFrame) { $0.union($1) }
+        guard point.x >= bounds.minX - glyphDragHorizontalTolerance,
+              point.x <= bounds.maxX + glyphDragHorizontalTolerance,
+              point.y >= bounds.minY - glyphDragVerticalTolerance,
+              point.y <= bounds.maxY + glyphDragVerticalTolerance else {
+            return nil
+        }
+        return validFrames.min { lhs, rhs in
+            let lhsDist = horizontalDistance(point.x, to: lhs.value)
+            let rhsDist = horizontalDistance(point.x, to: rhs.value)
+            if lhsDist != rhsDist { return lhsDist < rhsDist }
+            if lhs.value.minX != rhs.value.minX { return lhs.value.minX < rhs.value.minX }
+            return lhs.key < rhs.key
+        }?.key
+    }
+
+    /// Requires a matching active drag (at least one `onChanged` update on the same icon and space)
+    /// so a stuck or delayed gesture ending directly from `.Possible` never moves a window.
+    nonisolated static func resolvedGlyphDropTarget(
+        activeGlyphID: String?,
+        activeSourceSpaceID: UInt64?,
+        glyphID: String,
+        sourceSpaceID: UInt64,
+        location: CGPoint,
+        segmentFrames: [UInt64: CGRect],
+        fullScreenSpaceIDs: Set<UInt64>,
+        isPaused: Bool
+    ) -> UInt64? {
+        guard !isPaused,
+              activeGlyphID == glyphID,
+              activeSourceSpaceID == sourceSpaceID else { return nil }
+        guard let target = dropTargetSpaceID(at: location, segmentFrames: segmentFrames),
+              target != sourceSpaceID, !fullScreenSpaceIDs.contains(target) else { return nil }
+        return target
+    }
+
+    func dropTargetSpaceID(at point: CGPoint, displayID: String) -> UInt64? {
+        Self.dropTargetSpaceID(at: point, segmentFrames: segmentFrames[displayID] ?? [:])
+    }
+
+    func resolvedGlyphDropTarget(
+        activeGlyphID: String?,
+        activeSourceSpaceID: UInt64?,
+        glyphID: String,
+        sourceSpaceID: UInt64,
+        location: CGPoint,
+        displayID: String,
+        fullScreenSpaceIDs: Set<UInt64>
+    ) -> UInt64? {
+        Self.resolvedGlyphDropTarget(
+            activeGlyphID: activeGlyphID,
+            activeSourceSpaceID: activeSourceSpaceID,
+            glyphID: glyphID,
+            sourceSpaceID: sourceSpaceID,
+            location: location,
+            segmentFrames: segmentFrames[displayID] ?? [:],
+            fullScreenSpaceIDs: fullScreenSpaceIDs,
+            isPaused: isPaused
+        )
+    }
+
+    nonisolated private static func horizontalDistance(_ x: CGFloat, to frame: CGRect) -> CGFloat {
+        if x < frame.minX { return frame.minX - x }
+        if x > frame.maxX { return x - frame.maxX }
+        return 0
     }
 
     fileprivate func showMenu(for event: NSEvent, in view: NSView, displayID: String) {

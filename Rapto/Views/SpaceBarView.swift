@@ -27,6 +27,10 @@ struct SpaceBarView: View {
         controller.displays.first { $0.id == displayID }
     }
 
+    private var currentSpaceID: UInt64? {
+        display?.spaces.first(where: \.isCurrent)?.id
+    }
+
     var body: some View {
         Group {
             if let display, !display.spaces.isEmpty {
@@ -57,6 +61,12 @@ struct SpaceBarView: View {
         }
         .onChange(of: controller.isPaused) { _, paused in
             if paused, drag != nil {
+                drag = nil
+                controller.endGlyphDrag()
+            }
+        }
+        .onChange(of: currentSpaceID) { _, _ in
+            if drag != nil {
                 drag = nil
                 controller.endGlyphDrag()
             }
@@ -327,7 +337,7 @@ struct SpaceBarView: View {
                 DragGesture(minimumDistance: 5, coordinateSpace: .named(SpaceBarView.coordinateSpace))
                     .onChanged { value in
                         guard !controller.isPaused else { return }
-                        let targetID = controller.spaceID(atX: value.location.x, displayID: displayID)
+                        let targetID = controller.dropTargetSpaceID(at: value.location, displayID: displayID)
                         drag = GlyphDrag(
                             glyphID: glyph.id,
                             sourceID: space.id,
@@ -342,11 +352,19 @@ struct SpaceBarView: View {
                         )
                     }
                     .onEnded { value in
+                        let activeDrag = drag
                         drag = nil
                         controller.endGlyphDrag()
-                        guard !controller.isPaused else { return }
-                        guard let target = controller.spaceID(atX: value.location.x, displayID: displayID),
-                              target != space.id, !isFullScreen(target) else { return }
+                        let fullScreenSpaceIDs = Set(display?.spaces.filter(\.isFullScreen).map(\.id) ?? [])
+                        guard let target = controller.resolvedGlyphDropTarget(
+                            activeGlyphID: activeDrag?.glyphID,
+                            activeSourceSpaceID: activeDrag?.sourceID,
+                            glyphID: glyph.id,
+                            sourceSpaceID: space.id,
+                            location: value.location,
+                            displayID: displayID,
+                            fullScreenSpaceIDs: fullScreenSpaceIDs
+                        ) else { return }
                         let optionHeld = NSEvent.modifierFlags.contains(.option)
                         if optionHeld {
                             HintKeyStore.recordCompletedUse(of: .spaceBarOptionKey)
@@ -369,10 +387,6 @@ struct SpaceBarView: View {
     private func isDropTarget(_ space: SpaceBarSpace) -> Bool {
         guard let drag, let target = drag.targetID else { return false }
         return target == space.id && target != drag.sourceID
-    }
-
-    private func isFullScreen(_ spaceID: UInt64) -> Bool {
-        display?.spaces.first { $0.id == spaceID }?.isFullScreen == true
     }
 
     private func helpText(for glyph: SpaceBarGlyph) -> String {
