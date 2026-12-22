@@ -924,16 +924,16 @@ struct GeneralSettingsView: View {
                     }
                 }
 
-                Divider()
-
-                ConfigFileSettingsRow(file: appState.configFile, isPaused: appState.isPaused)
-
                 if appState.settingsRecoveryMessage == nil {
                     Text(settingsFileHint)
                         .font(.caption)
                         .foregroundStyle(.neuTextSecondary)
                         .padding(.vertical, 4)
                 }
+
+                Divider()
+
+                ConfigFileSettingsRow(file: appState.configFile, isPaused: appState.isPaused)
             }
 
             CommandLineToolSettingsSection()
