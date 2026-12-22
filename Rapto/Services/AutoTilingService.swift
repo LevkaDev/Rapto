@@ -196,6 +196,7 @@ class AutoTilingService: ObservableObject {
     var keyboardFocusID: ((pid_t) -> CGWindowID?)?
     var isWindowEligibleOverride: ((WindowInfo) -> Bool)?
     var batchSetFramesHandler: (([AccessibilityService.BatchFrameTarget]) -> [CGWindowID: Bool])?
+    /// Window positions are temporary: during a drag, a desktop move or while macOS shows the desktop.
     var windowMoveInProgress: () -> Bool
     
     private let redistributeDebounceDelay: TimeInterval = 0.15
@@ -318,7 +319,8 @@ class AutoTilingService: ObservableObject {
         self.layoutManager = layoutManager
         self.observeSystemEvents = observeSystemEvents
         windowMoveInProgress = {
-            observeSystemEvents && (SpaceBarController.isDrivingMouse || NSEvent.pressedMouseButtons & 1 != 0)
+            observeSystemEvents && (SpaceBarController.isDrivingMouse || NSEvent.pressedMouseButtons & 1 != 0
+                || MissionControlWatcher.shared.isDesktopShown)
         }
     }
     
@@ -1058,6 +1060,8 @@ class AutoTilingService: ObservableObject {
             return isWindowEligibleOverride.map { windows.filter($0) } ?? filterEligibleWindows(windows)
         }
         var filteredWindows = snapshot()
+        // macOS can start showing the desktop while the windows are being read
+        guard !windowMoveInProgress() else { return }
         
         for screenID in self.activeScreens {
             guard pendingRedistributions[screenID] == nil,
@@ -1088,6 +1092,7 @@ class AutoTilingService: ObservableObject {
                 // The next display must not consume a departure observed during
                 // this wait using a frame captured before the wait.
                 filteredWindows = snapshot()
+                guard !self.windowMoveInProgress() else { return }
                 guard self.activeScreens.contains(screenID),
                       self.desktopGeneration(forScreenID: screenID) == desktop,
                       self.pendingRedistributions[screenID] == nil,
@@ -1340,6 +1345,7 @@ class AutoTilingService: ObservableObject {
         }
         
         let windows = windowManager.enumerateWindows()
+        guard !windowMoveInProgress() else { return }
         let eligibleWindows = filterEligibleWindows(windows)
         
         var crossScreenMoves: [(window: WindowInfo, fromScreenID: String, toScreenID: String)] = []

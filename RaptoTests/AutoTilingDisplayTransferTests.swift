@@ -233,6 +233,30 @@ struct AutoTilingDisplayTransferTests {
         #expect(scene.layout.state(forScreenID: "destination").managedWindowIDs.isEmpty)
     }
 
+    @Test("Windows pushed aside to show the desktop stay in their layout",
+          arguments: [1, 2])
+    func showDesktop(startsDuringRead: Int) async throws {
+        let scene = try Scene()
+        defer { scene.service.stop() }
+        var isShown = false
+        var reads = 0
+        scene.service.windowMoveInProgress = { isShown }
+        // The desktop is revealed while the windows are being read: first read, or the confirming one.
+        scene.service.enumerateWindowsProvider = { [moved = scene.moved, remaining = scene.remaining] in
+            reads += 1
+            if reads == startsDuringRead { isShown = true }
+            return [moved, remaining]
+        }
+        await scene.service.compareWindowsWithKnown(verifyDelay: 0)
+        #expect(reads == startsDuringRead)
+        #expect(scene.writes.isEmpty)
+        #expect(scene.layout.state(forScreenID: "source").managedWindowIDs == [scene.moved.windowID, scene.remaining.windowID])
+        #expect(scene.layout.state(forScreenID: "destination").managedWindowIDs.isEmpty)
+
+        await scene.service.compareWindowsWithKnown(verifyDelay: 0)
+        #expect(reads == startsDuringRead)
+    }
+
     @Test("A source waiting for its desktop keeps the saved layout request")
     func savedRestoreWins() throws {
         let scene = try Scene()
