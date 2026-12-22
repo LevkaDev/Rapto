@@ -411,7 +411,7 @@ struct ProfileApplyTests {
         #expect(!app.isApplyingProfile && !app.profileApplyInProgress)
         #expect(app.activeHotkeyPreset == .rapto && app.hotkeyManager.directional.matches(.rapto))
         #expect(Set(keys.held.keys) == originalKeys)
-        #expect(keys.released.isEmpty == !withShortcuts)
+        #expect(keys.releasedSinceInstall.isEmpty == !withShortcuts)
         #expect(!reply.ok && reply.exitCode == 1 && reply.stdout.isEmpty)
         #expect(reply.profileApplyV1 == .recoveryRequired)
         #expect(reply.stderr.contains("Could not verify recovery"))

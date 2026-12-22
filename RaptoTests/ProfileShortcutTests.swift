@@ -43,7 +43,7 @@ struct ProfileShortcutTests {
         let patch = try mixed("disabled")
         let preview = patch.preview(in: app)
         #expect(preview.stdout.contains("ctrl-alt-left (⌃⌥←) → disabled"))
-        #expect(keys.released.isEmpty)
+        #expect(keys.requestsSinceInstall.isEmpty && keys.releasedSinceInstall.isEmpty)
         let reply = await patch.apply(in: app)
         try #require(reply.profileApplyV1 == .applied, "\(reply.stderr)")
         let after = editor.updating([.focusLeft: .cleared])
@@ -61,7 +61,7 @@ struct ProfileShortcutTests {
         let second = await patch.apply(in: app)
         #expect(second.profileApplyV1 == .unchanged && observed.count == 2)
         #expect(try copies() == [copy])
-        #expect(keys.requests.count == 12 && keys.released.count == 1)
+        #expect(keys.requestsSinceInstall.isEmpty && keys.releasedSinceInstall.count == 1)
         let enable = try ProfilePatch(["shortcuts.focus_left": .string("ctrl-alt-left")])
         let restored = await enable.apply(in: app)
         #expect(restored.profileApplyV1 == .applied && observed == [editor, after, editor])
@@ -123,7 +123,7 @@ struct ProfileShortcutTests {
             #expect(reply.exitCode == 2, "\(reply.stderr)")
             #expect(reply.stderr.contains(name == "cmd-q" ? "reserved system" : "Restore Layout"), "\(reply.stderr)")
         }
-        #expect(keys.requests.count == 12 && keys.released.isEmpty && app.windowGap == 4)
+        #expect(keys.requestsSinceInstall.isEmpty && keys.releasedSinceInstall.isEmpty && app.windowGap == 4)
         #expect(!files.fileExists(atPath: root.path))
     }
 
@@ -225,7 +225,7 @@ struct ProfileShortcutTests {
         app.isRecordingShortcut = true
         app.checkPassthroughState(frontmostBundleID: "example.editor")
         app.retryShortcut(.focusLeft, key: key)
-        #expect(app.hotkeyManager.isSuspended && keys.requests.count == 12 && keys.held.isEmpty)
+        #expect(app.hotkeyManager.isSuspended && keys.requestsSinceInstall.isEmpty && keys.held.isEmpty)
         app.isRecordingShortcut = false
         #expect(app.hotkeyManager.directional.unavailable[.focusLeft]?.key == key)
         keys.rejected.removeAll()
@@ -312,7 +312,7 @@ struct ProfileShortcutTests {
         }
         #expect(reply.profileApplyV1 == .rejected)
         #expect(try copies().isEmpty)
-        #expect(app.windowGap == 4 && keys.requests.count == 12)
+        #expect(app.windowGap == 4 && keys.requestsSinceInstall.isEmpty)
     }
 
     @Test("Failure to reserve a shortcut blocks other changes and reports any unverified cleanup", arguments: [false, true])
@@ -375,7 +375,7 @@ struct ProfileShortcutTests {
             #expect(!response.ok && response.stdout.isEmpty)
             #expect(response.stderr == ProfileAppName.shortcutRecoveryMessage + "\n")
         }
-        #expect(app.windowGap == 4 && keys.released.isEmpty && keys.requests.count == 12)
+        #expect(app.windowGap == 4 && keys.releasedSinceInstall.isEmpty && keys.requestsSinceInstall.isEmpty)
         #expect(try copies().isEmpty)
         #expect(RaptoCommandExecutor.execute(.help, appState: app).ok)
     }

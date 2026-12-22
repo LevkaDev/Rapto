@@ -28,6 +28,7 @@ the first open-source release. Earlier releases, 2.0 to 5.76, are described on
 - Preserve keyboard focus by window ID when Auto Tiling rearranges multiple windows of the same app.
 - Leave duplicate directional shortcuts inactive without rewriting saved or imported presets. Mark every conflicting action in Settings.
 - Show failed directional shortcut registrations in Settings, name the conflicting Rapto action or layout when known and retry only the affected shortcut.
+- Detect a directional shortcut that another process has registered exclusively at launch, on resume and on Try Again. Carbon accepts a shared registration for such a key and refuses only a second exclusive one, so probe with an exclusive registration first and release it before registering the shared one.
 - Release old bindings before reusing them for a different action when switching shortcut styles.
 - Keep a custom layout with an assigned shortcut until the editor can safely remove both.
 - Roll back partial shortcut edits and keep the previous bindings in use until restart if Settings cannot verify a save.

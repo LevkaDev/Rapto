@@ -125,10 +125,23 @@ final class DirectionalHotkeys: ObservableObject {
     private func acquire(_ item: Assignment, register: Register) {
         // A failed unregister leaves a reference we cannot safely reuse or
         // register a second time. Dispatch also ignores its old ID.
-        let uncertainID = uncertain.contains(item.key)
-        if !uncertainID && active[item.key] == nil {
-            active[item.key] = register(item.key, exclusive.contains(item.key))
+        if !uncertain.contains(item.key) && active[item.key] == nil {
+            if exclusive.contains(item.key) {
+                active[item.key] = register(item.key, true)
+            } else if let probe = register(item.key, true) {
+                // Carbon accepts a shared registration even while another process holds
+                // the key exclusively. Only a second exclusive registration is refused,
+                // so try one and release it at once.
+                if probe.release() {
+                    active[item.key] = register(item.key, false)
+                } else {
+                    // Keep the reference, so that a later suspend can still release it.
+                    active[item.key] = probe
+                    uncertain.insert(item.key)
+                }
+            }
         }
+        let uncertainID = uncertain.contains(item.key)
         let issue = uncertainID || active[item.key] == nil
             ? Unavailable(key: item.key, needsRestart: uncertainID) : nil
         if unavailable[item.action] != issue { unavailable[item.action] = issue }
