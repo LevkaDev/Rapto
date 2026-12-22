@@ -2113,7 +2113,7 @@ struct WhatsNewSettingsView: View {
                                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                                     Text("•")
                                         .foregroundStyle(.neuTextSecondary)
-                                    Text(item)
+                                    Text(ReleaseNotes.styled(item))
                                         .fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
                                 }

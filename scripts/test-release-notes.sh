@@ -55,6 +55,26 @@ reject() {
   cmp "$work/before" "$RELEASE_NOTES_FILE"
 }
 
+# The update window shows commands as code and keeps their placeholders.
+html="$(convert_markdown_to_html '### New
+- Run `rapto space <number>` or drag & drop
+- **Bold** text
+
+### Fixes
+- Plain text')"
+cat > "$work/expected.html" <<'HTML'
+        <h2>New</h2>
+        <ul>
+          <li>Run <code>rapto space &lt;number&gt;</code> or drag &amp; drop</li>
+          <li><strong>Bold</strong> text</li>
+        </ul>
+        <h2>Fixes</h2>
+        <ul>
+          <li>Plain text</li>
+        </ul>
+HTML
+printf '%s\n' "$html" | diff "$work/expected.html" - || fail "update window notes"
+
 cp "$original" "$RELEASE_NOTES_FILE"
 for version in 6.9 6.9.1 6.10 7.0; do
   preview="$(run_plan "$version" --dry-run)"

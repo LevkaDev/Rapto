@@ -73,8 +73,10 @@ convert_markdown_to_html() {
     # Skip empty lines
     [ -z "$line" ] && continue
     
-    # Convert **bold** to <strong>bold</strong>
-    line="$(echo "$line" | sed 's/\*\*\([^*]*\)\*\*/<strong>\1<\/strong>/g')"
+    # Escape HTML first, so `rapto space <number>` keeps its placeholder. Then convert
+    # **bold** to <strong>bold</strong> and `command` to <code>command</code>
+    line="$(echo "$line" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+      -e 's/\*\*\([^*]*\)\*\*/<strong>\1<\/strong>/g' -e 's/`\([^`]*\)`/<code>\1<\/code>/g')"
     
     # Convert ### Heading to <h2>Heading</h2>
     if [[ "$line" =~ ^###[[:space:]](.+)$ ]]; then
