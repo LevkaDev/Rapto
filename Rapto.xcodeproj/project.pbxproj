@@ -17,6 +17,8 @@
 		0FC110122F99000000A1B2C3 /* ConfigDump.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110132F99000000A1B2C3 /* ConfigDump.swift */; };
 		0FC110142F99000000A1B2C3 /* ProfilePatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110152F99000000A1B2C3 /* ProfilePatch.swift */; };
 		0FC110162F99000000A1B2C3 /* ConfigProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110172F99000000A1B2C3 /* ConfigProfile.swift */; };
+		0FC110202F99000000A1B2C3 /* TOMLTree.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110212F99000000A1B2C3 /* TOMLTree.swift */; };
+		0FC110222F99000000A1B2C3 /* ConfigDocumentTree.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0FC110232F99000000A1B2C3 /* ConfigDocumentTree.swift */; };
 		0FC110182F99000000A1B2C3 /* TOML in Frameworks */ = {isa = PBXBuildFile; productRef = 0FC110192F99000000A1B2C3 /* TOML */; };
 		0FC110032F99000000A1B2C3 /* rapto in Embed CLI */ = {isa = PBXBuildFile; fileRef = 0FC110042F99000000A1B2C3 /* rapto */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -66,6 +68,8 @@
 		0FC110132F99000000A1B2C3 /* ConfigDump.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/ConfigDump.swift; sourceTree = "<group>"; };
 		0FC110152F99000000A1B2C3 /* ProfilePatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/Services/ProfilePatch.swift; sourceTree = "<group>"; };
 		0FC110172F99000000A1B2C3 /* ConfigProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/ConfigProfile.swift; sourceTree = "<group>"; };
+		0FC110212F99000000A1B2C3 /* TOMLTree.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/Services/TOMLTree.swift; sourceTree = "<group>"; };
+		0FC110232F99000000A1B2C3 /* ConfigDocumentTree.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rapto/CLI/ConfigDocumentTree.swift; sourceTree = "<group>"; };
 		0FC110042F99000000A1B2C3 /* rapto */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = rapto; sourceTree = BUILT_PRODUCTS_DIR; };
 		0FD1A0012F1B000000A1B2C3 /* RELEASE_NOTES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = RELEASE_NOTES.md; sourceTree = "<group>"; };
 		0FD1A0032F1B000000A1B2C3 /* THIRD_PARTY_NOTICES.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = THIRD_PARTY_NOTICES.md; sourceTree = "<group>"; };
@@ -80,6 +84,7 @@
 		0FCA4C182F0AB115007FDFB1 /* Exceptions for "Rapto" folder in "Rapto" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				CLI/ConfigDocumentTree.swift,
 				CLI/ConfigDump.swift,
 				CLI/ConfigProfile.swift,
 				CLI/main.swift,
@@ -381,6 +386,8 @@
 				0FC110122F99000000A1B2C3 /* ConfigDump.swift in Sources */,
 				0FC110142F99000000A1B2C3 /* ProfilePatch.swift in Sources */,
 				0FC110162F99000000A1B2C3 /* ConfigProfile.swift in Sources */,
+				0FC110202F99000000A1B2C3 /* TOMLTree.swift in Sources */,
+				0FC110222F99000000A1B2C3 /* ConfigDocumentTree.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

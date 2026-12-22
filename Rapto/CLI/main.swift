@@ -135,6 +135,11 @@ if ["version", "-v", "--version"].contains(args[0].lowercased()) {
     }
 }
 
+// The app's own parser. It must answer without a running app, so it comes before any socket.
+if args == [TOMLTreeReply.command] {
+    exit(ConfigDocumentTree.run())
+}
+
 let resolvedArgs = resolveRelativePaths(in: args)
 let target = RaptoControlClient.resolveSocketTarget(
     environment: ProcessInfo.processInfo.environment,
