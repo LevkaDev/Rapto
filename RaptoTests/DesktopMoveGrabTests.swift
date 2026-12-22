@@ -842,9 +842,9 @@ struct DesktopMoveGrabTests {
 
     @Test("DesktopMoveGrabMemory persists proven anchors and frame fallbacks across restarts without saving rejections")
     func persistedGrabMemoryRoundTripsProvenAnchorsAndSkipsRejections() {
-        let suiteName = "app.rapto.tests.grabmemory.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.grabmemory.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         var memory = DesktopMoveGrabMemory()
         let frame = CGRect(x: 100, y: 34, width: 1200, height: 700)

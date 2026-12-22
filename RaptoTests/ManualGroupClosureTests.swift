@@ -12,9 +12,9 @@ struct ManualGroupClosureTests {
     }
 
     private func withGroup(_ test: (AppState, String, String) throws -> Void) rethrows {
-        let suite = "app.rapto.tests.manual-close.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = TestDefaults(prefix: "rapto.manual-close.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
         let app = AppState(startServices: false)
         let display = app.screenForAction()
         let screen = app.screenManager.identifier(for: display)

@@ -28,12 +28,6 @@ struct PauseEnforcementTests {
         )
     }
 
-    private func makeIsolatedDefaults() -> (defaults: UserDefaults, suiteName: String) {
-        let suiteName = "app.rapto.tests.pause.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        return (defaults, suiteName)
-    }
-
     // MARK: - 1. RaptoCommand Pause Policy
 
     @Test("All 31 RaptoCommand cases enforce exact Pause read-only/control policy")
@@ -590,8 +584,9 @@ struct PauseEnforcementTests {
 
     @Test("Manual resolution change while paused rescales layout exactly once (no double-scaling) and flushes Drag to Snap rescale")
     func manualResolutionChangeWhilePausedDoesNotDoubleScaleAndFlushesDragSnapRescale() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -737,8 +732,9 @@ struct PauseEnforcementTests {
 
     @Test("Auto Tiling delayed restore rescales saved custom frames to deferred gaps instead of reverting them")
     func autoTilingDelayedRestoreAppliesDeferredGapsAndPreservesCustomProportions() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -1140,8 +1136,9 @@ struct PauseEnforcementTests {
 
     @Test("Adding an app to Ignore while paused promotes a grouped Manual window into the freed slot on Resume")
     func ignoreAddedDuringPausePromotesGroupedWindowOnResume() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -1606,8 +1603,9 @@ struct PauseEnforcementTests {
 
     @Test("Second Pause before Auto Tiling delayed restore or after unavailable Resume preserves earliest pre-pause gaps and ignoredApps")
     func secondPauseBeforeAutoTilingDelayedRestorePreservesGapsAndIgnoredApps() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -2021,8 +2019,9 @@ struct PauseEnforcementTests {
 
     @Test("Pause saves live Auto Tiling layout BEFORE AutoTilingService.stop() clears it and preserves per-desktop gaps across Auto -> None -> Auto")
     func pauseSavesLiveAutoTilingLayoutBeforeStopAndPreservesDesktopGapsAcrossNoneSwitch() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -2352,8 +2351,9 @@ struct PauseEnforcementTests {
 
     @Test("Aborted neighbor resize saves clean pre-resize slot geometry and scopes realignment to the source desktop")
     func abortedResizePreservesCleanSavedSlotGeometryAndDesktopScopedRealign() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -2443,8 +2443,9 @@ struct PauseEnforcementTests {
 
     @Test("Adding an app to Ignore while paused promotes grouped windows when returning to an untouched Manual desktop after resuming elsewhere")
     func deferredIgnorePromotesGroupedWindowUponLaterReturnToManualDesktop() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -2583,8 +2584,9 @@ struct PauseEnforcementTests {
 
     @Test("Switching from Auto A to None B during Pause keeps Auto A's pre-pause gaps until user returns to Auto A")
     func pauseGapEditOnAutoAWithResumeOnNoneBPreservesAutoAPendingGaps() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -2744,8 +2746,9 @@ struct PauseEnforcementTests {
 
     @Test("Deferred Ignore reconciles a desktop only once so user-created groups are never broken on later visits")
     func deferredIgnoreReconcilesEachDesktopOnceAndPreservesSubsequentUserGroups() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -3099,8 +3102,9 @@ struct PauseEnforcementTests {
 
     @Test("Deferred Ignore is never marked handled while in None mode and is not re-applied on re-Pause before D2 confirms")
     func deferredIgnoreNotMarkedInNoneModeAndNotReappliedOnRepauseBeforeD2Confirms() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = isolatedDefaults
@@ -3229,8 +3233,9 @@ struct PauseEnforcementTests {
 
     @Test("Switching from Manual A or Drag to Snap A to None B during Pause preserves deferred gaps until returning to desktop A")
     func pauseGapEditOnManualOrDragSnapWithResumeOnNoneBAppliesNewGapsOnReturn() {
-        let (isolatedDefaults, suiteName) = makeIsolatedDefaults()
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.pause.tests")
+        defer { store.remove() }
+        let isolatedDefaults = store.defaults
 
         // 1. Manual A -> Pause -> gaps 8 -> 24 -> switch to None B -> Resume on None B -> return to Manual A
         let appState = AppState(startServices: false)

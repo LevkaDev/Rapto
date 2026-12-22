@@ -13,13 +13,6 @@ import Testing
 @Suite("Contextual Hints Tests")
 struct OneTimeHintsTests {
 
-    private func makeIsolatedDefaults() -> (UserDefaults, String) {
-        let suiteName = "app.rapto.tests.onetimehints.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        return (defaults, suiteName)
-    }
-
     @Test("HintID stored raw values and display thresholds never change unexpectedly")
     func hintIDRawValuesAreStable() {
         #expect(HintID.manualNeedsLayout.rawValue == "manualNeedsLayout")
@@ -94,8 +87,9 @@ struct OneTimeHintsTests {
 
     @Test("Progressive discovery hints retire early when user uses the feature")
     func progressiveDiscoveryHintsRetireEarly() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.onetimehints.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let scheduler = OneTimeHintScheduler(defaults: defaults)
         for hint in [HintID.secondDesktopCreated, .manyWindowsFlow, .workspacesTip] {
@@ -108,8 +102,9 @@ struct OneTimeHintsTests {
 
     @Test("Notch Desktops Bar hint caps at 2 displays and retires immediately once user reveals the bar")
     func notchDesktopsBarLimitAndEarlyCompletion() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.onetimehints.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let scheduler = OneTimeHintScheduler(defaults: defaults)
         #expect(scheduler.request(.notchDesktopsBar, showsHints: true) == .showNow(count: 1))
@@ -146,8 +141,9 @@ struct OneTimeHintsTests {
 
     @Test("Scheduler shows each HintID 10 times before retiring and allows immediate repeat after hide")
     func showsTenTimesThenRetires() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.onetimehints.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         var clock = Date(timeIntervalSince1970: 1_000)
         let scheduler = OneTimeHintScheduler(defaults: defaults, now: { clock })
@@ -167,8 +163,9 @@ struct OneTimeHintsTests {
 
     @Test("Legacy shownHints array migrates cleanly as 1 of 10 displays")
     func legacyShownHintsCountsAsOne() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.onetimehints.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         defaults.set(["snapBack"], forKey: OneTimeHintScheduler.legacyDefaultsKey)
         let scheduler = OneTimeHintScheduler(defaults: defaults)
@@ -179,8 +176,9 @@ struct OneTimeHintsTests {
 
     @Test("Disabled showsHints suppresses without incrementing shownHintCounts")
     func suppressedWhenShowsHintsOff() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.onetimehints.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let scheduler = OneTimeHintScheduler(defaults: defaults)
         #expect(scheduler.request(.snapBack, showsHints: false) == .suppressed)
@@ -192,8 +190,9 @@ struct OneTimeHintsTests {
 
     @Test("New user action replaces an older tip immediately; simultaneous side-effect skips without counting")
     func immediateActionReplacementAndSimultaneousGuard() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.onetimehints.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         var clock = Date(timeIntervalSince1970: 1_000)
         let scheduler = OneTimeHintScheduler(defaults: defaults, now: { clock })
@@ -222,8 +221,9 @@ struct OneTimeHintsTests {
 
     @Test("Clearing shownHintCounts and shownHints resets counts back to zero")
     func resetRestoresEligibility() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.onetimehints.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let scheduler = OneTimeHintScheduler(defaults: defaults, maxDisplayCount: 2)
         #expect(scheduler.request(.focusMode, showsHints: true) == .showNow(count: 1))

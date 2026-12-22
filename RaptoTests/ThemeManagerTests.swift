@@ -16,9 +16,9 @@ struct ThemeManagerTests {
     @Test("ThemeManager persists selected theme and supports registering contributor themes")
     @MainActor
     func persistsSelectionAndRegistersThemes() {
-        let suiteName = "app.rapto.tests.theme.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.theme.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let manager = ThemeManager(defaults: defaults)
         #expect(manager.current == .liquidGlass)

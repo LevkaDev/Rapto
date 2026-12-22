@@ -37,12 +37,6 @@ struct FloatingWindowsStabilityTests {
         )
     }
 
-    private func makeIsolatedDefaults() -> (UserDefaults, String) {
-        let suiteName = "app.rapto.tests.floating.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        return (defaults, suiteName)
-    }
-
     /// Sets per-screen mode strictly in memory without writing to `UserDefaults.standard`.
     private func setModeInMemory(
         _ mode: TilingMode,
@@ -463,8 +457,9 @@ struct FloatingWindowsStabilityTests {
 
     @Test("Float A -> B moves into A's slot -> Unfloat A preserves B in a group and saves layout")
     func endToEndUnfloatPreservesNewSlotOccupant() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.floating.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = defaults
@@ -524,8 +519,9 @@ struct FloatingWindowsStabilityTests {
 
     @Test("Float A -> switch template to Full (occupied) -> Unfloat A restores A's original frame without touching Full slot")
     func endToEndUnfloatAfterTemplateChangeDoesNotClobberNewLayout() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.floating.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = defaults
@@ -710,8 +706,9 @@ struct FloatingWindowsStabilityTests {
 
     @Test("Pending Dock return is skipped by tryAutoGroupWindow and never displaces a live minimized same-title sibling")
     func pendingReturnSkipsTryAutoGroupAndPreservesMinimizedSameTitleOccupant() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.floating.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = defaults
@@ -1002,8 +999,9 @@ struct FloatingWindowsStabilityTests {
 
     @Test("Manual saved-layout restore paths exclude floating windows even when frames match saved slots")
     func restoreManualLayoutPathsExcludeFloatingWindows() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.floating.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = defaults

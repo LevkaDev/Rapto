@@ -18,13 +18,6 @@ import Testing
 @MainActor
 struct ManualSpacesAndGroupsTests {
 
-    private func makeIsolatedDefaults() -> (defaults: UserDefaults, suiteName: String) {
-        let suiteName = "app.rapto.tests.manual-spaces.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defaults.removePersistentDomain(forName: suiteName)
-        return (defaults, suiteName)
-    }
-
     private func window(
         _ id: CGWindowID,
         pid: pid_t? = nil,
@@ -142,8 +135,9 @@ struct ManualSpacesAndGroupsTests {
 
     @Test("An app exit frees Manual slots on both displays even after a visibility refresh and without grouping")
     func manualApplicationExit() throws {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.manual-spaces.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
         let app = AppState(startServices: false)
         let manager: WindowLayoutManager = app.layoutManager
         manager.storageDefaults = defaults
@@ -182,8 +176,9 @@ struct ManualSpacesAndGroupsTests {
 
     @Test("An exit preserves the order of hidden siblings from a different process of the same app")
     func manualGroupMemberExit() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.manual-spaces.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
         let app = AppState(startServices: false)
         let manager: WindowLayoutManager = app.layoutManager
         manager.storageDefaults = defaults
@@ -203,8 +198,9 @@ struct ManualSpacesAndGroupsTests {
 
     @Test("Termination leaves Auto Tiling, pending displays and paused layouts alone")
     func manualExitScope() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.manual-spaces.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
         let app = AppState(startServices: false)
         let manager: WindowLayoutManager = app.layoutManager
         manager.storageDefaults = defaults
@@ -226,8 +222,9 @@ struct ManualSpacesAndGroupsTests {
 
     @Test("saveLayoutInfo refuses mismatched space ownership and never falls back to another screen's state")
     func saveLayoutInfoEnforcesSpaceAndScreenOwnership() {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.manual-spaces.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let screenManager = ScreenManager()
         let layoutManager = WindowLayoutManager(screenManager: screenManager)
@@ -265,8 +262,9 @@ struct ManualSpacesAndGroupsTests {
 
     @Test("Failed restore on empty or deleted-template Manual desktop clears only the affected screen and preserves space A")
     func failedRestoreClearsOnlyAffectedScreenAndPreservesSpaceA() throws {
-        let (defaults, suiteName) = makeIsolatedDefaults()
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = TestDefaults(prefix: "rapto.manual-spaces.tests")
+        defer { store.remove() }
+        let defaults = store.defaults
 
         let appState = AppState(startServices: false)
         appState.layoutManager.storageDefaults = defaults
